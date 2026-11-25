@@ -1,0 +1,354 @@
+syntax = "proto3";
+
+package pumice.v1;
+
+// SandboxService is the additive-only local UDS gRPC API for Pumice MVP 1.
+// Forward-compatibility fields and sub-messages for MVP 2 (networking, PTY)
+// and MVP 3 (workspaces) are reserved in place so clients remain compatible.
+service SandboxService {
+  // Query daemon capabilities, host prerequisites, and asset readiness.
+  rpc GetCapabilities(GetCapabilitiesRequest) returns (GetCapabilitiesResponse);
+
+  // Boot a fresh sandbox from the read-only offline base image.
+  rpc CreateSandbox(CreateSandboxRequest) returns (CreateSandboxResponse);
+
+  // Inspect a single sandbox by ID.
+  rpc GetSandbox(GetSandboxRequest) returns (GetSandboxResponse);
+
+  // List active and recently failed sandboxes.
+  rpc ListSandboxes(ListSandboxesRequest) returns (ListSandboxesResponse);
+
+  // Stop and remove a sandbox, releasing its VMM process and RAM.
+  rpc RemoveSandbox(RemoveSandboxRequest) returns (RemoveSandboxResponse);
+
+  // Execute a non-interactive command inside a sandbox with streaming output.
+  rpc RunCommand(RunCommandRequest) returns (stream RunCommandEvent);
+
+  // Stream a single file or tar(.gz) archive from host into a sandbox.
+  rpc CopyToSandbox(stream CopyToSandboxRequest) returns (CopyToSandboxResponse);
+
+  // Stream a single file or tar(.gz) archive from a sandbox back to the host.
+  rpc CopyFromSandbox(CopyFromSandboxRequest) returns (stream CopyFromSandboxResponse);
+
+  // Capture a named warm baseline checkpoint (C0) from a READY sandbox.
+  rpc CreateCheckpoint(CreateCheckpointRequest) returns (CreateCheckpointResponse);
+
+  // List stored warm baseline checkpoints.
+  rpc ListCheckpoints(ListCheckpointsRequest) returns (ListCheckpointsResponse);
+
+  // Remove a warm baseline checkpoint (rejected if referenced by active forks).
+  rpc RemoveCheckpoint(RemoveCheckpointRequest) returns (RemoveCheckpointResponse);
+
+  // Fork a new isolated sandbox from a warm baseline checkpoint (C0).
+  rpc ForkSandbox(ForkSandboxRequest) returns (ForkSandboxResponse);
+
+  // Roll back a forked sandbox in place to its parent warm baseline checkpoint.
+  rpc RollbackSandbox(RollbackSandboxRequest) returns (RollbackSandboxResponse);
+}
+
+enum SandboxState {
+  SANDBOX_STATE_UNSPECIFIED = 0;
+  SANDBOX_STATE_STARTING = 1;
+  SANDBOX_STATE_READY = 2;
+  SANDBOX_STATE_RUNNING = 3;
+  SANDBOX_STATE_CHECKPOINTING = 4;
+  SANDBOX_STATE_ROLLING_BACK = 5;
+  SANDBOX_STATE_STOPPING = 6;
+  SANDBOX_STATE_STOPPED = 7;
+  SANDBOX_STATE_FAILED = 8;
+}
+
+enum CopyFormat {
+  COPY_FORMAT_UNSPECIFIED = 0;
+  COPY_FORMAT_SINGLE_FILE = 1;
+  COPY_FORMAT_TAR = 2;
+  COPY_FORMAT_TAR_GZ = 3;
+}
+
+enum CommandExitStatus {
+  COMMAND_EXIT_STATUS_UNSPECIFIED = 0;
+  COMMAND_EXIT_STATUS_EXITED = 1;
+  COMMAND_EXIT_STATUS_SIGNALED = 2;
+  COMMAND_EXIT_STATUS_CANCELLED = 3;
+  COMMAND_EXIT_STATUS_TIMED_OUT = 4;
+  COMMAND_EXIT_STATUS_SPAWN_ERROR = 5;
+}
+
+// Forward-compatibility placeholder for MVP 2 user-space networking.
+message NetworkConfig {
+  bool enabled = 1;
+  repeated string allowed_hosts = 2;
+  reserved 10 to 29;
+}
+
+// Forward-compatibility placeholder for MVP 3 repo-anchored CoW workspaces.
+message WorkspaceConfig {
+  string host_repo_path = 1;
+  string mount_path = 2;
+  bool read_only_anchor = 3;
+  reserved 10 to 29;
+}
+
+// Forward-compatibility placeholder for MVP 2 interactive PTY sessions.
+message PtyConfig {
+  bool enabled = 1;
+  uint32 rows = 2;
+  uint32 cols = 3;
+  string term = 4;
+  reserved 10 to 29;
+}
+
+message SandboxInfo {
+  string id = 1;
+  string name = 2;
+  SandboxState state = 3;
+  string parent_checkpoint_id = 4;
+  uint64 epoch_id = 5;
+  uint32 vcpu_count = 6;
+  uint32 mem_size_mib = 7;
+  uint64 created_at_unix_ms = 8;
+  map<string, string> labels = 9;
+  uint32 vmm_pid = 10;
+  string exit_reason = 11;
+  string serial_log_tail = 12;
+  uint64 rollback_count = 13;
+  uint64 last_rollback_us = 14;
+  reserved 20 to 39;
+}
+
+message CheckpointInfo {
+  string id = 1;
+  string name = 2;
+  string source_sandbox_id = 3;
+  uint32 vcpu_count = 4;
+  uint32 mem_size_mib = 5;
+  uint64 memory_file_bytes = 6;
+  uint64 created_at_unix_ms = 7;
+  uint32 ref_count = 8;
+  map<string, string> labels = 9;
+  string asset_version = 10;
+  reserved 20 to 39;
+}
+
+message GetCapabilitiesRequest {
+  reserved 1 to 9;
+}
+
+message CapabilityFlags {
+  bool warm_base_fork = 1;
+  bool in_place_rollback = 2;
+  bool virtio_console_shm = 3;
+  bool pure_ram_overlay = 4;
+  bool file_copy = 5;
+  bool mcp_server = 6;
+  bool user_space_network = 7;
+  bool interactive_pty = 8;
+  bool workspace_cow = 9;
+  reserved 20 to 39;
+}
+
+message GetCapabilitiesResponse {
+  string daemon_version = 1;
+  uint32 wire_protocol_version = 2;
+  string api_version = 3;
+  string host_arch = 4;
+  bool kvm_available = 5;
+  string asset_version = 6;
+  bool assets_ready = 7;
+  uint32 default_vcpu_count = 8;
+  uint32 default_mem_size_mib = 9;
+  uint64 default_command_timeout_ms = 10;
+  CapabilityFlags capabilities = 11;
+  reserved 20 to 39;
+}
+
+message CreateSandboxRequest {
+  string name = 1;
+  uint32 vcpu_count = 2;
+  uint32 mem_size_mib = 3;
+  map<string, string> env = 4;
+  map<string, string> labels = 5;
+  string assets_dir = 6;
+  uint64 boot_timeout_ms = 7;
+  reserved 10 to 19;
+  NetworkConfig network = 20;
+  WorkspaceConfig workspace = 21;
+  reserved 22 to 39;
+}
+
+message CreateSandboxResponse {
+  SandboxInfo sandbox = 1;
+  uint64 boot_us = 2;
+  reserved 10 to 19;
+}
+
+message GetSandboxRequest {
+  string sandbox_id = 1;
+}
+
+message GetSandboxResponse {
+  SandboxInfo sandbox = 1;
+}
+
+message ListSandboxesRequest {
+  repeated SandboxState states = 1;
+  map<string, string> label_selector = 2;
+  string parent_checkpoint_id = 3;
+  reserved 10 to 19;
+}
+
+message ListSandboxesResponse {
+  repeated SandboxInfo sandboxes = 1;
+}
+
+message RemoveSandboxRequest {
+  string sandbox_id = 1;
+  bool force = 2;
+}
+
+message RemoveSandboxResponse {
+  string sandbox_id = 1;
+}
+
+message RunCommandRequest {
+  string sandbox_id = 1;
+  repeated string argv = 2;
+  map<string, string> env = 3;
+  string cwd = 4;
+  uint64 timeout_ms = 5;
+  reserved 10 to 19;
+  PtyConfig pty = 20;
+  reserved 21 to 39;
+}
+
+message CommandExit {
+  int32 exit_code = 1;
+  int32 signal = 2;
+  CommandExitStatus status = 3;
+  uint64 duration_ms = 4;
+  string error_message = 5;
+  reserved 10 to 19;
+}
+
+message RunCommandEvent {
+  oneof event {
+    bytes stdout = 1;
+    bytes stderr = 2;
+    CommandExit exit = 3;
+  }
+  uint64 seq = 10;
+  reserved 11 to 19;
+}
+
+message CopyToSandboxHeader {
+  string sandbox_id = 1;
+  string guest_path = 2;
+  CopyFormat format = 3;
+  uint32 mode = 4;
+  uint64 total_bytes = 5;
+  reserved 10 to 19;
+}
+
+message CopyToSandboxRequest {
+  oneof payload {
+    CopyToSandboxHeader header = 1;
+    bytes chunk = 2;
+  }
+}
+
+message CopyToSandboxResponse {
+  uint64 bytes_transferred = 1;
+  uint64 files_transferred = 2;
+  reserved 10 to 19;
+}
+
+message CopyFromSandboxRequest {
+  string sandbox_id = 1;
+  string guest_path = 2;
+  CopyFormat format = 3;
+  uint64 max_bytes = 4;
+  uint32 max_files = 5;
+  reserved 10 to 19;
+}
+
+message CopyFromSandboxHeader {
+  CopyFormat format = 1;
+  uint64 total_bytes = 2;
+  uint32 mode = 3;
+  reserved 10 to 19;
+}
+
+message CopyFromSandboxTrailer {
+  uint64 bytes_transferred = 1;
+  uint64 files_transferred = 2;
+  reserved 10 to 19;
+}
+
+message CopyFromSandboxResponse {
+  oneof payload {
+    CopyFromSandboxHeader header = 1;
+    bytes chunk = 2;
+    CopyFromSandboxTrailer trailer = 3;
+  }
+}
+
+message CreateCheckpointRequest {
+  string sandbox_id = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  reserved 10 to 19;
+}
+
+message CreateCheckpointResponse {
+  CheckpointInfo checkpoint = 1;
+  uint64 checkpoint_us = 2;
+  reserved 10 to 19;
+}
+
+message ListCheckpointsRequest {
+  map<string, string> label_selector = 1;
+  reserved 10 to 19;
+}
+
+message ListCheckpointsResponse {
+  repeated CheckpointInfo checkpoints = 1;
+}
+
+message RemoveCheckpointRequest {
+  string checkpoint_id = 1;
+  bool force = 2;
+}
+
+message RemoveCheckpointResponse {
+  string checkpoint_id = 1;
+}
+
+message ForkSandboxRequest {
+  string checkpoint_id = 1;
+  string name = 2;
+  map<string, string> labels = 3;
+  bool prewarm_hot_pages = 4;
+  reserved 10 to 19;
+  NetworkConfig network = 20;
+  WorkspaceConfig workspace = 21;
+  reserved 22 to 39;
+}
+
+message ForkSandboxResponse {
+  SandboxInfo sandbox = 1;
+  uint64 fork_us = 2;
+  reserved 10 to 19;
+}
+
+message RollbackSandboxRequest {
+  string sandbox_id = 1;
+  reserved 10 to 19;
+}
+
+message RollbackSandboxResponse {
+  SandboxInfo sandbox = 1;
+  uint64 epoch_id = 2;
+  uint64 dirty_pages_discarded = 3;
+  uint64 rollback_us = 4;
+  reserved 10 to 19;
+}

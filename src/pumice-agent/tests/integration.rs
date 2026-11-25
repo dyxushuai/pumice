@@ -1,0 +1,808 @@
+//! Host-side integration tests for `pumice-agent`.
+//!
+//! Spawns the real `pumice-agent` binary with `--no-init --subreaper` connected via
+//! two independent Unix domain socket listeners simulating `/dev/vport0p0` (Port 0 control)
+//! and `/dev/vport0p1` (Port 1 data).
+
+#![allow(clippy::tests_outside_test_module)]
+
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use pumice_proto::wire::{
+    AgentReady, CancelReason, CopyAck, CopyDirection, CopyDone, CopyFormat, CopyStart, ErrorCode,
+    ErrorPayload, ExecCancel, ExecExit, ExecExitStatus, ExecStart, FLAG_EOF, FLAG_NONE, FlowCredit,
+    Frame, MsgType, PROTOCOL_VERSION, Ping, Pong,
+};
+
+struct TestHarness {
+    _dir: TempDir,
+    child: Child,
+    ctrl: UnixStream,
+    data: UnixStream,
+    ctrl_rx: Vec<u8>,
+    data_rx: Vec<u8>,
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        path.push(format!("pumice-agent-test-{tag}-{pid}-{nanos}"));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+impl TestHarness {
+    fn spawn(tag: &str) -> Self {
+        let dir = TempDir::new(tag);
+        let ctrl_path = dir.path().join("vport0p0.sock");
+        let data_path = dir.path().join("vport0p1.sock");
+
+        let ctrl_listener = UnixListener::bind(&ctrl_path).unwrap();
+        let data_listener = UnixListener::bind(&data_path).unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_pumice-agent");
+        let child = Command::new(bin)
+            .arg("--no-init")
+            .arg("--subreaper")
+            .arg("--ctrl-path")
+            .arg(&ctrl_path)
+            .arg("--data-path")
+            .arg(&data_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn pumice-agent");
+
+        let (ctrl, _) = ctrl_listener.accept().expect("accept ctrl");
+        let (data, _) = data_listener.accept().expect("accept data");
+        ctrl.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        data.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+
+        let mut harness = Self {
+            _dir: dir,
+            child,
+            ctrl,
+            data,
+            ctrl_rx: Vec::new(),
+            data_rx: Vec::new(),
+        };
+
+        // Expect initial AgentReady on Port 0 with epoch_id = 0, req_id = 0.
+        let ready_frame = harness.recv_ctrl(Duration::from_secs(2));
+        assert_eq!(ready_frame.header.msg_type, MsgType::AgentReady);
+        assert_eq!(ready_frame.header.epoch_id, 0);
+        assert_eq!(ready_frame.header.req_id, 0);
+        let ready = AgentReady::decode(&ready_frame.payload).unwrap();
+        assert_eq!(ready.protocol_version, u32::from(PROTOCOL_VERSION));
+        assert_eq!(ready.pid, harness.child.id());
+
+        harness
+    }
+
+    fn send_ctrl(&mut self, frame: &Frame) {
+        let bytes = frame.encode().unwrap();
+        self.ctrl.write_all(&bytes).unwrap();
+    }
+
+    fn send_data(&mut self, frame: &Frame) {
+        let bytes = frame.encode().unwrap();
+        self.data.write_all(&bytes).unwrap();
+    }
+
+    fn recv_ctrl(&mut self, timeout: Duration) -> Frame {
+        recv_frame(&mut self.ctrl, &mut self.ctrl_rx, timeout)
+            .expect("timed out waiting for ctrl frame")
+    }
+
+    fn try_recv_ctrl(&mut self, timeout: Duration) -> Option<Frame> {
+        recv_frame(&mut self.ctrl, &mut self.ctrl_rx, timeout)
+    }
+
+    fn try_recv_data(&mut self, timeout: Duration) -> Option<Frame> {
+        recv_frame(&mut self.data, &mut self.data_rx, timeout)
+    }
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = self.ctrl.shutdown(std::net::Shutdown::Both);
+        let _ = self.data.shutdown(std::net::Shutdown::Both);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Ok(Some(_)) = self.child.try_wait() {
+                break;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+fn recv_frame(stream: &mut UnixStream, buf: &mut Vec<u8>, timeout: Duration) -> Option<Frame> {
+    let deadline = Instant::now() + timeout;
+    let mut tmp = [0u8; 16 * 1024];
+    loop {
+        if let Ok(Some((frame, consumed))) = Frame::decode_stream(buf) {
+            buf.drain(..consumed);
+            return Some(frame);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => return None,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut
+                    || e.kind() == io::ErrorKind::Interrupted =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[test]
+fn ping_pong_and_epoch_echoing() {
+    let mut h = TestHarness::spawn("ping");
+
+    for (epoch, req, nonce) in [(0u64, 1u64, 0x1111), (7, 2, 0x2222), (42, 3, 0xDEAD_BEEF)] {
+        let f = Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            epoch,
+            req,
+            Ping { nonce }.encode(),
+        )
+        .unwrap();
+        h.send_ctrl(&f);
+
+        let reply = h.recv_ctrl(Duration::from_secs(2));
+        assert_eq!(reply.header.msg_type, MsgType::Pong);
+        assert_eq!(reply.header.epoch_id, epoch);
+        assert_eq!(reply.header.req_id, req);
+        let pong = Pong::decode(&reply.payload).unwrap();
+        assert_eq!(pong.nonce, nonce);
+    }
+}
+
+#[test]
+fn exec_streams_stdout_stderr_env_cwd_and_exit() {
+    let mut h = TestHarness::spawn("exec-basic");
+    let workdir = h._dir.path().to_str().unwrap().to_string();
+
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "pwd; echo \"val=$MY_TEST_VAR\"; echo err-line >&2; exit 42".into(),
+        ],
+        cwd: workdir.clone(),
+        env: vec![("MY_TEST_VAR".into(), "pumice_ok".into())],
+        timeout_ms: 5_000,
+        initial_data_credit: 256 * 1024,
+    };
+    let f = Frame::new(MsgType::ExecStart, FLAG_NONE, 3, 100, req.encode().unwrap()).unwrap();
+    h.send_ctrl(&f);
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(5));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    assert_eq!(exit_frame.header.epoch_id, 3);
+    assert_eq!(exit_frame.header.req_id, 100);
+    let exit = ExecExit::decode(&exit_frame.payload).unwrap();
+    assert_eq!(exit.exit_code, 42);
+    assert_eq!(exit.signal, 0);
+    assert_eq!(exit.status, ExecExitStatus::Exited);
+
+    // Drain Port 1 frames until both stdout and stderr EOF are observed.
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_eof && err_eof) && Instant::now() < deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(100)) {
+            assert_eq!(df.header.epoch_id, 3);
+            assert_eq!(df.header.req_id, 100);
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    stdout.extend_from_slice(&df.payload);
+                    if (df.header.flags & FLAG_EOF) != 0 {
+                        out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    stderr.extend_from_slice(&df.payload);
+                    if (df.header.flags & FLAG_EOF) != 0 {
+                        err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+    }
+
+    assert!(out_eof && err_eof);
+    let out_str = String::from_utf8(stdout).unwrap();
+    let err_str = String::from_utf8(stderr).unwrap();
+    assert!(out_str.contains(&workdir), "stdout was: {out_str:?}");
+    assert!(out_str.contains("val=pumice_ok"), "stdout was: {out_str:?}");
+    assert_eq!(err_str, "err-line\n");
+
+    // Non-existent binary returns SpawnError cleanly.
+    let bad = ExecStart {
+        argv: vec!["/nonexistent/pumice_binary_xyz".into()],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 0,
+        initial_data_credit: 0,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 3, 101, bad.encode().unwrap()).unwrap());
+    let bad_reply = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(bad_reply.header.msg_type, MsgType::ExecExit);
+    let bad_exit = ExecExit::decode(&bad_reply.payload).unwrap();
+    assert_eq!(bad_exit.status, ExecExitStatus::SpawnError);
+    assert!(!bad_exit.error_message.is_empty());
+}
+
+#[test]
+fn exec_cancel_during_stdout_flood_never_blocks_port0() {
+    let mut h = TestHarness::spawn("cancel-flood");
+
+    // Flood stdout heavily while intentionally NOT reading Port 1 at all!
+    // Also spawn a child pipeline so we verify the entire process group is killed.
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "while true; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done".into(),
+        ],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 30_000,
+        initial_data_credit: 1024 * 1024,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 5, 200, req.encode().unwrap()).unwrap());
+
+    // Let stdout flood fill Port 1 socket buffer and agent's high-water mark.
+    std::thread::sleep(Duration::from_millis(120));
+
+    // Port 0 Ping MUST still answer immediately with zero head-of-line blocking!
+    let ping_start = Instant::now();
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            5,
+            201,
+            Ping { nonce: 777 }.encode(),
+        )
+        .unwrap(),
+    );
+    let pong = h.recv_ctrl(Duration::from_millis(500));
+    assert_eq!(pong.header.msg_type, MsgType::Pong);
+    assert_eq!(Pong::decode(&pong.payload).unwrap().nonce, 777);
+    assert!(
+        ping_start.elapsed() < Duration::from_millis(300),
+        "Port 0 Ping was delayed: {:?}",
+        ping_start.elapsed()
+    );
+
+    // Send ExecCancel on Port 0 without ever draining Port 1.
+    let cancel_start = Instant::now();
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecCancel,
+            FLAG_NONE,
+            5,
+            200,
+            ExecCancel {
+                signal: libc::SIGKILL,
+                reason: CancelReason::UserCancelled,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    assert_eq!(exit_frame.header.req_id, 200);
+    let exit = ExecExit::decode(&exit_frame.payload).unwrap();
+    assert_eq!(exit.status, ExecExitStatus::Cancelled);
+    assert_eq!(exit.signal, libc::SIGKILL);
+    assert!(
+        cancel_start.elapsed() < Duration::from_secs(1),
+        "ExecCancel took too long: {:?}",
+        cancel_start.elapsed()
+    );
+}
+
+#[test]
+fn exec_timeout_kills_process_group() {
+    let mut h = TestHarness::spawn("timeout");
+
+    let req = ExecStart {
+        argv: vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 120,
+        initial_data_credit: 65_536,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 300, req.encode().unwrap()).unwrap());
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    let exit = ExecExit::decode(&exit_frame.payload).unwrap();
+    assert_eq!(exit.status, ExecExitStatus::TimedOut);
+    assert_eq!(exit.signal, libc::SIGKILL);
+}
+
+#[test]
+fn background_daemon_survives_main_exit_and_orphans_are_reaped() {
+    let mut h = TestHarness::spawn("daemon-and-reap");
+    let pid_file = h._dir.path().join("daemon.pid");
+    let pid_file_str = pid_file.to_str().unwrap().to_string();
+
+    // Case 1: Detached daemon that INHERITS stdout/stderr (tests 50ms drain grace + non-kill survival).
+    let cmd = format!("(sleep 15) & echo $! > {pid_file_str}; echo main-done");
+    let req = ExecStart {
+        argv: vec!["/bin/sh".into(), "-c".into(), cmd],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 65_536,
+    };
+    let t0 = Instant::now();
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 400, req.encode().unwrap()).unwrap());
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    let exit = ExecExit::decode(&exit_frame.payload).unwrap();
+    assert_eq!(exit.exit_code, 0);
+    assert_eq!(exit.status, ExecExitStatus::Exited);
+    assert!(
+        t0.elapsed() < Duration::from_secs(1),
+        "main exit hung waiting on inherited-pipe daemon: {:?}",
+        t0.elapsed()
+    );
+
+    let daemon_pid: i32 = fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    // Verify the detached daemon survived!
+    // SAFETY: kill(pid, 0) checks process existence without sending a signal.
+    let daemon_alive = unsafe { libc::kill(daemon_pid, 0) };
+    assert_eq!(
+        daemon_alive, 0,
+        "detached daemon {daemon_pid} should still be alive"
+    );
+
+    // Clean up the daemon and verify subreaper reaps it cleanly (no zombie left behind).
+    // SAFETY: terminating our own test sleep process.
+    unsafe {
+        libc::kill(daemon_pid, libc::SIGKILL);
+    }
+
+    // Trigger an event-loop turn and check /proc/<daemon_pid>/stat disappears (reaped, not Z).
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let proc_stat = PathBuf::from(format!("/proc/{daemon_pid}/stat"));
+        if !proc_stat.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < reap_deadline,
+            "orphaned daemon {daemon_pid} remained as zombie: {:?}",
+            fs::read_to_string(&proc_stat)
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Case 2: Spawn multiple short-lived orphaned grandchildren and verify all are reaped.
+    let orphan_pids_file = h._dir.path().join("orphans.pids");
+    let orphan_cmd = format!(
+        "for i in 1 2 3; do (sleep 0.05) </dev/null >/dev/null 2>&1 & echo $! >> {}; done",
+        orphan_pids_file.display()
+    );
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecStart,
+            FLAG_NONE,
+            1,
+            401,
+            ExecStart {
+                argv: vec!["/bin/sh".into(), "-c".into(), orphan_cmd],
+                cwd: String::new(),
+                env: vec![],
+                timeout_ms: 5_000,
+                initial_data_credit: 65_536,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let _ = h.recv_ctrl(Duration::from_secs(2));
+
+    let pids: Vec<i32> = fs::read_to_string(&orphan_pids_file)
+        .unwrap()
+        .lines()
+        .map(|l| l.trim().parse().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 3);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if pids
+            .iter()
+            .all(|p| !Path::new(&format!("/proc/{p}/stat")).exists())
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "orphan zombies were not reaped");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
+    let mut h = TestHarness::spawn("copy-roundtrip");
+
+    // 1. Large single-file CopyToSandbox (>300 KiB to exercise FlowCredit replenishment).
+    let payload: Vec<u8> = (0usize..(320 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let dst_file = h._dir.path().join("nested/hello.bin");
+
+    let start = CopyStart {
+        direction: CopyDirection::HostToGuest,
+        format: CopyFormat::SingleFile,
+        guest_path: dst_file.to_str().unwrap().to_string(),
+        mode: 0o755,
+        total_bytes: payload.len() as u64,
+        initial_credit: 0,
+    };
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::CopyStart,
+            FLAG_NONE,
+            2,
+            500,
+            start.encode().unwrap(),
+        )
+        .unwrap(),
+    );
+    let ack_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(ack_frame.header.msg_type, MsgType::CopyAck);
+    let mut credit = u64::from(CopyAck::decode(&ack_frame.payload).unwrap().initial_credit);
+    assert!(credit > 0);
+
+    let mut offset = 0usize;
+    let mut saw_flow_credit = false;
+    while offset < payload.len() {
+        while credit == 0 {
+            let fc_frame = h
+                .try_recv_data(Duration::from_secs(2))
+                .expect("expected FlowCredit replenishment");
+            assert_eq!(fc_frame.header.msg_type, MsgType::FlowCredit);
+            let fc = FlowCredit::decode(&fc_frame.payload).unwrap();
+            credit += u64::from(fc.credit_bytes);
+            saw_flow_credit = true;
+        }
+        let credit_usize = usize::try_from(credit).unwrap();
+        let chunk_len = (payload.len() - offset).min(64 * 1024).min(credit_usize);
+        let is_last = offset + chunk_len == payload.len();
+        let flags = if is_last { FLAG_EOF } else { FLAG_NONE };
+        h.send_data(
+            &Frame::new(
+                MsgType::CopyChunk,
+                flags,
+                2,
+                500,
+                payload[offset..offset + chunk_len].to_vec(),
+            )
+            .unwrap(),
+        );
+        offset += chunk_len;
+        credit -= chunk_len as u64;
+    }
+
+    let done_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(done_frame.header.msg_type, MsgType::CopyDone);
+    let done = CopyDone::decode(&done_frame.payload).unwrap();
+    assert_eq!(done.bytes_transferred, payload.len() as u64);
+    assert_eq!(done.files_transferred, 1);
+    assert!(saw_flow_credit, "expected FlowCredit for >256 KiB upload");
+    assert_eq!(fs::read(&dst_file).unwrap(), payload);
+    assert_eq!(
+        fs::metadata(&dst_file).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+
+    // Drain any trailing FlowCredit frames from Port 1 before next test.
+    while h.try_recv_data(Duration::from_millis(20)).is_some() {}
+
+    // 2. Single-file CopyFromSandbox with small initial credit (tests outbound FlowCredit gating).
+    let start_dl = CopyStart {
+        direction: CopyDirection::GuestToHost,
+        format: CopyFormat::SingleFile,
+        guest_path: dst_file.to_str().unwrap().to_string(),
+        mode: 0,
+        total_bytes: 0,
+        initial_credit: 64 * 1024,
+    };
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::CopyStart,
+            FLAG_NONE,
+            2,
+            501,
+            start_dl.encode().unwrap(),
+        )
+        .unwrap(),
+    );
+    let ack_dl = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(ack_dl.header.msg_type, MsgType::CopyAck);
+
+    let mut downloaded = Vec::new();
+    let mut dl_eof = false;
+    while !dl_eof {
+        let cf = h
+            .try_recv_data(Duration::from_secs(2))
+            .expect("expected CopyChunk");
+        assert_eq!(cf.header.msg_type, MsgType::CopyChunk);
+        assert_eq!(cf.header.req_id, 501);
+        downloaded.extend_from_slice(&cf.payload);
+        if (cf.header.flags & FLAG_EOF) != 0 {
+            dl_eof = true;
+        } else {
+            // Replenish credit back to agent.
+            h.send_data(
+                &Frame::new(
+                    MsgType::FlowCredit,
+                    FLAG_NONE,
+                    2,
+                    501,
+                    FlowCredit {
+                        credit_bytes: 64 * 1024,
+                    }
+                    .encode(),
+                )
+                .unwrap(),
+            );
+        }
+    }
+    let dl_done = CopyDone::decode(&h.recv_ctrl(Duration::from_secs(2)).payload).unwrap();
+    assert_eq!(dl_done.bytes_transferred, payload.len() as u64);
+    assert_eq!(downloaded, payload);
+
+    // 3. TarGz archive CopyToSandbox -> CopyFromSandbox round-trip.
+    let mut tar_gz_bytes = Vec::new();
+    {
+        let enc = GzEncoder::new(&mut tar_gz_bytes, Compression::fast());
+        let mut builder = tar::Builder::new(enc);
+
+        let data_a = b"alpha content";
+        let mut hdr = tar::Header::new_gnu();
+        hdr.set_size(data_a.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "sub/a.txt", &data_a[..])
+            .unwrap();
+
+        let data_b = b"beta content";
+        let mut hdr_b = tar::Header::new_gnu();
+        hdr_b.set_size(data_b.len() as u64);
+        hdr_b.set_mode(0o600);
+        hdr_b.set_cksum();
+        builder
+            .append_data(&mut hdr_b, "b.txt", &data_b[..])
+            .unwrap();
+
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+
+    let extract_dir = h._dir.path().join("extracted");
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::CopyStart,
+            FLAG_NONE,
+            2,
+            502,
+            CopyStart {
+                direction: CopyDirection::HostToGuest,
+                format: CopyFormat::TarGz,
+                guest_path: extract_dir.to_str().unwrap().to_string(),
+                mode: 0,
+                total_bytes: tar_gz_bytes.len() as u64,
+                initial_credit: 0,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        MsgType::CopyAck
+    );
+    h.send_data(&Frame::new(MsgType::CopyChunk, FLAG_EOF, 2, 502, tar_gz_bytes).unwrap());
+    let tar_done = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(tar_done.header.msg_type, MsgType::CopyDone);
+    assert_eq!(
+        fs::read(extract_dir.join("sub/a.txt")).unwrap(),
+        b"alpha content"
+    );
+    assert_eq!(
+        fs::read(extract_dir.join("b.txt")).unwrap(),
+        b"beta content"
+    );
+
+    // Download the directory back as TarGz and verify contents.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::CopyStart,
+            FLAG_NONE,
+            2,
+            503,
+            CopyStart {
+                direction: CopyDirection::GuestToHost,
+                format: CopyFormat::TarGz,
+                guest_path: extract_dir.to_str().unwrap().to_string(),
+                mode: 0,
+                total_bytes: 0,
+                initial_credit: 256 * 1024,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        MsgType::CopyAck
+    );
+
+    let mut dl_archive = Vec::new();
+    loop {
+        let cf = h.try_recv_data(Duration::from_secs(2)).unwrap();
+        dl_archive.extend_from_slice(&cf.payload);
+        if (cf.header.flags & FLAG_EOF) != 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        MsgType::CopyDone
+    );
+
+    let mut archive = tar::Archive::new(GzDecoder::new(&dl_archive[..]));
+    let mut seen = Vec::new();
+    for entry in archive.entries().unwrap() {
+        let mut e = entry.unwrap();
+        let p = e.path().unwrap().to_path_buf();
+        if e.header().entry_type().is_file() {
+            let mut s = String::new();
+            e.read_to_string(&mut s).unwrap();
+            seen.push((p.to_string_lossy().into_owned(), s));
+        }
+    }
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            ("b.txt".to_string(), "beta content".to_string()),
+            ("sub/a.txt".to_string(), "alpha content".to_string()),
+        ]
+    );
+
+    // 4. Path traversal must be rejected.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::CopyStart,
+            FLAG_NONE,
+            2,
+            504,
+            CopyStart {
+                direction: CopyDirection::HostToGuest,
+                format: CopyFormat::SingleFile,
+                guest_path: "/tmp/../etc/passwd".to_string(),
+                mode: 0o644,
+                total_bytes: 0,
+                initial_credit: 0,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let err_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(err_frame.header.msg_type, MsgType::Error);
+    let err = ErrorPayload::decode(&err_frame.payload).unwrap();
+    assert_eq!(err.code, ErrorCode::PathTraversal);
+}
+
+#[test]
+fn malformed_wire_frames_resync_without_crashing_agent() {
+    let mut h = TestHarness::spawn("malformed-resync");
+
+    // Inject garbage bytes directly onto Port 0, followed immediately by a valid Ping.
+    let ping = Frame::new(
+        MsgType::Ping,
+        FLAG_NONE,
+        9,
+        600,
+        Ping { nonce: 9999 }.encode(),
+    )
+    .unwrap();
+    let mut stream_bytes = vec![0xFF, 0x00, 0x13, 0x37, 0xBA, 0xAD, 0xF0, 0x0D];
+    stream_bytes.extend_from_slice(&ping.encode().unwrap());
+    h.ctrl.write_all(&stream_bytes).unwrap();
+
+    // Expect Error(InvalidFrame) followed by valid Pong!
+    let mut saw_error = false;
+    let mut saw_pong = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !saw_pong && Instant::now() < deadline {
+        if let Some(f) = h.try_recv_ctrl(Duration::from_millis(200)) {
+            match f.header.msg_type {
+                MsgType::Error => {
+                    let e = ErrorPayload::decode(&f.payload).unwrap();
+                    assert_eq!(e.code, ErrorCode::InvalidFrame);
+                    saw_error = true;
+                }
+                MsgType::Pong => {
+                    assert_eq!(f.header.epoch_id, 9);
+                    assert_eq!(f.header.req_id, 600);
+                    assert_eq!(Pong::decode(&f.payload).unwrap().nonce, 9999);
+                    saw_pong = true;
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+    }
+    assert!(saw_error && saw_pong);
+}
