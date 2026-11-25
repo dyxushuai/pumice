@@ -1,0 +1,43 @@
+# Mandatory Pumice MVP 1 guest kernel configuration fragment (x86_64).
+# Applied on top of Firecracker's CI microVM base config and verified by
+# tools/pumice-assets/build-assets.sh before emitting manifest.json.
+
+# VirtIO core, MMIO transport, multiport console, pmem, and entropy
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_CONSOLE=y
+CONFIG_VIRTIO_PMEM=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+
+# NVDIMM / DAX support for read-only virtio-pmem rootfs without guest page cache duplication
+CONFIG_ZONE_DEVICE=y
+CONFIG_LIBNVDIMM=y
+CONFIG_BLK_DEV_PMEM=y
+CONFIG_ND_BTT=y
+CONFIG_NVDIMM_DAX=y
+CONFIG_DAX=y
+CONFIG_FS_DAX=y
+CONFIG_FS_DAX_PMD=y
+
+# Filesystems: RO ext4 lower layer + RAM-backed tmpfs/overlayfs writable layer
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+CONFIG_OVERLAY_FS=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_UNIX98_PTYS=y
+
+# Firecracker ACPI discovery, serial console, and PID 1 event loop primitives
+CONFIG_ACPI=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_EPOLL=y
+CONFIG_SIGNALFD=y
+CONFIG_MAGIC_SYSRQ=y
