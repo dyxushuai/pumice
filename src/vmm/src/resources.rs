@@ -21,6 +21,7 @@ use crate::vmm_config::balloon::*;
 use crate::vmm_config::boot_source::{
     BootConfig, BootSource, BootSourceConfig, BootSourceConfigError,
 };
+use crate::vmm_config::console::{ConsoleBuilder, ConsoleConfigError, ConsoleDeviceConfig};
 use crate::vmm_config::device_passthrough::{
     DevicePassthroughConfig, DevicePassthroughConfigError, DevicePassthroughConfigs,
 };
@@ -66,6 +67,8 @@ pub enum ResourcesError {
     MachineConfig(#[from] MachineConfigError),
     /// Vsock device error: {0}
     VsockDevice(#[from] VsockConfigError),
+    /// Console device error: {0}
+    ConsoleDevice(#[from] ConsoleConfigError),
     /// Entropy device error: {0}
     EntropyConfig(#[from] EntropyDeviceError),
     /// Pmem device error: {0}
@@ -110,6 +113,8 @@ pub struct VmmConfig {
     #[serde(default)]
     pub network_interfaces: Vec<NetworkInterfaceConfig>,
     pub vsock: Option<VsockDeviceConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console: Option<ConsoleDeviceConfig>,
     pub entropy: Option<EntropyDeviceConfig>,
     #[serde(default, rename = "pmem")]
     pub pmem_devices: Vec<PmemConfig>,
@@ -135,6 +140,8 @@ pub struct VmResources {
     pub block: BlockBuilder,
     /// The vsock device.
     pub vsock: VsockBuilder,
+    /// The virtio-console multiport device.
+    pub console: ConsoleBuilder,
     /// The balloon device.
     pub balloon: BalloonBuilder,
     /// The network devices builder.
@@ -250,6 +257,10 @@ impl VmResources {
 
         if let Some(vsock_config) = vmm_config.vsock {
             resources.set_vsock_device(vsock_config)?;
+        }
+
+        if let Some(console_config) = vmm_config.console {
+            resources.set_console_device(console_config)?;
         }
 
         if let Some(balloon_config) = vmm_config.balloon {
@@ -502,6 +513,14 @@ impl VmResources {
         self.vsock.insert(config)
     }
 
+    /// Sets a virtio-console device to be attached when the VM starts.
+    pub fn set_console_device(
+        &mut self,
+        config: ConsoleDeviceConfig,
+    ) -> Result<(), ConsoleConfigError> {
+        self.console.insert(config)
+    }
+
     /// Sets the enclave config.
     pub fn set_enclave_config(&mut self, config: EnclaveConfig) {
         self.enclave = Some(config);
@@ -716,6 +735,7 @@ impl From<&VmResources> for VmmConfig {
             mmds_config: resources.mmds_config(),
             network_interfaces: resources.net_builder.configs(),
             vsock: resources.vsock.config(),
+            console: resources.console.config(),
             entropy: resources.entropy.config(),
             pmem_devices: resources.pmem.configs.clone(),
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots.
@@ -837,6 +857,7 @@ mod tests {
             boot_source: default_boot_cfg(),
             block: default_blocks(),
             vsock: Default::default(),
+            console: Default::default(),
             balloon: Default::default(),
             net_builder: default_net_builder(),
             mmds: None,

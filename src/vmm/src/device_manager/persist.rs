@@ -21,6 +21,8 @@ use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::balloon::persist::{BalloonConstructorArgs, BalloonState};
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::{BlockConstructorArgs, BlockState};
+use crate::devices::virtio::console::Console;
+use crate::devices::virtio::console::persist::{ConsoleConstructorArgs, ConsoleState};
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
 use crate::devices::virtio::mem::VirtioMem;
 use crate::devices::virtio::mem::persist::{VirtioMemConstructorArgs, VirtioMemState};
@@ -131,6 +133,8 @@ pub struct DeviceStates<Tr> {
     pub mmds: Option<MmdsState>,
     /// Entropy device state.
     pub entropy_device: Option<VirtioDeviceState<EntropyState, Tr>>,
+    /// Console device state.
+    pub console_device: Option<VirtioDeviceState<ConsoleState, Tr>>,
     /// Pmem device states.
     pub pmem_devices: Vec<VirtioDeviceState<PmemState, Tr>>,
     /// Memory device state.
@@ -146,6 +150,7 @@ impl<Tr> Default for DeviceStates<Tr> {
             balloon_device: None,
             mmds: None,
             entropy_device: None,
+            console_device: None,
             pmem_devices: Vec::new(),
             memory_device: None,
         }
@@ -416,6 +421,19 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
                         transport_state,
                     });
                 }
+                VirtioDeviceType::Console => {
+                    let console = locked_device
+                        .as_mut_any()
+                        .downcast_mut::<Console>()
+                        .unwrap();
+                    let device_state = console.save();
+
+                    states.console_device = Some(VirtioDeviceState {
+                        device_id,
+                        device_state,
+                        transport_state,
+                    });
+                }
                 VirtioDeviceType::Pmem => {
                     let pmem = locked_device.as_mut_any().downcast_mut::<Pmem>().unwrap();
                     let device_state = pmem.save();
@@ -633,6 +651,33 @@ impl<'a> Persist<'a> for MMIOVirtioDevices {
             )?;
         }
 
+        if let Some(console_state) = &state.console_device {
+            let ctor_args = ConsoleConstructorArgs {
+                mem: mem.clone(),
+                uds_path_override: None,
+                epoch_id_override: None,
+            };
+
+            let device = Arc::new(Mutex::new(Console::restore(
+                ctor_args,
+                &console_state.device_state,
+            )?));
+
+            constructor_args
+                .vm_resources
+                .console
+                .set_device(device.clone());
+
+            restore_helper(
+                device,
+                console_state.device_state.virtio_state.activated,
+                false,
+                &console_state.device_id,
+                &console_state.transport_state,
+                constructor_args.event_manager,
+            )?;
+        }
+
         // The pmem devices were restored from this state, see `DevicesState::restore_pmem_devices`.
         assert_eq!(
             constructor_args.pmem_devices.len(),
@@ -732,6 +777,7 @@ mod tests {
                 && self.net_devices == other.net_devices
                 && self.vsock_device == other.vsock_device
                 && self.entropy_device == other.entropy_device
+                && self.console_device == other.console_device
                 && self.memory_device == other.memory_device
         }
     }

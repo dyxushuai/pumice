@@ -141,6 +141,7 @@ use crate::devices::virtio::balloon::{
 };
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::console::Console;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
 use crate::devices::virtio::mem::device::VirtioMem;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemStatus};
@@ -158,6 +159,7 @@ use crate::rpc_interface::VmmActionError;
 use crate::vmm_config::HotplugDeviceConfig;
 use crate::vmm_config::balloon::BalloonDeviceConfig;
 use crate::vmm_config::boot_source::BootSourceConfig;
+use crate::vmm_config::console::ConsoleDeviceConfig;
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::EntropyDeviceConfig;
@@ -365,6 +367,7 @@ impl Vmm {
         let mut pmem = Vec::new();
         let mut balloon = None;
         let mut vsock = None;
+        let mut console = None;
         let mut entropy = None;
         let mut memory_hotplug = None;
         let mut mmds_ipv4_address = None;
@@ -410,6 +413,11 @@ impl Vmm {
                         entropy = Some(EntropyDeviceConfig::from(e));
                     }
                 }
+                VirtioDeviceType::Console => {
+                    if let Some(c) = device.as_any().downcast_ref::<Console>() {
+                        console = Some(ConsoleDeviceConfig::from(c));
+                    }
+                }
                 VirtioDeviceType::Mem => {
                     if let Some(m) = device.as_any().downcast_ref::<VirtioMem>() {
                         memory_hotplug = Some(MemoryHotplugConfig::from(m));
@@ -447,6 +455,7 @@ impl Vmm {
             mmds_config,
             network_interfaces: net,
             vsock,
+            console,
             entropy,
             pmem_devices: pmem,
             // serial_config is marked serde(skip) so that it doesnt end up in snapshots

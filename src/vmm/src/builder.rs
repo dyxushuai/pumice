@@ -31,6 +31,7 @@ use crate::device_manager::{
 use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::console::Console;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::devices::virtio::mem::{VIRTIO_MEM_DEFAULT_SLOT_SIZE_MIB, VirtioMem};
 use crate::devices::virtio::net::Net;
@@ -316,6 +317,16 @@ pub fn build_microvm_for_boot(
             &vm,
             &mut boot_cmdline,
             entropy,
+            event_manager,
+        )?;
+    }
+
+    if let Some(console) = vm_resources.console.get() {
+        attach_console_device(
+            &mut device_manager,
+            &vm,
+            &mut boot_cmdline,
+            console,
             event_manager,
         )?;
     }
@@ -706,6 +717,29 @@ fn attach_entropy_device(
         vm,
         id,
         entropy_device.clone(),
+        cmdline,
+        event_manager,
+        false,
+    )
+}
+
+fn attach_console_device(
+    device_manager: &mut DeviceManager,
+    vm: &Vm,
+    cmdline: &mut LoaderKernelCmdline,
+    console_device: &Arc<Mutex<Console>>,
+    event_manager: &mut EventManager,
+) -> Result<(), AttachDeviceError> {
+    let id = console_device
+        .lock()
+        .expect("Poisoned lock")
+        .id()
+        .to_string();
+
+    device_manager.attach_boot_virtio_device(
+        vm,
+        id,
+        console_device.clone(),
         cmdline,
         event_manager,
         false,

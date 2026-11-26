@@ -17,6 +17,8 @@ use crate::devices::virtio::balloon::Balloon;
 use crate::devices::virtio::balloon::persist::BalloonConstructorArgs;
 use crate::devices::virtio::block::device::Block;
 use crate::devices::virtio::block::persist::BlockConstructorArgs;
+use crate::devices::virtio::console::Console;
+use crate::devices::virtio::console::persist::ConsoleConstructorArgs;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
 use crate::devices::virtio::mem::VirtioMem;
 use crate::devices::virtio::mem::persist::VirtioMemConstructorArgs;
@@ -728,6 +730,19 @@ impl<'a> Persist<'a> for PciDevices {
                         transport_state,
                     })
                 }
+                VirtioDeviceType::Console => {
+                    let console_dev = locked_virtio_dev
+                        .as_mut_any()
+                        .downcast_mut::<Console>()
+                        .unwrap();
+                    let device_state = console_dev.save();
+
+                    state.console_device = Some(VirtioDeviceState {
+                        device_id: console_dev.id().to_string(),
+                        device_state,
+                        transport_state,
+                    })
+                }
                 VirtioDeviceType::Pmem => {
                     let pmem_dev = locked_virtio_dev
                         .as_mut_any()
@@ -925,6 +940,32 @@ impl<'a> Persist<'a> for PciDevices {
                 device,
                 &entropy_state.device_id,
                 &entropy_state.transport_state,
+                constructor_args.event_manager,
+            )?
+        }
+
+        if let Some(console_state) = &state.console_device {
+            let ctor_args = ConsoleConstructorArgs {
+                mem: mem.clone(),
+                uds_path_override: None,
+                epoch_id_override: None,
+            };
+
+            let device = Arc::new(Mutex::new(Console::restore(
+                ctor_args,
+                &console_state.device_state,
+            )?));
+
+            constructor_args
+                .vm_resources
+                .console
+                .set_device(device.clone());
+
+            pci_devices.restore_pci_device(
+                constructor_args.vm,
+                device,
+                &console_state.device_id,
+                &console_state.transport_state,
                 constructor_args.event_manager,
             )?
         }

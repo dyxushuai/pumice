@@ -4,6 +4,7 @@
 pub mod actions;
 pub mod balloon;
 pub mod boot_source;
+pub mod console;
 pub mod cpu_configuration;
 pub mod device_passthrough;
 pub mod drive;

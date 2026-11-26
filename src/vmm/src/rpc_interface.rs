@@ -27,6 +27,7 @@ use crate::vmm_config::balloon::{
     BalloonUpdateStatsConfig,
 };
 use crate::vmm_config::boot_source::{BootSourceConfig, BootSourceConfigError};
+use crate::vmm_config::console::{ConsoleConfigError, ConsoleDeviceConfig};
 use crate::vmm_config::device_passthrough::{
     DevicePassthroughConfig, DevicePassthroughConfigError,
 };
@@ -121,6 +122,9 @@ pub enum VmmAction {
     /// `VsockDeviceConfig` as input. This action can only be called before the microVM has
     /// booted.
     SetVsockDevice(VsockDeviceConfig),
+    /// Set the virtio-console multiport device using `ConsoleDeviceConfig` as input. This action
+    /// can only be called before the microVM has booted.
+    SetConsoleDevice(ConsoleDeviceConfig),
     /// Set the entropy device using `EntropyDeviceConfig` as input. This action can only be called
     /// before the microVM has booted.
     SetEntropyDevice(EntropyDeviceConfig),
@@ -223,6 +227,8 @@ pub enum VmmActionError {
     StartMicrovm(#[from] StartMicrovmError),
     /// Vsock config error: {0}
     VsockConfig(#[from] VsockConfigError),
+    /// Console config error: {0}
+    ConsoleConfig(#[from] ConsoleConfigError),
     /// Enclave config error: {0}
     EnclaveConfig(#[from] EnclaveConfigError),
     /// Device ID in use
@@ -521,6 +527,7 @@ impl<'a> PrebootApiController<'a> {
             ),
             SetBalloonDevice(config) => self.set_balloon_device(config),
             SetVsockDevice(config) => self.set_vsock_device(config),
+            SetConsoleDevice(config) => self.set_console_device(config),
             SetMmdsConfiguration(config) => self.set_mmds_config(config),
             StartMicroVm => self.start_microvm(),
             UpdateMachineConfiguration(config) => self.update_machine_config(config),
@@ -649,6 +656,14 @@ impl<'a> PrebootApiController<'a> {
             .set_vsock_device(cfg)
             .map(|()| VmmData::Empty)
             .map_err(VmmActionError::VsockConfig)
+    }
+
+    fn set_console_device(&mut self, cfg: ConsoleDeviceConfig) -> Result<VmmData, VmmActionError> {
+        self.boot_path = true;
+        self.vm_resources
+            .set_console_device(cfg)
+            .map(|()| VmmData::Empty)
+            .map_err(VmmActionError::ConsoleConfig)
     }
 
     fn set_entropy_device(&mut self, cfg: EntropyDeviceConfig) -> Result<VmmData, VmmActionError> {
@@ -959,6 +974,7 @@ impl RuntimeApiController {
             | SetBalloonDevice(_)
             | SetEnclaveConfig(_)
             | SetVsockDevice(_)
+            | SetConsoleDevice(_)
             | SetMmdsConfiguration(_)
             | SetEntropyDevice(_)
             | SetMemoryHotplugDevice(_)

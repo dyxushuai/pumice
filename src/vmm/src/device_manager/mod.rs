@@ -41,6 +41,7 @@ use crate::devices::virtio::ActivateError;
 use crate::devices::virtio::balloon::BalloonError;
 use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::block::device::Block;
+use crate::devices::virtio::console::persist::ConsolePersistError;
 use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceId, VirtioDeviceType};
 use crate::devices::virtio::mem::persist::VirtioMemPersistError;
 use crate::devices::virtio::net::Net;
@@ -927,6 +928,8 @@ pub enum DevicePersistError {
     MmdsConfig(#[from] MmdsConfigError),
     /// Entropy: {0}
     Entropy(#[from] EntropyPersistError),
+    /// Console: {0}
+    Console(#[from] ConsolePersistError),
     /// virtio-mem: {0}
     VirtioMem(#[from] VirtioMemPersistError),
     /// Could not activate device: {0}
