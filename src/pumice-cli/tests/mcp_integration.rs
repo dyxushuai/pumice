@@ -227,6 +227,31 @@ async fn mcp_truncation_timeout_and_cancellation_propagation() {
     assert!(stdout_str.ends_with(":TAILOUT"));
     assert!(stdout_str.contains("truncated"));
 
+    // 2a. Zero timeout must be rejected to match schema (`minimum: 1`)
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_run",
+            "arguments": {
+                "sandbox_id": sb_id,
+                "argv": ["echo", "nope"],
+                "timeout_ms": 0
+            }
+        }
+    }))
+    .await;
+    let zero_timeout_resp = mcp.recv().await;
+    assert_eq!(zero_timeout_resp["id"], 30);
+    assert_eq!(zero_timeout_resp["result"]["isError"], true);
+    assert!(
+        zero_timeout_resp["result"]["structuredContent"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("timeout_ms")
+    );
+
     // 2. Timeout propagation (`timeout_ms: 120` on 10s sleep)
     let timed = mcp
         .call_tool(

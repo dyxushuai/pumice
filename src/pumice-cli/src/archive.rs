@@ -1,8 +1,8 @@
 //! Safe single-file and `.tar.gz` streaming/extraction helpers for `sandbox cp`.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -308,29 +308,43 @@ pub fn extract_tar_safe(
             continue;
         }
 
-        let target = canonical_root.join(&rel_path);
-        ensure_within_root(&canonical_root, &target)?;
+        ensure_no_symlink_components(&canonical_root, &rel_path)?;
 
         match entry_type {
             EntryType::Directory => {
-                fs::create_dir_all(&target)
-                    .with_context(|| format!("failed to create directory {}", target.display()))?;
+                let _ = create_dir_chain_no_symlinks(&canonical_root, &rel_path)?;
             }
             EntryType::Regular | EntryType::Continuous => {
                 total_files = total_files.saturating_add(1);
                 if total_files > u64::from(limits.max_files) {
                     bail!("archive exceeded max_files limit ({})", limits.max_files);
                 }
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
+                let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+                let file_name = rel_path
+                    .file_name()
+                    .context("regular tar entry missing filename")?;
+                let canonical_parent = create_dir_chain_no_symlinks(&canonical_root, parent_rel)?;
+                let target = canonical_parent.join(file_name);
+                if let Ok(meta) = fs::symlink_metadata(&target)
+                    && meta.file_type().is_symlink()
+                {
+                    bail!(
+                        "unsafe tar entry rejected: target {} is a symlink",
+                        target.display()
+                    );
                 }
-                let mut out = File::create(&target)
+                let mut out = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .truncate(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&target)
                     .with_context(|| format!("failed to create file {}", target.display()))?;
                 let copied = copy_with_limit(&mut entry, &mut out, limits.max_bytes - total_bytes)?;
                 total_bytes = total_bytes.saturating_add(copied);
 
                 if let Ok(mode) = entry.header().mode() {
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                    let _ = out.set_permissions(fs::Permissions::from_mode(mode & 0o777));
                 }
             }
             EntryType::Symlink => {
@@ -343,12 +357,23 @@ pub fn extract_tar_safe(
                     .context("invalid symlink target")?
                     .context("symlink entry missing link target")?
                     .into_owned();
-                validate_symlink_target(&canonical_root, &target, &link_target)?;
-                if let Some(parent) = target.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                if target.exists() || target.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&target);
+                let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+                let file_name = rel_path
+                    .file_name()
+                    .context("symlink tar entry missing filename")?;
+                let canonical_parent = create_dir_chain_no_symlinks(&canonical_root, parent_rel)?;
+                let target = canonical_parent.join(file_name);
+                validate_symlink_target(&canonical_root, &canonical_parent, &target, &link_target)?;
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.file_type().is_symlink() {
+                        bail!(
+                            "unsafe tar entry rejected: refusing to overwrite existing symlink {}",
+                            target.display()
+                        );
+                    }
+                    fs::remove_file(&target).with_context(|| {
+                        format!("failed to replace existing file {}", target.display())
+                    })?;
                 }
                 symlink(&link_target, &target).with_context(|| {
                     format!(
@@ -399,29 +424,95 @@ fn sanitize_relative_path(path: &Path) -> Result<PathBuf> {
     Ok(clean)
 }
 
-fn ensure_within_root(canonical_root: &Path, candidate: &Path) -> Result<()> {
-    // Walk up to the nearest existing ancestor and confirm it stays within canonical_root.
-    let mut ancestor = candidate;
-    while !ancestor.exists() {
-        match ancestor.parent() {
-            Some(p) => ancestor = p,
-            None => break,
+fn ensure_no_symlink_components(canonical_root: &Path, rel_path: &Path) -> Result<()> {
+    let mut cur = canonical_root.to_path_buf();
+    let mut components = rel_path.components().peekable();
+    while let Some(comp) = components.next() {
+        let Component::Normal(part) = comp else {
+            bail!(
+                "unsafe tar entry rejected: non-normal component in {}",
+                rel_path.display()
+            );
+        };
+        let is_leaf = components.peek().is_none();
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "unsafe tar entry rejected: {} traverses or overwrites symlink {}",
+                        rel_path.display(),
+                        cur.display()
+                    );
+                }
+                if !is_leaf && !meta.is_dir() {
+                    bail!(
+                        "unsafe tar entry rejected: ancestor {} is not a directory",
+                        cur.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect extraction path {}", cur.display())
+                });
+            }
         }
-    }
-    let resolved = fs::canonicalize(ancestor)
-        .with_context(|| format!("failed to canonicalize ancestor {}", ancestor.display()))?;
-    if !resolved.starts_with(canonical_root) {
-        bail!(
-            "unsafe tar entry rejected: {} escapes destination root {}",
-            candidate.display(),
-            canonical_root.display()
-        );
     }
     Ok(())
 }
 
+fn create_dir_chain_no_symlinks(canonical_root: &Path, rel_dir: &Path) -> Result<PathBuf> {
+    let mut cur = canonical_root.to_path_buf();
+    for comp in rel_dir.components() {
+        let Component::Normal(part) = comp else {
+            bail!(
+                "unsafe tar entry rejected: non-normal directory component in {}",
+                rel_dir.display()
+            );
+        };
+        cur.push(part);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    bail!(
+                        "unsafe tar entry rejected: ancestor {} is a symlink",
+                        cur.display()
+                    );
+                }
+                if !meta.is_dir() {
+                    bail!(
+                        "unsafe tar entry rejected: ancestor {} is not a directory",
+                        cur.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)
+                    .with_context(|| format!("failed to create directory {}", cur.display()))?;
+            }
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect directory {}", cur.display()));
+            }
+        }
+    }
+    let resolved = fs::canonicalize(&cur)
+        .with_context(|| format!("failed to canonicalize directory {}", cur.display()))?;
+    if !resolved.starts_with(canonical_root) {
+        bail!(
+            "unsafe tar entry rejected: {} escapes destination root {}",
+            cur.display(),
+            canonical_root.display()
+        );
+    }
+    Ok(resolved)
+}
+
 fn validate_symlink_target(
     canonical_root: &Path,
+    canonical_parent: &Path,
     link_path: &Path,
     link_target: &Path,
 ) -> Result<()> {
@@ -431,12 +522,32 @@ fn validate_symlink_target(
             link_target.display()
         );
     }
-    let link_parent = link_path.parent().unwrap_or(canonical_root);
-    let mut normalized = link_parent.to_path_buf();
+    let mut normalized = canonical_parent.to_path_buf();
     for comp in link_target.components() {
         match comp {
             Component::CurDir => {}
-            Component::Normal(p) => normalized.push(p),
+            Component::Normal(p) => {
+                normalized.push(p);
+                if let Ok(meta) = fs::symlink_metadata(&normalized)
+                    && meta.file_type().is_symlink()
+                {
+                    let resolved = fs::canonicalize(&normalized).with_context(|| {
+                        format!(
+                            "unsafe tar symlink rejected: {} traverses unresolvable symlink {}",
+                            link_path.display(),
+                            normalized.display()
+                        )
+                    })?;
+                    if !resolved.starts_with(canonical_root) {
+                        bail!(
+                            "unsafe tar symlink rejected: {} -> {} escapes root",
+                            link_path.display(),
+                            link_target.display()
+                        );
+                    }
+                    normalized = resolved;
+                }
+            }
             Component::ParentDir => {
                 if !normalized.pop() || !normalized.starts_with(canonical_root) {
                     bail!(
@@ -552,5 +663,103 @@ mod tests {
         let err =
             extract_tar_safe(dst.path(), &raw_tar, false, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("escapes root"), "err={err}");
+    }
+
+    #[test]
+    fn extract_rejects_symlink_chain_tar_slip() {
+        let mut builder = Builder::new(Vec::new());
+
+        // Entry 1: `d -> .`
+        let mut h1 = Header::new_gnu();
+        h1.set_size(0);
+        h1.set_mode(0o777);
+        h1.set_entry_type(EntryType::Symlink);
+        builder.append_link(&mut h1, "d", ".").unwrap();
+
+        // Entry 2: `d/pwn -> ../escaped.txt`
+        let mut h2 = Header::new_gnu();
+        h2.set_size(0);
+        h2.set_mode(0o777);
+        h2.set_entry_type(EntryType::Symlink);
+        builder
+            .append_link(&mut h2, "d/pwn", "../escaped.txt")
+            .unwrap();
+
+        // Entry 3: regular file `pwn`
+        let mut h3 = Header::new_gnu();
+        h3.set_size(6);
+        h3.set_mode(0o644);
+        h3.set_entry_type(EntryType::Regular);
+        builder.append_data(&mut h3, "pwn", &b"pwned!"[..]).unwrap();
+
+        let raw_tar = builder.into_inner().unwrap();
+
+        let outer = tempfile::tempdir().unwrap();
+        let dest = outer.path().join("dest");
+        let escaped = outer.path().join("escaped.txt");
+
+        let err = extract_tar_safe(&dest, &raw_tar, false, ExtractLimits::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink rejection error, got: {err}"
+        );
+        assert!(
+            !escaped.exists(),
+            "tar-slip wrote outside dest_root: {}",
+            escaped.display()
+        );
+    }
+
+    #[test]
+    fn extract_rejects_overwrite_through_dangling_symlink() {
+        let outer = tempfile::tempdir().unwrap();
+        let dest = outer.path().join("dest");
+        fs::create_dir_all(&dest).unwrap();
+        let escaped = outer.path().join("escaped.txt");
+        symlink("../escaped.txt", dest.join("pwn")).unwrap();
+
+        let mut builder = Builder::new(Vec::new());
+        let mut hdr = Header::new_gnu();
+        hdr.set_size(6);
+        hdr.set_mode(0o644);
+        hdr.set_entry_type(EntryType::Regular);
+        builder
+            .append_data(&mut hdr, "pwn", &b"pwned!"[..])
+            .unwrap();
+        let raw_tar = builder.into_inner().unwrap();
+
+        let err = extract_tar_safe(&dest, &raw_tar, false, ExtractLimits::default()).unwrap_err();
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink rejection error, got: {err}"
+        );
+        assert!(!escaped.exists());
+    }
+
+    #[test]
+    fn extract_rejects_multi_hop_symlink_escape() {
+        let mut builder = Builder::new(Vec::new());
+
+        let mut h1 = Header::new_gnu();
+        h1.set_size(0);
+        h1.set_mode(0o777);
+        h1.set_entry_type(EntryType::Symlink);
+        builder.append_link(&mut h1, "a/b/sub", "../..").unwrap();
+
+        let mut h2 = Header::new_gnu();
+        h2.set_size(0);
+        h2.set_mode(0o777);
+        h2.set_entry_type(EntryType::Symlink);
+        builder
+            .append_link(&mut h2, "a/b/esc", "sub/../escaped.txt")
+            .unwrap();
+
+        let raw_tar = builder.into_inner().unwrap();
+
+        let outer = tempfile::tempdir().unwrap();
+        let dest = outer.path().join("dest");
+        let err = extract_tar_safe(&dest, &raw_tar, false, ExtractLimits::default()).unwrap_err();
+        assert!(err.to_string().contains("escapes root"), "err={err}");
+        assert!(!outer.path().join("escaped.txt").exists());
     }
 }

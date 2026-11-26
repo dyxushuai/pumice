@@ -277,6 +277,7 @@ where
                     };
                     let _ = out_clone.send(response);
                 });
+                handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
                 handles.push(handle);
             }
             other => {

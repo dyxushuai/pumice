@@ -513,9 +513,11 @@ async fn run_tool_sandbox_run(
         bail!("`argv` must contain at least one element");
     }
 
-    let timeout_ms = opt_u64(&args, "timeout_ms")?
-        .unwrap_or(DEFAULT_MCP_TIMEOUT_MS)
-        .min(MAX_MCP_TIMEOUT_MS);
+    let timeout_ms = match opt_u64(&args, "timeout_ms")? {
+        Some(0) => bail!("`timeout_ms` must be >= 1"),
+        Some(v) => v.min(MAX_MCP_TIMEOUT_MS),
+        None => DEFAULT_MCP_TIMEOUT_MS,
+    };
     let max_output_bytes = match opt_u64(&args, "max_output_bytes")? {
         Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
         None => default_max_output_bytes,
