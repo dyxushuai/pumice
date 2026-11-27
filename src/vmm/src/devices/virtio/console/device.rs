@@ -364,7 +364,7 @@ impl Console {
         let mem = active.mem.clone();
         let mut used_any = false;
 
-        while let Some(head) = self.queues[CTRL_TXQ].pop()? {
+        while let Some(head) = self.queues[CTRL_TXQ].pop_or_enable_notification()? {
             let head_idx = head.index;
             used_any = true;
 
@@ -481,7 +481,7 @@ impl Console {
         let mut used_any = false;
 
         while let Some(msg) = self.pending_ctrl_events.front() {
-            let Some(head) = self.queues[CTRL_RXQ].pop()? else {
+            let Some(head) = self.queues[CTRL_RXQ].pop_or_enable_notification()? else {
                 break;
             };
             let head_idx = head.index;
@@ -531,6 +531,14 @@ impl Console {
     /// Drain guest -> host TX queue for `port_idx` (`q1` or `q5`), validating each binary wire
     /// frame in host memory (zero TOCTOU) and filtering stale epochs before forwarding to `ipc`.
     pub fn process_port_tx(&mut self, port_idx: usize) -> Result<bool, InvalidAvailIdx> {
+        self.process_port_tx_inner(port_idx, true)
+    }
+
+    fn process_port_tx_inner(
+        &mut self,
+        port_idx: usize,
+        enable_notifs: bool,
+    ) -> Result<bool, InvalidAvailIdx> {
         let Some(active) = self.device_state.active_state() else {
             return Ok(false);
         };
@@ -539,7 +547,15 @@ impl Console {
         let mut used_any = false;
         let mut chunk_buf = [0u8; GUEST_TX_CHUNK_SIZE];
 
-        while let Some(head) = self.queues[txq_idx].pop()? {
+        loop {
+            let head = if enable_notifs {
+                self.queues[txq_idx].pop_or_enable_notification()?
+            } else {
+                self.queues[txq_idx].pop()?
+            };
+            let Some(head) = head else {
+                break;
+            };
             let head_idx = head.index;
             used_any = true;
 
@@ -631,6 +647,14 @@ impl Console {
     /// Deliver queued host -> guest frames into writable RX buffers of `port_idx` (`q0` or `q4`).
     /// Uses `IoVecBufferMut::write_all_volatile_at` so every written guest page is marked dirty.
     pub fn process_port_rx(&mut self, port_idx: usize) -> Result<bool, InvalidAvailIdx> {
+        self.process_port_rx_inner(port_idx, true)
+    }
+
+    fn process_port_rx_inner(
+        &mut self,
+        port_idx: usize,
+        enable_notifs: bool,
+    ) -> Result<bool, InvalidAvailIdx> {
         let Some(active) = self.device_state.active_state() else {
             return Ok(false);
         };
@@ -639,7 +663,12 @@ impl Console {
         let mut used_any = false;
 
         while !self.ports[port_idx].rx_queue.is_empty() {
-            let Some(head) = self.queues[rxq_idx].pop()? else {
+            let head = if enable_notifs {
+                self.queues[rxq_idx].pop_or_enable_notification()?
+            } else {
+                self.queues[rxq_idx].pop()?
+            };
+            let Some(head) = head else {
                 break;
             };
             let head_idx = head.index;
@@ -711,6 +740,10 @@ impl Console {
 
     /// Process all 6 virtqueues in a single non-blocking pass. Returns `true` if any work was done.
     pub fn process_all_queues(&mut self) -> Result<bool, InvalidAvailIdx> {
+        self.process_all_queues_inner(true)
+    }
+
+    fn process_all_queues_inner(&mut self, enable_notifs: bool) -> Result<bool, InvalidAvailIdx> {
         let mut progress = false;
         if self.process_ctrl_tx()? {
             progress = true;
@@ -718,16 +751,16 @@ impl Console {
         if self.process_ctrl_rx()? {
             progress = true;
         }
-        if self.process_port_tx(0)? {
+        if self.process_port_tx_inner(0, enable_notifs)? {
             progress = true;
         }
-        if self.process_port_rx(0)? {
+        if self.process_port_rx_inner(0, enable_notifs)? {
             progress = true;
         }
-        if self.process_port_tx(1)? {
+        if self.process_port_tx_inner(1, enable_notifs)? {
             progress = true;
         }
-        if self.process_port_rx(1)? {
+        if self.process_port_rx_inner(1, enable_notifs)? {
             progress = true;
         }
         Ok(progress)
@@ -770,6 +803,12 @@ impl Console {
             return Ok(false);
         };
         let mem = active.mem.clone();
+
+        // Drain any stale eventfd notifications that arrived before suppression took effect.
+        for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
+            let _ = self.queue_events[q_idx].read();
+        }
+
         for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
             let q = &mut self.queues[q_idx];
             if !q.config.ready {
@@ -784,11 +823,6 @@ impl Console {
 
         // Pair with the guest driver's barrier before reading avail.idx.
         fence(Ordering::SeqCst);
-
-        // Drain any stale eventfd notifications that arrived before suppression took effect.
-        for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
-            let _ = self.queue_events[q_idx].read();
-        }
 
         let mut has_pending = false;
         for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
@@ -840,7 +874,7 @@ impl Console {
 
         while last_activity.elapsed() < spin_window && burst_start.elapsed() < max_burst {
             let ipc_work = self.poll_ipc();
-            let q_work = self.process_all_queues()?;
+            let q_work = self.process_all_queues_inner(false)?;
             if ipc_work || q_work {
                 last_activity = Instant::now();
             } else {
@@ -1647,5 +1681,141 @@ pub(crate) mod tests {
         let explicit_epoch = h.console.rollback_in_place(&c0_state, Some(42)).unwrap();
         assert_eq!(explicit_epoch, 42);
         assert_eq!(h.console.epoch_id(), 42);
+    }
+
+    #[test]
+    fn test_event_idx_advances_ctrl_and_data_queues_without_spin() {
+        // Linux's `vring_need_event(event_idx, new_idx, old_idx)` check.
+        let vring_need_event = |event_idx: u16, new_idx: u16, old_idx: u16| -> bool {
+            new_idx.wrapping_sub(event_idx).wrapping_sub(1) < new_idx.wrapping_sub(old_idx)
+        };
+
+        let mem = single_region_mem_dirty_tracking(0x10_0000);
+        // `TestConsoleHarness::new` configures `spin_window_us = 0` and negotiates EVENT_IDX.
+        let mut h = TestConsoleHarness::new(&mem, true);
+        assert_eq!(h.console.spin_window_us(), 0);
+
+        // 1. CTRL_TXQ + CTRL_RXQ:
+        // Post only 1 CTRL_RXQ buffer before DEVICE_READY (which queues 2 PORT_ADD events) so
+        // CTRL_RXQ runs dry with a pending event and must arm avail_event = 1.
+        h.push_rx_buf(CTRL_RXQ, 0, 0x40000, 64);
+
+        // Step A: guest sends DEVICE_READY (avail.idx: 0 -> 1).
+        assert!(vring_need_event(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            1,
+            0
+        ));
+        let dev_ready = Console::encode_ctrl_msg(0, VIRTIO_CONSOLE_DEVICE_READY, 1, &[]);
+        h.push_tx_buf(CTRL_TXQ, 0, 0x41000, &dev_ready);
+        assert!(h.console.process_ctrl_tx().unwrap());
+        assert_eq!(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            1,
+            "CTRL_TXQ avail_event must advance to 1 after DEVICE_READY"
+        );
+
+        assert!(h.console.process_ctrl_rx().unwrap());
+        assert_eq!(
+            h.console.queues[CTRL_RXQ].used_ring_avail_event_get(),
+            1,
+            "CTRL_RXQ avail_event must advance to 1 when pending events outlast RX buffers"
+        );
+        // Refilling CTRL_RXQ (1 -> 2) must trigger a guest kick under EVENT_IDX.
+        assert!(vring_need_event(
+            h.console.queues[CTRL_RXQ].used_ring_avail_event_get(),
+            2,
+            1
+        ));
+        h.push_rx_buf(CTRL_RXQ, 1, 0x40100, 64);
+        assert!(h.console.process_ctrl_rx().unwrap());
+
+        // Step B: guest sends PORT_READY(0) (avail.idx: 1 -> 2) — must need event!
+        assert!(vring_need_event(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            2,
+            1
+        ));
+        let port0_ready = Console::encode_ctrl_msg(0, VIRTIO_CONSOLE_PORT_READY, 1, &[]);
+        h.push_tx_buf(CTRL_TXQ, 1, 0x41100, &port0_ready);
+        assert!(h.console.process_ctrl_tx().unwrap());
+        assert_eq!(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            2,
+            "CTRL_TXQ avail_event must advance to 2 after PORT_READY"
+        );
+
+        // Step C: guest sends PORT_OPEN(0) (avail.idx: 2 -> 3) — must need event!
+        assert!(vring_need_event(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            3,
+            2
+        ));
+        let port0_open = Console::encode_ctrl_msg(0, VIRTIO_CONSOLE_PORT_OPEN, 1, &[]);
+        h.push_tx_buf(CTRL_TXQ, 2, 0x41200, &port0_open);
+        assert!(h.console.process_ctrl_tx().unwrap());
+        assert_eq!(
+            h.console.queues[CTRL_TXQ].used_ring_avail_event_get(),
+            3,
+            "CTRL_TXQ avail_event must advance to 3 after PORT_OPEN"
+        );
+
+        // 2. PORT0_TXQ and PORT1_TXQ with spin_window_us == 0:
+        for (port_idx, txq_idx, msg_type, base_addr) in [
+            (0usize, PORT0_TXQ, 0x03u8, 0x50000u64),
+            (1usize, PORT1_TXQ, 0x20u8, 0x52000u64),
+        ] {
+            for seq in 0..3u16 {
+                let next_idx = seq + 1;
+                assert!(
+                    vring_need_event(
+                        h.console.queues[txq_idx].used_ring_avail_event_get(),
+                        next_idx,
+                        seq
+                    ),
+                    "port {port_idx} TX seq {seq} must require guest kick"
+                );
+                let frame = make_wire_frame(msg_type, 0, u64::from(seq), b"tx");
+                h.push_tx_buf(txq_idx, seq, base_addr + u64::from(seq) * 0x100, &frame);
+                assert!(h.console.process_port_tx(port_idx).unwrap());
+                assert_eq!(
+                    h.console.queues[txq_idx].used_ring_avail_event_get(),
+                    next_idx,
+                    "port {port_idx} TX avail_event must advance to {next_idx}"
+                );
+            }
+        }
+
+        // 3. PORT0_RXQ and PORT1_RXQ with spin_window_us == 0:
+        // Queue 2 host->guest frames while guest has only 1 RX buffer posted; queue must arm
+        // avail_event = 1 so guest refill (1 -> 2) triggers notification and drains frame 2.
+        for (port_idx, rxq_idx, msg_type, base_addr) in [
+            (0usize, PORT0_RXQ, 0x02u8, 0x60000u64),
+            (1usize, PORT1_RXQ, 0x22u8, 0x62000u64),
+        ] {
+            h.push_rx_buf(rxq_idx, 0, base_addr, 256);
+            h.console.ports[port_idx].enqueue_rx(make_wire_frame(msg_type, 0, 1, b"rx-1"));
+            h.console.ports[port_idx].enqueue_rx(make_wire_frame(msg_type, 0, 2, b"rx-2"));
+
+            assert!(h.console.process_port_rx(port_idx).unwrap());
+            assert_eq!(
+                h.console.ports[port_idx].rx_queue.len(),
+                1,
+                "second frame should remain queued until guest refills RX"
+            );
+            assert_eq!(
+                h.console.queues[rxq_idx].used_ring_avail_event_get(),
+                1,
+                "port {port_idx} RX avail_event must advance to 1 when RX ring runs dry"
+            );
+            assert!(
+                vring_need_event(h.console.queues[rxq_idx].used_ring_avail_event_get(), 2, 1),
+                "port {port_idx} RX refill (1 -> 2) must require guest kick"
+            );
+
+            h.push_rx_buf(rxq_idx, 1, base_addr + 0x200, 256);
+            assert!(h.console.process_port_rx(port_idx).unwrap());
+            assert!(h.console.ports[port_idx].rx_queue.is_empty());
+        }
     }
 }
