@@ -69,6 +69,10 @@ if [[ "${ROOTFS_FS}" == "auto" ]]; then
         else
             EXPECTED_FS="ext4"
         fi
+    elif grep -qE '"filename"[[:space:]]*:[[:space:]]*"rootfs\.erofs"' "${MANIFEST}" \
+        || [[ ! -f "${ASSETS_DIR}/rootfs.ext4" && -f "${ASSETS_DIR}/rootfs.erofs" ]]; then
+        ROOTFS_NAME="rootfs.erofs"
+        EXPECTED_FS="erofs"
     fi
 elif [[ "${ROOTFS_FS}" == "erofs" ]]; then
     ROOTFS_NAME="rootfs.erofs"
@@ -115,17 +119,31 @@ if [[ "${EXPECTED_FS}" == "erofs" ]]; then
     [[ "${SB_MAGIC}" == "e2e1f5e0" ]] || die "${ROOTFS_NAME} is not a valid EROFS image (magic=${SB_MAGIC})"
     BLKSZBITS_HEX="$(od -An -tx1 -j1036 -N1 "${ROOTFS}" | tr -d ' \n')"
     [[ $(( 1 << 16#${BLKSZBITS_HEX} )) -eq 4096 ]] || die "${ROOTFS_NAME} block size is not 4096B (required for DAX)"
+    FEATURE_INCOMPAT="$(od -An -tu4 -j1104 -N4 "${ROOTFS}" | tr -d ' \n')"
+    [[ $(( FEATURE_INCOMPAT & 0x04 )) -ne 0 ]] || die "${ROOTFS_NAME} lacks EROFS_FEATURE_INCOMPAT_CHUNKED_FILE (feature_incompat=${FEATURE_INCOMPAT})"
+    [[ $(( FEATURE_INCOMPAT & 0x32 )) -eq 0 ]] || die "${ROOTFS_NAME} has compressed incompat features incompatible with FS_DAX (feature_incompat=${FEATURE_INCOMPAT})"
 fi
 
 # 3. Verify mandatory kernel configs if vmlinux.config is present
 if [[ -f "${VMLINUX_CFG}" ]]; then
+    EROFS_MISSING=()
     while IFS= read -r line; do
         line="${line%%#*}"
         line="$(printf '%s' "${line}" | tr -d '[:space:]')"
         [[ -n "${line}" ]] || continue
-        grep -qxF "${line}" "${VMLINUX_CFG}" || die "Missing mandatory config in ${VMLINUX_CFG}: ${line}"
+        if ! grep -qxF "${line}" "${VMLINUX_CFG}"; then
+            if [[ "${EXPECTED_FS}" == "ext4" && "${line}" == CONFIG_EROFS_FS* ]]; then
+                EROFS_MISSING+=("${line}")
+            else
+                die "Missing mandatory config in ${VMLINUX_CFG}: ${line}"
+            fi
+        fi
     done < "${SCRIPT_DIR}/kernel.fragment"
-    printf '[smoke-boot] Verified all mandatory CONFIG_* flags in vmlinux.config\n'
+    if [[ ${#EROFS_MISSING[@]} -gt 0 ]]; then
+        printf '[smoke-boot] WARNING: Pre-EROFS ext4 kernel config lacks (%s); rebuild vmlinux for EROFS support\n' "${EROFS_MISSING[*]}"
+    else
+        printf '[smoke-boot] Verified all mandatory CONFIG_* flags in vmlinux.config\n'
+    fi
 fi
 
 TMP_DIR="$(mktemp -d /tmp/pumice-smoke-boot.XXXXXX)"

@@ -128,12 +128,16 @@ if [[ -n "${AGENT_BIN}" ]]; then
     [[ "${ELF_MAGIC}" == "7f454c46" ]] || die "--agent-bin is not an ELF binary: ${AGENT_BIN}"
 fi
 
-# Verify every CONFIG_*=y symbol in kernel.fragment is enabled in the target .config.
+# Verify every mandatory CONFIG_*=y symbol in kernel.fragment is enabled in the target .config.
+# Pass require_erofs=0 when reusing a prebuilt kernel solely for an ext4 rootfs rebuild so older
+# pre-EROFS ext4 assets remain usable while newly built kernels and EROFS builds strictly require EROFS.
 verify_kernel_config() {
     local cfg="$1"
+    local require_erofs="${2:-1}"
     [[ -f "${cfg}" ]] || die "Kernel config not found: ${cfg}"
 
     local missing=()
+    local erofs_missing=()
     local line
     while IFS= read -r line; do
         # Strip comments and blank lines
@@ -141,7 +145,11 @@ verify_kernel_config() {
         line="$(printf '%s' "${line}" | tr -d '[:space:]')"
         [[ -n "${line}" ]] || continue
         if ! grep -qxF "${line}" "${cfg}"; then
-            missing+=("${line}")
+            if [[ "${require_erofs}" -eq 0 && "${line}" == CONFIG_EROFS_FS* ]]; then
+                erofs_missing+=("${line}")
+            else
+                missing+=("${line}")
+            fi
         fi
     done < "${FRAGMENT_FILE}"
 
@@ -151,9 +159,13 @@ verify_kernel_config() {
         exit 1
     fi
 
-    local count
-    count="$(grep -cE '^CONFIG_[A-Z0-9_]+=' "${FRAGMENT_FILE}")"
-    log "Verified all ${count} mandatory CONFIG_* symbols in ${cfg}"
+    if [[ ${#erofs_missing[@]} -gt 0 ]]; then
+        log "WARNING: Reused ext4-only kernel config ${cfg} lacks EROFS symbols (${erofs_missing[*]}); rebuild vmlinux before using --rootfs-fs erofs|both"
+    else
+        local count
+        count="$(grep -cE '^CONFIG_[A-Z0-9_]+=' "${FRAGMENT_FILE}")"
+        log "Verified all ${count} mandatory CONFIG_* symbols in ${cfg}"
+    fi
 }
 
 resolve_base_config() {
@@ -181,10 +193,15 @@ build_or_verify_kernel() {
     local out_vmlinux="${OUTPUT_DIR}/vmlinux"
     local out_config="${OUTPUT_DIR}/vmlinux.config"
 
+    local require_erofs_prebuilt=1
+    if [[ "${ROOTFS_FS}" == "ext4" ]]; then
+        require_erofs_prebuilt=0
+    fi
+
     if [[ -n "${PREBUILT_VMLINUX}" ]]; then
         [[ -f "${PREBUILT_VMLINUX}" ]] || die "--vmlinux not found: ${PREBUILT_VMLINUX}"
         local cfg="${PREBUILT_CONFIG:-${PREBUILT_VMLINUX}.config}"
-        verify_kernel_config "${cfg}"
+        verify_kernel_config "${cfg}" "${require_erofs_prebuilt}"
         if [[ "$(realpath "${PREBUILT_VMLINUX}")" != "$(realpath -m "${out_vmlinux}")" ]]; then
             cp -f "${PREBUILT_VMLINUX}" "${out_vmlinux}"
         fi
@@ -200,7 +217,7 @@ build_or_verify_kernel() {
     if [[ "${SKIP_KERNEL}" -eq 1 ]]; then
         [[ -f "${out_vmlinux}" ]] || die "--skip-kernel specified, but ${out_vmlinux} does not exist"
         [[ -f "${out_config}" ]] || die "--skip-kernel specified, but ${out_config} does not exist"
-        verify_kernel_config "${out_config}"
+        verify_kernel_config "${out_config}" "${require_erofs_prebuilt}"
         BUILT_KERNEL_RELEASE="$(grep -m1 '^# Linux/x86 ' "${out_config}" | awk '{print $3}' || true)"
         BUILT_KERNEL_RELEASE="${BUILT_KERNEL_RELEASE:-${KERNEL_VERSION}}"
         log "Reusing verified vmlinux in ${out_vmlinux} (${BUILT_KERNEL_RELEASE})"
@@ -612,13 +629,18 @@ verify_rootfs_erofs() {
         die "rootfs.erofs size (${size_bytes}) is not an exact multiple of 2 MiB (${PMEM_ALIGNMENT})"
     fi
 
-    # Verify EROFS superblock magic (0xE0F5E1E2 LE at offset 1024) and blkszbits == 12 (4096B at offset 1036).
-    local sb_magic blkszbits_hex blk_size
+    # Verify EROFS superblock magic (0xE0F5E1E2 LE at offset 1024), blkszbits == 12 (4096B at
+    # offset 1036), and DAX-compatible uncompressed chunked layout in feature_incompat (offset 1104):
+    # CHUNKED_FILE (0x04) set and no compression incompat flags (COMPR_CFGS 0x02 | ZTAILPACKING 0x10 | FRAGMENTS 0x20).
+    local sb_magic blkszbits_hex blk_size feature_incompat
     sb_magic="$(od -An -tx1 -j1024 -N4 "${rootfs}" | tr -d ' \n')"
     [[ "${sb_magic}" == "e2e1f5e0" ]] || die "rootfs.erofs superblock magic mismatch (got ${sb_magic}, expected e2e1f5e0)"
     blkszbits_hex="$(od -An -tx1 -j1036 -N1 "${rootfs}" | tr -d ' \n')"
     blk_size=$(( 1 << 16#${blkszbits_hex} ))
     [[ "${blk_size}" -eq "${EROFS_BLOCK_SIZE}" ]] || die "rootfs.erofs block size is ${blk_size}, expected ${EROFS_BLOCK_SIZE} for DAX"
+    feature_incompat="$(od -An -tu4 -j1104 -N4 "${rootfs}" | tr -d ' \n')"
+    [[ $(( feature_incompat & 0x04 )) -ne 0 ]] || die "rootfs.erofs lacks EROFS_FEATURE_INCOMPAT_CHUNKED_FILE (feature_incompat=${feature_incompat})"
+    [[ $(( feature_incompat & 0x32 )) -eq 0 ]] || die "rootfs.erofs has compressed incompat features incompatible with FS_DAX (feature_incompat=${feature_incompat})"
 
     if command -v dump.erofs >/dev/null 2>&1; then
         local dump_blk
