@@ -257,6 +257,7 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
             labels: HashMap::new(),
             asset_version: "v1".into(),
             manifest_digest: "digest".into(),
+            epoch_id: 0,
             is_default_baseline: false,
             snapshot_path: snap,
             mem_file_path: mem,
@@ -613,4 +614,61 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
         .unwrap()
         .unwrap();
     mock_guest.abort();
+}
+
+#[tokio::test]
+async fn create_sandbox_fails_fast_when_kvm_missing_and_leaves_zero_sandboxes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--assets-dir",
+        assets.to_str().unwrap(),
+        "--kvm-path",
+        "/nonexistent/kvm",
+        "--spare-pool-size",
+        "0",
+        "--disable-prewarm",
+    ]);
+    let spawned = DaemonServer::spawn_with_shutdown(DaemonConfig::from_cli(cli)).unwrap();
+
+    let channel = connect_channel(&sock).await;
+    let mut client = SandboxServiceClient::new(channel);
+
+    let err = client
+        .create_sandbox(CreateSandboxRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(
+        err.message().contains("/dev/kvm"),
+        "expected error mentioning /dev/kvm, got: {}",
+        err.message()
+    );
+
+    // Must leave 0 sandboxes behind (no stray FAILED entry).
+    let listed = client
+        .list_sandboxes(ListSandboxesRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        listed.sandboxes.is_empty(),
+        "expected 0 sandboxes, got: {:?}",
+        listed.sandboxes
+    );
+
+    drop(client);
+    let _ = spawned.shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), spawned.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
 }

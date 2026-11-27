@@ -11,12 +11,30 @@ use tracing::info;
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
-use crate::doctor::{VerifiedAssets, verify_assets};
+use crate::doctor::{VerifiedAssets, check_kvm_available, verify_assets};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
 use crate::sandbox_state::{CreateSandboxParams, SandboxError, SandboxPhase, short_uuid};
 use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US};
 
 impl SandboxManager {
+    /// Fail fast with `FailedPrecondition` if `/dev/kvm` is unusable or no Firecracker binary is
+    /// configured, before mutating sandbox state or spawning a child process (Plan AE1).
+    fn require_vmm_prereqs(&self) -> Result<(), SandboxError> {
+        check_kvm_available(&self.config.kvm_path).map_err(|e| {
+            SandboxError::FailedPrecondition(format!(
+                "KVM (/dev/kvm) is unavailable at {}: {e}",
+                self.config.kvm_path.display()
+            ))
+        })?;
+        if self.config.firecracker_bin.is_none() {
+            return Err(SandboxError::FailedPrecondition(
+                "firecracker binary not found (configure --firecracker-bin or PUMICE_FIRECRACKER_BIN)"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Ensure a clean `C0` warm baseline checkpoint exists for the configured offline assets
     /// and `(vcpu_count, mem_size_mib)`.
     pub async fn ensure_default_baseline(
@@ -24,6 +42,7 @@ impl SandboxManager {
         vcpu_count: u32,
         mem_size_mib: u32,
     ) -> Result<CheckpointRecord, SandboxError> {
+        self.require_vmm_prereqs()?;
         let verified = verify_assets(&self.config.assets_dir)
             .map_err(|e| SandboxError::FailedPrecondition(format!("assets not ready: {e}")))?;
         let key = BaselineKey {
@@ -104,6 +123,7 @@ impl SandboxManager {
                 labels: HashMap::from([("pumice.baseline".to_string(), "c0".to_string())]),
                 asset_version: verified.asset_version.clone(),
                 manifest_digest: verified.manifest_digest.clone(),
+                epoch_id: 0,
                 is_default_baseline: true,
                 snapshot_path: snap_path,
                 mem_file_path: mem_path,
@@ -124,6 +144,7 @@ impl SandboxManager {
         self: &Arc<Self>,
         params: CreateSandboxParams,
     ) -> Result<(SandboxInfo, u64), SandboxError> {
+        self.require_vmm_prereqs()?;
         let vcpu_count = if params.vcpu_count == 0 {
             self.config.default_vcpu_count
         } else {
@@ -239,10 +260,12 @@ impl SandboxManager {
         labels: HashMap<String, String>,
         _prewarm_hot_pages: bool,
     ) -> Result<(SandboxInfo, u64), SandboxError> {
+        self.require_vmm_prereqs()?;
         let started = Instant::now();
         let cp = self.checkpoints.acquire_ref(checkpoint_id)?;
         let sandbox_id = format!("sb-{}", short_uuid());
-        let initial_epoch = 1;
+        // Match the `VirtioConsole` epoch persisted in the checkpoint so guest replies are accepted.
+        let initial_epoch = cp.epoch_id;
 
         let verified_stub = VerifiedAssets {
             assets_dir: self.config.assets_dir.clone(),
@@ -316,7 +339,7 @@ impl SandboxManager {
         labels: HashMap<String, String>,
     ) -> Result<(CheckpointRecord, u64), SandboxError> {
         let started = Instant::now();
-        let (vmm, vcpu_count, mem_size_mib, asset_version, manifest_digest) = {
+        let (vmm, vcpu_count, mem_size_mib, asset_version, manifest_digest, source_epoch_id) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -338,47 +361,41 @@ impl SandboxManager {
                 entry.mem_size_mib,
                 entry.asset_version.clone(),
                 entry.manifest_digest.clone(),
+                entry.epoch_id,
             )
         };
 
         let cp_id = format!("cp-{}", short_uuid());
-        let cp_res = async {
-            let (snap_path, mem_path) = self
-                .checkpoints
-                .prepare_checkpoint_paths(&cp_id)
-                .map_err(|e| SandboxError::Internal(e.to_string()))?;
+        let (snap_path, mem_path) = match self.checkpoints.prepare_checkpoint_paths(&cp_id) {
+            Ok(paths) => paths,
+            Err(err) => {
+                if let Ok(mut guard) = self.sandboxes.write()
+                    && let Some(entry) = guard.get_mut(sandbox_id)
+                    && entry.phase == SandboxPhase::Checkpointing
+                {
+                    entry.phase = SandboxPhase::Ready;
+                }
+                return Err(SandboxError::Internal(err.to_string()));
+            }
+        };
 
-            vmm.pause()
-                .await
-                .map_err(|e| SandboxError::Internal(e.to_string()))?;
-            let snap_res = vmm.create_snapshot(&snap_path, &mem_path).await;
-            let resume_res = vmm.resume().await;
-            snap_res.map_err(|e| SandboxError::Internal(e.to_string()))?;
-            resume_res.map_err(|e| SandboxError::Internal(e.to_string()))?;
-
-            let mem_bytes = fs::metadata(&mem_path).map(|m| m.len()).unwrap_or(0);
-            let rec = CheckpointRecord {
-                id: cp_id.clone(),
-                name: if name.is_empty() { cp_id.clone() } else { name },
-                source_sandbox_id: sandbox_id.to_string(),
-                vcpu_count,
-                mem_size_mib,
-                memory_file_bytes: mem_bytes,
-                created_at_unix_ms: now_unix_ms(),
-                labels,
-                asset_version,
-                manifest_digest,
-                is_default_baseline: false,
-                snapshot_path: snap_path,
-                mem_file_path: mem_path,
-                ref_count: 0,
-            };
-            self.checkpoints
-                .insert(rec)
-                .map_err(|e| SandboxError::Internal(e.to_string()))
+        if let Err(err) = vmm.pause().await {
+            let reason = format!("checkpoint pause failed: {err}");
+            self.mark_failed_with_reason(sandbox_id, reason.clone());
+            return Err(SandboxError::Internal(reason));
         }
-        .await;
 
+        let snap_res = vmm.create_snapshot(&snap_path, &mem_path).await;
+        let resume_res = vmm.resume().await;
+
+        if let Err(resume_err) = resume_res {
+            let reason =
+                format!("checkpoint resume failed (VMM left paused/unresponsive): {resume_err}");
+            self.mark_failed_with_reason(sandbox_id, reason.clone());
+            return Err(SandboxError::Internal(reason));
+        }
+
+        // VMM resumed cleanly; transition Checkpointing -> Ready before returning any snapshot error.
         if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
             && entry.phase == SandboxPhase::Checkpointing
@@ -386,7 +403,30 @@ impl SandboxManager {
             entry.phase = SandboxPhase::Ready;
         }
 
-        let record = cp_res?;
+        snap_res.map_err(|e| SandboxError::Internal(e.to_string()))?;
+
+        let mem_bytes = fs::metadata(&mem_path).map(|m| m.len()).unwrap_or(0);
+        let rec = CheckpointRecord {
+            id: cp_id.clone(),
+            name: if name.is_empty() { cp_id.clone() } else { name },
+            source_sandbox_id: sandbox_id.to_string(),
+            vcpu_count,
+            mem_size_mib,
+            memory_file_bytes: mem_bytes,
+            created_at_unix_ms: now_unix_ms(),
+            labels,
+            asset_version,
+            manifest_digest,
+            epoch_id: source_epoch_id,
+            is_default_baseline: false,
+            snapshot_path: snap_path,
+            mem_file_path: mem_path,
+            ref_count: 0,
+        };
+        let record = self
+            .checkpoints
+            .insert(rec)
+            .map_err(|e| SandboxError::Internal(e.to_string()))?;
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((record, elapsed_us))
     }

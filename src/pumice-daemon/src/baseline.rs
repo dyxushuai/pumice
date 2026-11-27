@@ -34,6 +34,8 @@ pub struct CheckpointRecord {
     pub labels: HashMap<String, String>,
     pub asset_version: String,
     pub manifest_digest: String,
+    #[serde(default)]
+    pub epoch_id: u64,
     pub is_default_baseline: bool,
     pub snapshot_path: PathBuf,
     pub mem_file_path: PathBuf,
@@ -311,6 +313,7 @@ mod tests {
             labels: HashMap::from([("env".to_string(), "test".to_string())]),
             asset_version: "v1".to_string(),
             manifest_digest: "abc123".to_string(),
+            epoch_id: 0,
             is_default_baseline: is_baseline,
             snapshot_path: snap,
             mem_file_path: mem,

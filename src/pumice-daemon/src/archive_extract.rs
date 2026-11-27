@@ -110,7 +110,7 @@ fn extract_tar_reader<R: Read>(
                 total_bytes = total_bytes.saturating_add(written);
 
                 if let Ok(mode) = entry.header().mode() {
-                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(mode & 0o777));
+                    let _ = out.set_permissions(fs::Permissions::from_mode(mode & 0o777));
                 }
             }
             EntryType::Symlink => {

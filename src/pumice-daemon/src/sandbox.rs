@@ -355,10 +355,10 @@ impl SandboxManager {
                 let entry = guard
                     .get_mut(sandbox_id)
                     .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+                entry.phase = entry.phase.transition_to(SandboxPhase::Ready, sandbox_id)?;
                 entry.epoch_id = epoch_id;
                 entry.rollback_count = entry.rollback_count.saturating_add(1);
                 entry.last_rollback_us = rollback_us;
-                entry.phase = entry.phase.transition_to(SandboxPhase::Ready, sandbox_id)?;
                 Ok(RollbackOutcome {
                     sandbox: entry.to_proto(),
                     epoch_id,
@@ -569,9 +569,23 @@ impl SandboxManager {
         }
     }
 
-    pub(crate) fn finish_run_to_ready(&self, sandbox_id: &str) {
+    pub(crate) fn abort_unregistered_run(&self, sandbox_id: &str) {
         if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
+            && entry.phase == SandboxPhase::Running
+            && entry.active_run.is_none()
+        {
+            entry.phase = SandboxPhase::Ready;
+        }
+    }
+
+    pub(crate) fn finish_run_to_ready(&self, sandbox_id: &str, req_id: u64) {
+        if let Ok(mut guard) = self.sandboxes.write()
+            && let Some(entry) = guard.get_mut(sandbox_id)
+            && entry
+                .active_run
+                .as_ref()
+                .is_some_and(|r| r.req_id == req_id)
         {
             entry.active_run = None;
             if entry.phase == SandboxPhase::Running {
@@ -674,6 +688,7 @@ mod tests {
                 labels: HashMap::new(),
                 asset_version: "v1".into(),
                 manifest_digest: "d".into(),
+                epoch_id: 0,
                 is_default_baseline: false,
                 snapshot_path: snap,
                 mem_file_path: mem,
@@ -720,6 +735,8 @@ mod tests {
                 buf.extend_from_slice(&tmp_buf[..n]);
             };
             assert_eq!(cancel_frame.header.msg_type, MsgType::ExecCancel);
+            // Keep socket open for Run #2 until client disconnects on remove_sandbox.
+            while conn.read(&mut tmp_buf).await.unwrap_or(0) > 0 {}
         });
 
         let console = Arc::new(
@@ -766,7 +783,30 @@ mod tests {
         let aborted = stream.recv().await.unwrap().unwrap_err();
         assert_eq!(aborted.code(), tonic::Code::Aborted);
 
-        mgr.remove_sandbox("sb-fork", false).await.unwrap();
+        // Verify a stale finish_run_to_ready(req_id_1) cannot clobber a subsequent Run #2.
+        let stream2 = mgr
+            .run_command(RunCommandParams {
+                sandbox_id: "sb-fork".into(),
+                argv: vec!["sleep".into(), "60".into()],
+                env: HashMap::new(),
+                cwd: "/".into(),
+                timeout_ms: 10_000,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            mgr.get_sandbox("sb-fork").unwrap().state,
+            SandboxState::Running as i32
+        );
+        // Simulate delayed cleanup from Run #1 (req_id = 1) while Run #2 (req_id = 2) is active.
+        mgr.finish_run_to_ready("sb-fork", 1);
+        assert_eq!(
+            mgr.get_sandbox("sb-fork").unwrap().state,
+            SandboxState::Running as i32
+        );
+        drop(stream2);
+
+        mgr.remove_sandbox("sb-fork", true).await.unwrap();
         mgr.checkpoints().remove("cp-base", false).unwrap();
 
         server.await.unwrap();

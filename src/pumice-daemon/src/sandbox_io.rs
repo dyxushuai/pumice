@@ -79,17 +79,37 @@ impl SandboxManager {
         let mut exec_handle = match console.start_exec(start_req).await {
             Ok(h) => h,
             Err(err) => {
-                self.finish_run_to_ready(&params.sandbox_id);
+                self.abort_unregistered_run(&params.sandbox_id);
                 return Err(map_console_err(err));
             }
         };
 
         let (abort_tx, mut abort_rx) = oneshot::channel::<String>();
         let req_id = exec_handle.req_id;
-        if let Ok(mut guard) = self.sandboxes.write()
-            && let Some(entry) = guard.get_mut(&params.sandbox_id)
-        {
-            entry.active_run = Some(ActiveRunHandle { req_id, abort_tx });
+        let installed = {
+            let mut guard = self
+                .sandboxes
+                .write()
+                .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+            match guard.get_mut(&params.sandbox_id) {
+                Some(entry)
+                    if entry.phase == SandboxPhase::Running && entry.active_run.is_none() =>
+                {
+                    entry.active_run = Some(ActiveRunHandle { req_id, abort_tx });
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !installed {
+            let _ = console
+                .cancel_exec(req_id, libc::SIGKILL, CancelReason::UserCancelled)
+                .await;
+            console.unregister_exec(req_id).await;
+            return Err(SandboxError::FailedPrecondition(format!(
+                "sandbox '{}' state changed before command could start",
+                params.sandbox_id
+            )));
         }
 
         let (out_tx, out_rx) = mpsc::channel::<Result<RunCommandEvent, tonic::Status>>(128);
@@ -183,7 +203,7 @@ impl SandboxManager {
             }
 
             console.unregister_exec(req_id).await;
-            mgr.finish_run_to_ready(&sandbox_id);
+            mgr.finish_run_to_ready(&sandbox_id, req_id);
         });
 
         Ok(out_rx)
