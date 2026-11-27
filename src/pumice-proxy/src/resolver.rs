@@ -186,8 +186,9 @@ pub async fn resolve_and_validate(
 
     let mut validated = Vec::with_capacity(ips.len());
     for ip in ips {
-        match policy.evaluate_resolved_ip(&normalized, ip, port) {
-            PolicyDecision::Allow => validated.push(SocketAddr::new(ip, port)),
+        let canonical = canonicalize_ip(ip);
+        match policy.evaluate_resolved_ip(&normalized, canonical, port) {
+            PolicyDecision::Allow => validated.push(SocketAddr::new(canonical, port)),
             PolicyDecision::DenySsrf { ip, reason } => {
                 return Err(ValidationError::SsrfBlocked {
                     host: normalized,

@@ -69,17 +69,49 @@ pub fn is_loopback_canonical(ip: IpAddr) -> bool {
     }
 }
 
+fn is_ipv4_cloud_metadata(v4: Ipv4Addr) -> bool {
+    v4 == Ipv4Addr::new(169, 254, 169, 254)
+        || v4 == Ipv4Addr::new(169, 254, 170, 2)
+        || v4 == Ipv4Addr::new(100, 100, 100, 200)
+}
+
+/// Extract an embedded IPv4 address from IPv4-mapped (`::ffff:0:0/96`), IPv4-compatible (`::/96`,
+/// excluding `::` and `::1`), IPv4-translated (`::ffff:0:0:0/96`), NAT64 well-known
+/// (`64:ff9b::/96`), or 6to4 (`2002::/16`) IPv6 representations.
+fn extract_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let seg = ip.segments();
+    if seg[0..6] == [0, 0, 0, 0, 0, 0] && !ip.is_unspecified() && !ip.is_loopback() {
+        return Some(Ipv4Addr::from(
+            ((u32::from(seg[6])) << 16) | u32::from(seg[7]),
+        ));
+    }
+    if seg[0..6] == [0, 0, 0, 0, 0xffff, 0] || seg[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        return Some(Ipv4Addr::from(
+            ((u32::from(seg[6])) << 16) | u32::from(seg[7]),
+        ));
+    }
+    if seg[0] == 0x2002 {
+        return Some(Ipv4Addr::from(
+            ((u32::from(seg[1])) << 16) | u32::from(seg[2]),
+        ));
+    }
+    None
+}
+
 /// Return `true` if `ip` is a known cloud instance metadata endpoint (`169.254.169.254`,
-/// `169.254.170.2`, `100.100.100.200`, or AWS IPv6 IMDS `fd00:ec2::254`).
+/// `169.254.170.2`, `100.100.100.200`, AWS IPv6 IMDS `fd00:ec2::254`, or an IPv4-embedded IPv6
+/// representation of any of those endpoints such as `::ffff:`, NAT64, or 6to4).
 #[must_use]
 pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match canonicalize_ip(ip) {
-        IpAddr::V4(v4) => {
-            v4 == Ipv4Addr::new(169, 254, 169, 254)
-                || v4 == Ipv4Addr::new(169, 254, 170, 2)
-                || v4 == Ipv4Addr::new(100, 100, 100, 200)
+        IpAddr::V4(v4) => is_ipv4_cloud_metadata(v4),
+        IpAddr::V6(v6) => {
+            v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                || extract_embedded_ipv4(v6).is_some_and(is_ipv4_cloud_metadata)
         }
-        IpAddr::V6(v6) => v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254),
     }
 }
 

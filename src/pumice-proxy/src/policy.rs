@@ -217,6 +217,35 @@ impl FromStr for HostPattern {
             });
         }
 
+        // Bracketed IPv6 literal or bracketed IPv6 CIDR (RFC 3986 brackets apply only to IPv6)
+        if trimmed.starts_with('[') || trimmed.ends_with(']') {
+            let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+                return Err(PolicyError::InvalidHostPattern {
+                    input: raw.to_owned(),
+                    reason: "mismatched `[` / `]` brackets in host pattern",
+                });
+            };
+            if inner.contains('/') {
+                let net: IpNet = inner.parse()?;
+                return match net {
+                    IpNet::V6 { prefix_len: 0, .. } => Err(PolicyError::InvalidCidr {
+                        input: raw.to_owned(),
+                        reason: "`/0` global CIDR is forbidden under default-deny policy",
+                    }),
+                    IpNet::V6 { .. } => Ok(Self::Cidr(net)),
+                    IpNet::V4 { .. } => Err(PolicyError::InvalidHostPattern {
+                        input: raw.to_owned(),
+                        reason: "square brackets are only valid for IPv6 literals or CIDRs",
+                    }),
+                };
+            }
+            let v6: Ipv6Addr = inner.parse().map_err(|_| PolicyError::InvalidHostPattern {
+                input: raw.to_owned(),
+                reason: "square brackets must contain a valid IPv6 address or CIDR",
+            })?;
+            return Ok(Self::Ip(canonicalize_ip(IpAddr::V6(v6))));
+        }
+
         // CIDR pattern
         if trimmed.contains('/') {
             let net: IpNet = trimmed.parse()?;
@@ -232,13 +261,7 @@ impl FromStr for HostPattern {
             return Ok(Self::Cidr(net));
         }
 
-        // Bracketed IPv6 literal (without port)
-        let unbracketed = trimmed
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(trimmed);
-
-        if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        if let Ok(ip) = trimmed.parse::<IpAddr>() {
             return Ok(Self::Ip(canonicalize_ip(ip)));
         }
 
@@ -688,7 +711,7 @@ impl EgressPolicy {
 
     /// Evaluate a resolved IP address for a previously allowlisted `host` and `port`.
     #[must_use]
-    pub fn evaluate_resolved_ip(&self, _host: &str, ip: IpAddr, port: u16) -> PolicyDecision {
+    pub fn evaluate_resolved_ip(&self, host: &str, ip: IpAddr, port: u16) -> PolicyDecision {
         let canonical = canonicalize_ip(ip);
         let Some(reason) = classify_forbidden_ip(canonical) else {
             return PolicyDecision::Allow;
@@ -710,7 +733,22 @@ impl EgressPolicy {
                 }
             }
             PrivateIpPolicy::AllowExplicitCidrs => {
-                // Cloud metadata endpoints require an exact host-IP or /32 (/128) match.
+                // Prevent DNS rebinding: only direct IP literals matching `canonical` may reach
+                // explicitly allowlisted private CIDRs. Domain-resolved private IPs stay blocked.
+                let host_is_matching_ip = normalize_host(host)
+                    .ok()
+                    .and_then(|h| h.parse::<IpAddr>().ok())
+                    .map(canonicalize_ip)
+                    == Some(canonical);
+                if !host_is_matching_ip {
+                    return PolicyDecision::DenySsrf {
+                        ip: canonical,
+                        reason,
+                    };
+                }
+
+                // Cloud metadata endpoints (including IPv4-embedded IPv6 forms) require an exact
+                // host-IP or /32 (/128) match.
                 let explicitly_matched = self.rules.iter().any(|rule| {
                     if !rule.matches_explicit_ip_and_port(canonical, port) {
                         return false;

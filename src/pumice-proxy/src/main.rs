@@ -1,6 +1,7 @@
 //! Standalone host-side `pumice-proxy` binary for running a default-deny egress and zero-trust
 //! secret-injection proxy over TCP or a Unix domain socket.
 
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -65,11 +66,14 @@ async fn run(args: CliArgs) -> Result<(), pumice_proxy::ProxyError> {
     };
     let (sandbox_id, profile) = file_cfg.into_profile()?;
 
-    if args.print_guest_env {
-        let json = serde_json::to_string_pretty(&profile.guest_env())
-            .map_err(|err| pumice_proxy::ProxyError::Config(err.to_string()))?;
-        println!("{json}");
-    }
+    let guest_env_json = if args.print_guest_env {
+        Some(
+            serde_json::to_string_pretty(&profile.guest_env())
+                .map_err(|err| pumice_proxy::ProxyError::Config(err.to_string()))?,
+        )
+    } else {
+        None
+    };
 
     let server = ProxyServer::builder(sandbox_id.clone(), profile).build();
 
@@ -80,6 +84,11 @@ async fn run(args: CliArgs) -> Result<(), pumice_proxy::ProxyError> {
             listen = %handle.local_addr(),
             "pumice-proxy listening on TCP"
         );
+        if let Some(json) = guest_env_json {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{json}")?;
+            stdout.flush()?;
+        }
         wait_for_shutdown_signal().await;
         handle.shutdown().await;
     } else if let Some(sock_path) = args.unix_socket {
@@ -89,6 +98,11 @@ async fn run(args: CliArgs) -> Result<(), pumice_proxy::ProxyError> {
             unix_socket = %handle.socket_path().display(),
             "pumice-proxy listening on Unix socket"
         );
+        if let Some(json) = guest_env_json {
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{json}")?;
+            stdout.flush()?;
+        }
         wait_for_shutdown_signal().await;
         handle.shutdown().await;
     }

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::ProxyError;
 use crate::policy::{ConnectMode, EgressPolicy, HostPattern, PrivateIpPolicy};
@@ -44,7 +45,7 @@ pub struct ProxyLimits {
     pub connect_timeout: Duration,
     /// Timeout for upstream HTTP request/response completion.
     pub request_timeout: Duration,
-    /// Maximum duration for a `CONNECT` tunnel before teardown.
+    /// Idle timeout for a `CONNECT` tunnel before teardown (resets on bidirectional traffic).
     pub tunnel_idle_timeout: Duration,
     /// Maximum concurrent accepted guest connections.
     pub max_concurrent_connections: usize,
@@ -65,7 +66,7 @@ impl Default for ProxyLimits {
 
 /// Source for loading a host-side secret value without embedding raw credentials in config files.
 #[derive(Clone, Deserialize, Serialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SecretSource {
     /// Read the secret value from a host environment variable.
     Env {
@@ -82,6 +83,14 @@ pub enum SecretSource {
         /// Raw credential string.
         value: String,
     },
+}
+
+impl Drop for SecretSource {
+    fn drop(&mut self) {
+        if let Self::Literal { value } = self {
+            value.zeroize();
+        }
+    }
 }
 
 impl std::fmt::Debug for SecretSource {
@@ -111,13 +120,16 @@ impl SecretSource {
                 ))
             })?,
             Self::File { path } => {
-                let contents = fs::read_to_string(path).map_err(|err| {
+                let mut contents = fs::read_to_string(path).map_err(|err| {
                     ProxyError::Config(format!(
                         "secret `{secret_name}` failed to read file `{}`: {err}",
                         path.display()
                     ))
                 })?;
-                contents.trim_end_matches(['\r', '\n']).to_owned()
+                while contents.ends_with(['\r', '\n']) {
+                    contents.pop();
+                }
+                contents
             }
             Self::Literal { value } => value.clone(),
         };
@@ -127,6 +139,7 @@ impl SecretSource {
 
 /// JSON-serializable declaration of a single secret binding.
 #[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SecretSpec {
     /// Logical secret name (e.g. `OPENAI_API_KEY`).
     pub name: String,
@@ -144,6 +157,7 @@ pub struct SecretSpec {
 
 /// JSON-serializable configuration file for standalone `pumice-proxy` execution.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProxyFileConfig {
     /// Optional sandbox ID label for audit events (defaults to `"default"`).
     #[serde(default)]
@@ -171,18 +185,20 @@ impl ProxyFileConfig {
     /// # Errors
     /// Returns [`ProxyError`] if reading or parsing the file fails.
     pub fn from_json_file(path: &Path) -> Result<Self, ProxyError> {
-        let raw = fs::read_to_string(path).map_err(|err| {
+        let mut raw = fs::read_to_string(path).map_err(|err| {
             ProxyError::Config(format!(
                 "failed to read proxy config `{}`: {err}",
                 path.display()
             ))
         })?;
-        serde_json::from_str(&raw).map_err(|err| {
+        let parsed = serde_json::from_str(&raw).map_err(|err| {
             ProxyError::Config(format!(
                 "failed to parse proxy config `{}`: {err}",
                 path.display()
             ))
-        })
+        });
+        raw.zeroize();
+        parsed
     }
 
     /// Materialize this declarative configuration into a [`SandboxId`] and [`SandboxProfile`].

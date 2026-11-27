@@ -7,8 +7,11 @@
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
@@ -17,10 +20,10 @@ use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
-use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use hyper_util::rt::{TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use tracing::{debug, warn};
@@ -155,6 +158,20 @@ impl ProxyServer {
     ) -> Result<UnixProxyHandle, ProxyError> {
         let path = socket_path.as_ref().to_path_buf();
         let listener = UnixListener::bind(&path)?;
+
+        // Enforce owner-only permissions (0600) matching `pumiced` least-privilege conventions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            if let Err(err) =
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                drop(listener);
+                let _ = std::fs::remove_file(&path);
+                return Err(ProxyError::Io(err));
+            }
+        }
+
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = Arc::clone(&self.state.metrics);
         let state = self.state;
@@ -168,6 +185,7 @@ impl ProxyServer {
             metrics,
             shutdown_tx,
             task: Some(task),
+            socket_removed: false,
         })
     }
 }
@@ -261,6 +279,7 @@ pub struct UnixProxyHandle {
     metrics: Arc<ProxyMetrics>,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
+    socket_removed: bool,
 }
 
 impl UnixProxyHandle {
@@ -282,14 +301,20 @@ impl UnixProxyHandle {
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        let _ = std::fs::remove_file(&self.socket_path);
+        if !self.socket_removed {
+            self.socket_removed = true;
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
 impl Drop for UnixProxyHandle {
     fn drop(&mut self) {
         let _ = self.shutdown_tx.send(true);
-        let _ = std::fs::remove_file(&self.socket_path);
+        if !self.socket_removed {
+            self.socket_removed = true;
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -318,9 +343,10 @@ async fn run_tcp_loop(
                             continue;
                         };
                         let conn_state = Arc::clone(&state);
+                        let conn_permit = Arc::new(permit);
+                        let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            serve_connection(stream, conn_state).await;
+                            serve_connection(stream, conn_state, conn_permit, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -357,9 +383,10 @@ async fn run_unix_loop(
                             continue;
                         };
                         let conn_state = Arc::clone(&state);
+                        let conn_permit = Arc::new(permit);
+                        let conn_shutdown = shutdown_rx.clone();
                         tokio::spawn(async move {
-                            let _permit = permit;
-                            serve_connection(stream, conn_state).await;
+                            serve_connection(stream, conn_state, conn_permit, conn_shutdown).await;
                         });
                     }
                     Err(err) => {
@@ -371,20 +398,33 @@ async fn run_unix_loop(
     }
 }
 
-async fn serve_connection<S>(stream: S, state: Arc<ProxyState>)
-where
+async fn serve_connection<S>(
+    stream: S,
+    state: Arc<ProxyState>,
+    permit: Arc<OwnedSemaphorePermit>,
+    shutdown_rx: watch::Receiver<bool>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let header_timeout = state.limits.request_timeout;
     let io = TokioIo::new(stream);
     let service = service_fn(move |req: Request<Incoming>| {
         let req_state = Arc::clone(&state);
-        async move { Ok::<_, std::convert::Infallible>(handle_request(req, req_state).await) }
+        let req_permit = Arc::clone(&permit);
+        let req_shutdown = shutdown_rx.clone();
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                handle_request(req, req_state, req_permit, req_shutdown).await,
+            )
+        }
     });
 
     let conn = server_http1::Builder::new()
         .half_close(true)
         .preserve_header_case(true)
         .title_case_headers(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
         .serve_connection(io, service)
         .with_upgrades();
 
@@ -393,7 +433,12 @@ where
     }
 }
 
-async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Full<Bytes>> {
+async fn handle_request(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    permit: Arc<OwnedSemaphorePermit>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response<Full<Bytes>> {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
 
     let Some(profile) = state.profile_source.resolve(&state.sandbox_id) else {
@@ -410,7 +455,7 @@ async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Respo
     };
 
     if req.method() == Method::CONNECT {
-        handle_connect(req, state, profile).await
+        handle_connect(req, state, profile, permit, shutdown_rx).await
     } else {
         handle_http_forward(req, state, profile).await
     }
@@ -420,6 +465,8 @@ async fn handle_connect(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
     profile: Arc<SandboxProfile>,
+    permit: Arc<OwnedSemaphorePermit>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Response<Full<Bytes>> {
     if profile.policy().connect_mode() == ConnectMode::Denied {
         state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
@@ -459,7 +506,7 @@ async fn handle_connect(
             Err(err) => return validation_error_response(&state, req.method(), &host, port, err),
         };
 
-    let (mut upstream, connected_addr) =
+    let (upstream, connected_addr) =
         match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
             Ok(pair) => pair,
             Err(reason) => {
@@ -478,18 +525,27 @@ async fn handle_connect(
         };
 
     let idle_timeout = state.limits.tunnel_idle_timeout;
+    let connect_timeout = state.limits.connect_timeout;
+    let tunnel_permit = Arc::clone(&permit);
     tokio::spawn(async move {
-        match hyper::upgrade::on(req).await {
-            Ok(upgraded) => {
-                let mut client_io = TokioIo::new(upgraded);
-                let _ = timeout(
+        // Hold the connection concurrency permit for the full lifetime of the CONNECT tunnel.
+        let _permit = tunnel_permit;
+        match timeout(connect_timeout, hyper::upgrade::on(req)).await {
+            Ok(Ok(upgraded)) => {
+                let client_io = TokioIo::new(upgraded);
+                copy_bidirectional_with_idle_timeout(
+                    client_io,
+                    upstream,
                     idle_timeout,
-                    copy_bidirectional(&mut client_io, &mut upstream),
+                    shutdown_rx,
                 )
                 .await;
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 debug!(error = %err, "CONNECT upgrade failed");
+            }
+            Err(_) => {
+                debug!("CONNECT upgrade timed out");
             }
         }
     });
@@ -572,82 +628,68 @@ async fn handle_http_forward(
     let mut headers = parts.headers;
     strip_hop_by_hop_headers(&mut headers);
 
-    let mut body =
-        match collect_limited_body(incoming_body, state.limits.max_request_body_bytes).await {
-            Ok(bytes) => bytes,
-            Err(BodyLimitFailure::TooLarge) => {
-                state
-                    .metrics
-                    .rejected_malformed
-                    .fetch_add(1, Ordering::Relaxed);
-                state.record_audit(
-                    &method,
-                    &host,
-                    port,
-                    AuditDecision::RejectedMalformed {
-                        reason: "request body exceeded proxy limit".to_owned(),
-                    },
-                );
-                return text_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body exceeds proxy limit",
-                );
-            }
-            Err(BodyLimitFailure::Transport(msg)) => {
-                state
-                    .metrics
-                    .rejected_malformed
-                    .fetch_add(1, Ordering::Relaxed);
-                state.record_audit(
-                    &method,
-                    &host,
-                    port,
-                    AuditDecision::RejectedMalformed { reason: msg },
-                );
-                return text_response(StatusCode::BAD_REQUEST, "failed to read request body");
-            }
-        };
+    let mut body = match timeout(
+        state.limits.request_timeout,
+        collect_limited_body(incoming_body, state.limits.max_request_body_bytes),
+    )
+    .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(BodyLimitFailure::TooLarge)) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::RejectedMalformed {
+                    reason: "request body exceeded proxy limit".to_owned(),
+                },
+            );
+            return text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body exceeds proxy limit",
+            );
+        }
+        Ok(Err(BodyLimitFailure::Transport(msg))) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::RejectedMalformed { reason: msg },
+            );
+            return text_response(StatusCode::BAD_REQUEST, "failed to read request body");
+        }
+        Err(_) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::RejectedMalformed {
+                    reason: "request body read timed out".to_owned(),
+                },
+            );
+            return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+        }
+    };
 
-    // Zero-trust secret injection & exfiltration blocking BEFORE opening any upstream socket.
-    let injection_report =
-        match profile
-            .vault()
-            .inject_request(&host, &mut headers, &mut origin_uri, &mut body)
-        {
-            Ok(report) => report,
-            Err(err) => {
-                let secret_name = match &err {
-                    SecretInjectionError::HostMismatch { secret_name, .. }
-                    | SecretInjectionError::TargetDisallowed { secret_name, .. }
-                    | SecretInjectionError::InvalidRewrittenHttp { secret_name, .. } => {
-                        secret_name.clone()
-                    }
-                };
-                state
-                    .metrics
-                    .denied_secret_leak
-                    .fetch_add(1, Ordering::Relaxed);
-                state.record_audit(
-                    &method,
-                    &host,
-                    port,
-                    AuditDecision::DeniedSecretLeak {
-                        secret_name,
-                        reason: err.to_string(),
-                    },
-                );
-                return text_response(
-                    StatusCode::FORBIDDEN,
-                    "secret placeholder rejected for destination",
-                );
-            }
-        };
-
-    if !injection_report.injected_secret_names.is_empty() {
-        state.metrics.secrets_injected.fetch_add(
-            u64::try_from(injection_report.injected_secret_names.len()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
+    // Phase 1: block cross-host or disallowed-component placeholder exfiltration BEFORE DNS lookup
+    // or opening any upstream socket, without materializing real secret bytes yet.
+    if let Err(err) = profile
+        .vault()
+        .validate_request(&host, &headers, &origin_uri, body.as_ref())
+    {
+        return secret_injection_error_response(&state, &method, &host, port, err);
     }
 
     // Resolve DNS once and validate every IP against SSRF/private-IP guards.
@@ -657,18 +699,8 @@ async fn handle_http_forward(
             Err(err) => return validation_error_response(&state, &method, &host, port, err),
         };
 
-    // Canonical Host header and single-use Connection: close for upstream isolation.
-    let host_header = format_host_header(&host, port);
-    if let Ok(hv) = HeaderValue::from_str(&host_header) {
-        headers.insert(HOST, hv);
-    }
-    headers.insert(CONNECTION, HeaderValue::from_static("close"));
-    if (!body.is_empty() || headers.contains_key(CONTENT_LENGTH))
-        && let Ok(hv) = HeaderValue::from_str(&body.len().to_string())
-    {
-        headers.insert(CONTENT_LENGTH, hv);
-    }
-
+    // Dial pinned upstream IP BEFORE materializing real credentials into request buffers or
+    // counting `secrets_injected`.
     let (upstream_stream, _connected_addr) =
         match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
             Ok(pair) => pair,
@@ -686,6 +718,35 @@ async fn handle_http_forward(
                 return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
             }
         };
+
+    // Phase 2: inject real secrets in-flight strictly after policy, SSRF, and upstream dial pass.
+    let injection_report =
+        match profile
+            .vault()
+            .inject_request(&host, &mut headers, &mut origin_uri, &mut body)
+        {
+            Ok(report) => report,
+            Err(err) => return secret_injection_error_response(&state, &method, &host, port, err),
+        };
+
+    if !injection_report.injected_secret_names.is_empty() {
+        state.metrics.secrets_injected.fetch_add(
+            u64::try_from(injection_report.injected_secret_names.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    // Canonical Host header and single-use Connection: close for upstream isolation.
+    let host_header = format_host_header(&host, port);
+    if let Ok(hv) = HeaderValue::from_str(&host_header) {
+        headers.insert(HOST, hv);
+    }
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    if (!body.is_empty() || headers.contains_key(CONTENT_LENGTH))
+        && let Ok(hv) = HeaderValue::from_str(&body.len().to_string())
+    {
+        headers.insert(CONTENT_LENGTH, hv);
+    }
 
     let upstream_resp = match forward_http1(
         upstream_stream,
@@ -731,7 +792,14 @@ async fn handle_http_forward(
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    if let Ok(hv) = HeaderValue::from_str(&resp_body.len().to_string()) {
+    // Preserve HTTP/1.1 framing semantics: 1xx and 204 MUST NOT carry Content-Length; HEAD and 304
+    // preserve upstream metadata Content-Length rather than overwriting it with 0.
+    if status.is_informational() || status == StatusCode::NO_CONTENT {
+        resp_headers.remove(CONTENT_LENGTH);
+    } else if method != Method::HEAD
+        && status != StatusCode::NOT_MODIFIED
+        && let Ok(hv) = HeaderValue::from_str(&resp_body.len().to_string())
+    {
         resp_headers.insert(CONTENT_LENGTH, hv);
     }
 
@@ -756,6 +824,143 @@ async fn handle_http_forward(
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "failed to encode response"))
 }
 
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct ActivityTrackIo<S> {
+    inner: S,
+    start: Instant,
+    last_activity_ms: Arc<AtomicU64>,
+}
+
+impl<S> ActivityTrackIo<S> {
+    fn record_activity(&self) {
+        let elapsed = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_activity_ms.store(elapsed, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackIo<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(res, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.record_activity();
+        }
+        res
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackIo<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let res = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(res, Poll::Ready(Ok(n)) if n > 0) {
+            self.record_activity();
+        }
+        res
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+async fn copy_bidirectional_with_idle_timeout<A, B>(
+    client: A,
+    upstream: B,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    A: AsyncRead + AsyncWrite + Unpin,
+    B: AsyncRead + AsyncWrite + Unpin,
+{
+    if *shutdown_rx.borrow() || idle_timeout.is_zero() {
+        return;
+    }
+
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let mut tracked_client = ActivityTrackIo {
+        inner: client,
+        start,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+    let mut tracked_upstream = ActivityTrackIo {
+        inner: upstream,
+        start,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let idle_watchdog = async {
+        loop {
+            let last = last_activity_ms.load(Ordering::Relaxed);
+            let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let idle_for = now.saturating_sub(last);
+            if idle_for >= idle_ms {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(idle_ms - idle_for)).await;
+        }
+    };
+
+    tokio::select! {
+        _ = copy_bidirectional(&mut tracked_client, &mut tracked_upstream) => {}
+        () = idle_watchdog => {}
+        _ = shutdown_rx.changed() => {}
+    }
+}
+
+fn secret_injection_error_response(
+    state: &ProxyState,
+    method: &Method,
+    host: &str,
+    port: u16,
+    err: SecretInjectionError,
+) -> Response<Full<Bytes>> {
+    let secret_name = match &err {
+        SecretInjectionError::HostMismatch { secret_name, .. }
+        | SecretInjectionError::TargetDisallowed { secret_name, .. }
+        | SecretInjectionError::InvalidRewrittenHttp { secret_name, .. } => secret_name.clone(),
+    };
+    state
+        .metrics
+        .denied_secret_leak
+        .fetch_add(1, Ordering::Relaxed);
+    state.record_audit(
+        method,
+        host,
+        port,
+        AuditDecision::DeniedSecretLeak {
+            secret_name,
+            reason: err.to_string(),
+        },
+    );
+    text_response(
+        StatusCode::FORBIDDEN,
+        "secret placeholder rejected for destination",
+    )
+}
+
 async fn forward_http1(
     stream: TcpStream,
     method: Method,
@@ -771,9 +976,9 @@ async fn forward_http1(
             .await
             .map_err(|err| format!("upstream HTTP/1 handshake failed: {err}"))?;
 
-        let conn_task = tokio::spawn(async move {
+        let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
-        });
+        }));
 
         let mut req_builder = Request::builder().method(method).uri(uri);
         if let Some(map) = req_builder.headers_mut() {
@@ -799,7 +1004,6 @@ async fn forward_http1(
                 }
             })?;
 
-        conn_task.abort();
         Ok((status, resp_headers, resp_body))
     };
 

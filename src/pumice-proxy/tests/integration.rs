@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Incoming;
@@ -757,9 +757,6 @@ mod tests {
             "resp3: {resp3}"
         );
         assert_eq!(upstream.hit_count(), 1);
-
-        // Ensure Host header constant wasn't unused.
-        let _ = HOST;
 
         handle.shutdown().await;
         assert!(
