@@ -258,6 +258,10 @@ impl Entropy {
     pub(crate) fn activate_event(&self) -> &EventFd {
         &self.activate_event
     }
+
+    pub(crate) fn set_device_state(&mut self, state: DeviceState) {
+        self.device_state = state;
+    }
 }
 
 impl VirtioDevice for Entropy {
@@ -669,8 +673,8 @@ mod tests {
         assert_eq!(
             bytes,
             MAX_ENTROPY_BYTES,
-            "handle_one() must cap at MAX_ENTROPY_BYTES ({MAX_ENTROPY_BYTES}), \
-             got {bytes} for inflated buffer.len() = {}",
+            "handle_one() must cap at MAX_ENTROPY_BYTES ({MAX_ENTROPY_BYTES}), got {bytes} for \
+             inflated buffer.len() = {}",
             u32::from(N_DESC) * CHUNK
         );
     }

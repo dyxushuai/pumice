@@ -68,6 +68,11 @@ pub enum MmioRollbackError {
         /// Identifier of the unsupported device.
         device_id: String,
     },
+    /// Writable pmem device (id={device_id}) uses MAP_SHARED and does not support atomic rollback
+    WritablePmem {
+        /// Identifier of the writable pmem device.
+        device_id: String,
+    },
     /// Saved snapshot state is missing MMIO device {device_type:?} (id={device_id})
     MissingSavedState {
         /// Type of the missing device.
@@ -389,7 +394,9 @@ impl MMIOVirtioDevices {
             crate::device_manager::persist::MMIODeviceState,
         >,
     ) -> Result<(), MmioRollbackError> {
-        for (device_type, device_id) in self.virtio_devices.keys() {
+        use crate::devices::virtio::pmem::device::Pmem;
+
+        for ((device_type, device_id), mmio_dev) in &self.virtio_devices {
             match device_type {
                 VirtioDeviceType::Pmem => {
                     if !state
@@ -399,6 +406,18 @@ impl MMIOVirtioDevices {
                     {
                         return Err(MmioRollbackError::MissingSavedState {
                             device_type: *device_type,
+                            device_id: device_id.clone(),
+                        });
+                    }
+                    let device_arc = mmio_dev.inner.lock().expect("Poisoned lock").device();
+                    let dev = device_arc.lock().expect("Poisoned lock");
+                    let pmem = dev.as_any().downcast_ref::<Pmem>().ok_or_else(|| {
+                        MmioRollbackError::DowncastFailed {
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    if !pmem.config.read_only {
+                        return Err(MmioRollbackError::WritablePmem {
                             device_id: device_id.clone(),
                         });
                     }
@@ -430,13 +449,16 @@ impl MMIOVirtioDevices {
             crate::device_manager::persist::MMIODeviceState,
         >,
     ) -> Result<(), MmioRollbackError> {
+        use crate::devices::virtio::device::{ActiveState, DeviceState};
         use crate::devices::virtio::pmem::device::Pmem;
         use crate::devices::virtio::rng::Entropy;
+        use crate::devices::virtio::transport::VirtioInterrupt;
         use crate::devices::virtio::transport::mmio::drain_eventfd;
 
         for ((device_type, device_id), mmio_dev) in &self.virtio_devices {
             let mut transport = mmio_dev.inner.lock().expect("Poisoned lock");
             let device_arc = transport.device();
+            let interrupt: Arc<dyn VirtioInterrupt> = transport.interrupt.clone();
 
             match device_type {
                 VirtioDeviceType::Pmem => {
@@ -472,6 +494,16 @@ impl MMIOVirtioDevices {
                             device_id: device_id.clone(),
                             source,
                         })?;
+                    if saved.device_state.virtio_state.activated {
+                        if !pmem.is_activated() {
+                            pmem.device_state = DeviceState::Activated(ActiveState {
+                                mem: mem.clone(),
+                                interrupt,
+                            });
+                        }
+                    } else if pmem.is_activated() {
+                        pmem.deactivate();
+                    }
                 }
                 VirtioDeviceType::Rng => {
                     let saved = state.entropy_device.as_ref().ok_or_else(|| {
@@ -495,6 +527,7 @@ impl MMIOVirtioDevices {
                         }
                     })?;
                     entropy.set_acked_features(saved.device_state.virtio_state.acked_features);
+                    drain_eventfd(entropy.activate_event());
                     saved
                         .device_state
                         .virtio_state
@@ -503,6 +536,16 @@ impl MMIOVirtioDevices {
                             device_id: device_id.clone(),
                             source,
                         })?;
+                    if saved.device_state.virtio_state.activated {
+                        if !entropy.is_activated() {
+                            entropy.set_device_state(DeviceState::Activated(ActiveState {
+                                mem: mem.clone(),
+                                interrupt,
+                            }));
+                        }
+                    } else if entropy.is_activated() {
+                        entropy.deactivate();
+                    }
                 }
                 _ => {
                     return Err(MmioRollbackError::UnsupportedDevice {
@@ -1127,5 +1170,161 @@ pub(crate) mod tests {
             ),
             "Invalid MMIO IRQ configuration.".to_string()
         );
+    }
+
+    #[test]
+    fn test_mmio_rollback_restores_activated_state_after_guest_reset() {
+        use std::io::Write;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::devices::virtio::pmem::device::Pmem;
+        use crate::devices::virtio::rng::Entropy;
+        use crate::rate_limiter::RateLimiter;
+        use crate::snapshot::Persist;
+        use crate::vmm_config::pmem::PmemConfig;
+        use crate::vstate::bus::BusDevice;
+        use crate::vstate::vm::tests::setup_vm_with_memory;
+
+        const STATUS_INIT: u32 = 0x0;
+        const STATUS_ACTIVE: u32 = 0x1 | 0x2 | 0x4 | 0x8; // ACKNOWLEDGE | DRIVER | DRIVER_OK | FEATURES_OK
+
+        let vm = Arc::new(setup_vm_with_memory(0x20000));
+        vm.setup_irqchip().unwrap();
+        let mem = vm.guest_memory().clone();
+        let mut event_manager = EventManager::new().unwrap();
+        let mut cmdline = kernel_cmdline::Cmdline::new(4096).unwrap();
+        let mut mmio_devices = MMIOVirtioDevices::new();
+
+        // Attach RO Pmem + Entropy.
+        let pmem_file = TempFile::new().unwrap();
+        pmem_file
+            .as_file()
+            .write_all(&vec![0x11u8; 2 * 1024 * 1024])
+            .unwrap();
+        let pmem = Arc::new(Mutex::new(
+            Pmem::new(
+                vm.clone(),
+                PmemConfig {
+                    id: String::from("pmem0"),
+                    path_on_host: pmem_file.as_path().to_str().unwrap().to_string(),
+                    root_device: false,
+                    read_only: true,
+                    rate_limiter: None,
+                },
+            )
+            .unwrap(),
+        ));
+        let entropy = Arc::new(Mutex::new(Entropy::new(RateLimiter::default()).unwrap()));
+
+        mmio_devices
+            .register_virtio_test_device(
+                &vm,
+                mem.clone(),
+                pmem.clone(),
+                &mut event_manager,
+                &mut cmdline,
+                "pmem0",
+            )
+            .unwrap();
+        mmio_devices
+            .register_virtio_test_device(
+                &vm,
+                mem.clone(),
+                entropy.clone(),
+                &mut event_manager,
+                &mut cmdline,
+                "rng",
+            )
+            .unwrap();
+
+        // Configure valid rings and activate both devices as if guest booted to C0.
+        let active_status = STATUS_ACTIVE;
+        for (dev_type, dev_id, base_addr) in [
+            (VirtioDeviceType::Pmem, "pmem0", 0x1000u64),
+            (VirtioDeviceType::Rng, "rng", 0x4000u64),
+        ] {
+            let mmio_dev = mmio_devices.get_virtio_device(dev_type, dev_id).unwrap();
+            let mut transport = mmio_dev.inner.lock().unwrap();
+            {
+                let mut dev = transport.locked_device();
+                let q = dev.queue_config_mut(0).unwrap();
+                q.size = 16;
+                q.desc_table_address = GuestAddress(base_addr);
+                q.avail_ring_address = GuestAddress(base_addr + 0x100);
+                q.used_ring_address = GuestAddress(base_addr + 0x200);
+                q.ready = true;
+                dev.activate(mem.clone(), transport.interrupt.clone())
+                    .unwrap();
+            }
+            transport.device_status = active_status;
+        }
+        assert!(pmem.lock().unwrap().is_activated());
+        assert!(entropy.lock().unwrap().is_activated());
+
+        // Capture C0 snapshot state.
+        let saved = mmio_devices.save();
+        mmio_devices.validate_rollback_devices(&saved).unwrap();
+
+        // Simulate untrusted guest writing 0 (INIT) to MMIO device_status (offset 0x70) on both.
+        for (dev_type, dev_id) in [
+            (VirtioDeviceType::Pmem, "pmem0"),
+            (VirtioDeviceType::Rng, "rng"),
+        ] {
+            let mmio_dev = mmio_devices.get_virtio_device(dev_type, dev_id).unwrap();
+            let mut transport = mmio_dev.inner.lock().unwrap();
+            transport.write(0, 0x70, &0u32.to_le_bytes());
+            assert_eq!(transport.device_status, STATUS_INIT);
+        }
+        assert!(!pmem.lock().unwrap().is_activated());
+        assert!(!entropy.lock().unwrap().is_activated());
+
+        // Inject stale pending notifications on activate_event and queue_event(0).
+        {
+            let p = pmem.lock().unwrap();
+            p.activate_event.write(1).unwrap();
+            p.queue_event(0).unwrap().write(1).unwrap();
+        }
+        {
+            let e = entropy.lock().unwrap();
+            e.activate_event().write(1).unwrap();
+            e.queue_event(0).unwrap().write(1).unwrap();
+        }
+
+        // Rollback must restore activation state, transport status, and drain all stale eventfds.
+        mmio_devices.reset_to_state(&mem, &saved).unwrap();
+
+        assert!(pmem.lock().unwrap().is_activated());
+        assert!(entropy.lock().unwrap().is_activated());
+        for (dev_type, dev_id) in [
+            (VirtioDeviceType::Pmem, "pmem0"),
+            (VirtioDeviceType::Rng, "rng"),
+        ] {
+            let mmio_dev = mmio_devices.get_virtio_device(dev_type, dev_id).unwrap();
+            let transport = mmio_dev.inner.lock().unwrap();
+            assert_eq!(transport.device_status, active_status);
+        }
+        {
+            let p = pmem.lock().unwrap();
+            assert_eq!(
+                p.activate_event.read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                p.queue_event(0).unwrap().read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
+        {
+            let e = entropy.lock().unwrap();
+            assert_eq!(
+                e.activate_event().read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                e.queue_event(0).unwrap().read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 }

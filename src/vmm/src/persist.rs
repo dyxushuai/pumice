@@ -1252,7 +1252,7 @@ mod tests {
     fn create_rollback_test_snapshot(
         mem_mib: usize,
         vcpu_count: u8,
-        with_pmem: bool,
+        pmem_read_only: Option<bool>,
         with_block: bool,
     ) -> (
         TempFile,
@@ -1338,7 +1338,7 @@ mod tests {
         let mut event_manager = EventManager::new().unwrap();
         let mut cmdline = default_kernel_cmdline();
 
-        let pmem_file = if with_pmem {
+        let pmem_file = if let Some(read_only) = pmem_read_only {
             let f = TempFile::new().unwrap();
             f.as_file()
                 .write_all(&vec![0x33u8; 2 * 1024 * 1024])
@@ -1347,7 +1347,7 @@ mod tests {
                 id: String::from("rootfs"),
                 path_on_host: f.as_path().to_str().unwrap().to_string(),
                 root_device: false,
-                read_only: true,
+                read_only,
                 rate_limiter: None,
             };
             insert_pmem_devices(&mut vmm, &mut cmdline, &mut event_manager, vec![pmem_cfg]);
@@ -1439,7 +1439,7 @@ mod tests {
 
         // 2. Snapshot restored without dirty-page tracking is not rollback-eligible.
         let (snap_file, mem_file, pmem_file, _blk, _vmgenid, _vmclock) =
-            create_rollback_test_snapshot(4, 1, true, false);
+            create_rollback_test_snapshot(4, 1, Some(true), false);
         let pmem_override = PmemOverride {
             id: String::from("rootfs"),
             path_on_host: pmem_file
@@ -1481,7 +1481,7 @@ mod tests {
 
         // 3. Snapshot with unsupported MMIO device (Block) is rejected cleanly before mutation.
         let (snap_blk, mem_blk, _pmem_blk, _blk_files, _vmgenid_blk, _vmclock_blk) =
-            create_rollback_test_snapshot(4, 1, false, true);
+            create_rollback_test_snapshot(4, 1, None, true);
         let load_params_blk = LoadSnapshotParams {
             snapshot_path: snap_blk.as_path().to_path_buf(),
             mem_backend: MemBackendConfig {
@@ -1517,6 +1517,55 @@ mod tests {
             );
             vmm.stop(crate::FcExitCode::Ok);
         }
+
+        // 4. Snapshot with writable Pmem (`read_only: false`) uses MAP_SHARED and is rejected
+        // cleanly before mutating VM state.
+        let (snap_rw, mem_rw, pmem_rw, _blk_rw, _vmgenid_rw, _vmclock_rw) =
+            create_rollback_test_snapshot(4, 1, Some(false), false);
+        let load_params_rw = LoadSnapshotParams {
+            snapshot_path: snap_rw.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_rw.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: false,
+            pmem_overrides: vec![PmemOverride {
+                id: String::from("rootfs"),
+                path_on_host: pmem_rw
+                    .as_ref()
+                    .unwrap()
+                    .as_path()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            }],
+            ..default_load_snapshot_params()
+        };
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let vmm_rw = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut event_manager,
+            &get_empty_filters(),
+            &load_params_rw,
+            &mut vm_resources,
+        )
+        .unwrap();
+        {
+            let mut vmm = vmm_rw.lock().unwrap();
+            let err = vmm.rollback(&RollbackParams::default()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RollbackError::ResetMmioDevices(MmioRollbackError::WritablePmem {
+                        ref device_id
+                    }) if device_id == "rootfs"
+                ),
+                "got: {err:?}"
+            );
+            vmm.stop(crate::FcExitCode::Ok);
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1536,7 +1585,7 @@ mod tests {
         let mem_mib = 8usize;
         let total_bytes = mem_mib * 1024 * 1024;
         let (snap_file, mem_file, pmem_file, _blk, vmgenid_addr, vmclock_addr) =
-            create_rollback_test_snapshot(mem_mib, 2, true, false);
+            create_rollback_test_snapshot(mem_mib, 2, Some(true), false);
         let vmgenid_off = usize::try_from(vmgenid_addr.expect("vmgenid must be attached")).unwrap();
         let vmclock_off = usize::try_from(vmclock_addr.expect("vmclock must be attached")).unwrap();
         let masks = [(vmgenid_off, 16), (vmclock_off, 4096)];
@@ -1777,7 +1826,7 @@ mod tests {
         let mem_mib = 16usize;
         let total_bytes = mem_mib * 1024 * 1024;
         let (snap_file, mem_file, pmem_file, _blk, vmgenid_addr, vmclock_addr) =
-            create_rollback_test_snapshot(mem_mib, 2, true, false);
+            create_rollback_test_snapshot(mem_mib, 2, Some(true), false);
         let vmgenid_off = usize::try_from(vmgenid_addr.expect("vmgenid must be attached")).unwrap();
         let vmclock_off = usize::try_from(vmclock_addr.expect("vmclock must be attached")).unwrap();
         let masks = [(vmgenid_off, 16usize), (vmclock_off, 4096usize)];

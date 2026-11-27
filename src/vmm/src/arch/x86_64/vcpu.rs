@@ -1487,4 +1487,71 @@ pub(crate) mod tests {
             )
             .for_each(|(left, &right)| assert_eq!(left.index, right));
     }
+
+    #[test]
+    fn test_restore_state_in_place_after_kvm_run() {
+        use crate::vstate::memory::Bytes;
+
+        let (vm, mut vcpu) = setup_vcpu(0x10000);
+        vcpu.fd.set_cpuid2(&vm.kvm().supported_cpuid).unwrap();
+
+        // Real-mode snippet at 0:0x1000: `mov ax, 0x1234; out 0x80, al; hlt`.
+        let code: &[u8] = &[0xb8, 0x34, 0x12, 0xe6, 0x80, 0xf4];
+        let entry_addr = GuestAddress(0x1000);
+        vm.guest_memory().write_slice(code, entry_addr).unwrap();
+
+        let mut sregs = vcpu.fd.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        vcpu.fd.set_sregs(&sregs).unwrap();
+
+        let mut regs = vcpu.fd.get_regs().unwrap();
+        regs.rip = entry_addr.0;
+        regs.rax = 0;
+        vcpu.fd.set_regs(&regs).unwrap();
+
+        // Capture C0 state before KVM_RUN.
+        let mut c0_state = vcpu.save_state().unwrap();
+
+        // Execute real KVM_RUN and confirm the guest mutated RAX/RIP and exited on port 0x80.
+        match vcpu.fd.run().unwrap() {
+            VcpuExit::IoOut(0x80, data) => assert_eq!(data, &[0x34]),
+            other => panic!("expected VcpuExit::IoOut(0x80, [0x34]), got {other:?}"),
+        }
+        let post_run_regs = vcpu.fd.get_regs().unwrap();
+        assert_eq!(post_run_regs.rax & 0xffff, 0x1234);
+        // KVM leaves RIP pointing at the `out` instruction (entry + 3) until the next KVM_RUN.
+        assert_eq!(post_run_regs.rip, entry_addr.0 + 3);
+
+        // Empirically verify full `restore_state` invokes `KVM_SET_CPUID2` (which fails with
+        // EINVAL once `KVM_RUN` has executed if CPUID differs—contrast with
+        // `test_vcpu_cpuid_restore`, where mutating leaf 0x3 succeeds before `KVM_RUN`—and is
+        // also disallowed by `vcpu` seccomp).
+        c0_state.cpuid.as_mut_slice().iter_mut().for_each(|entry| {
+            if entry.function == 3 && entry.index == 0 {
+                entry.eax ^= 0x1234_5678;
+            }
+        });
+        let err = vcpu.restore_state(&c0_state).unwrap_err();
+        assert!(
+            matches!(err, KvmVcpuError::VcpuSetCpuid(ref e) if e.errno() == libc::EINVAL),
+            "expected KVM_SET_CPUID2 EINVAL after KVM_RUN, got {err:?}"
+        );
+
+        // In-place rollback skips `KVM_SET_CPUID2` entirely and must succeed cleanly after
+        // `KVM_RUN` (even with the mutated CPUID, proving `set_cpuid2` is not invoked).
+        vcpu.restore_state_in_place(&c0_state).unwrap();
+        let rolled_back_regs = vcpu.fd.get_regs().unwrap();
+        assert_eq!(rolled_back_regs.rax, 0);
+        assert_eq!(rolled_back_regs.rip, entry_addr.0);
+
+        // Running again must replay identically from C0.
+        match vcpu.fd.run().unwrap() {
+            VcpuExit::IoOut(0x80, data) => assert_eq!(data, &[0x34]),
+            other => panic!("expected second VcpuExit::IoOut(0x80, [0x34]), got {other:?}"),
+        }
+        let post_run_2_regs = vcpu.fd.get_regs().unwrap();
+        assert_eq!(post_run_2_regs.rax & 0xffff, 0x1234);
+        assert_eq!(post_run_2_regs.rip, entry_addr.0 + 3);
+    }
 }
