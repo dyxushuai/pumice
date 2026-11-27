@@ -2375,10 +2375,14 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                         if let Some(last) = coalesced.last_mut()
                             && start_page >= last.1
                             && (start_page - last.1) <= MAX_FILE_GAP_PAGES
-                            && (chunk == (last.1 - 1) / pages_per_thp
-                                || !anon_thp[((last.1 - 1) / pages_per_thp) + 1..=chunk]
-                                    .iter()
-                                    .any(|&is_thp| is_thp))
+                            && {
+                                let prev_chunk = (last.1 - 1) / pages_per_thp;
+                                chunk == prev_chunk
+                                    || prev_chunk + 1 >= anon_thp.len()
+                                    || !anon_thp[prev_chunk + 1..=chunk.min(anon_thp.len() - 1)]
+                                        .iter()
+                                        .any(|&is_thp| is_thp)
+                            }
                         {
                             last.1 = end_page;
                         } else {
@@ -4428,6 +4432,59 @@ mod tests {
             assert!(
                 page_buf.iter().all(|&b| b == 0x7e),
                 "data page {p} not 0x7e"
+            );
+        }
+    }
+
+    #[test]
+    fn test_revert_dirty_pages_odd_mib_trailing_chunk_coalesce() {
+        use std::io::{Seek, SeekFrom};
+
+        let page_size = host_page_size();
+        let pages_per_thp = GUEST_MEMORY_ALIGNMENT / page_size;
+        // 5 MiB region (2 full 2 MiB chunks + 1 MiB trailing partial chunk):
+        // - Chunk 0 (0..2 MiB): pure 2 MiB sparse hole (becomes `anon_thp`).
+        // - Chunk 1 (2..4 MiB) + trailing 1 MiB (4..5 MiB): file-backed data pages.
+        let total_size = 5 * 1024 * 1024;
+        let num_pages = total_size / page_size;
+        let mut file = TempFile::new().unwrap().into_file();
+        file.set_len(total_size as u64).unwrap();
+        file.seek(SeekFrom::Start(GUEST_MEMORY_ALIGNMENT as u64))
+            .unwrap();
+        file.write_all(&vec![0x4au8; 3 * 1024 * 1024]).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let regions = vec![(GuestAddress(0), total_size)];
+        let mem =
+            into_region_ext(snapshot_file(file, &regions, true, HugePageConfig::None).unwrap());
+        let region0 = mem.iter().next().unwrap();
+        assert_eq!(region0.inner.anon_thp_chunks.len(), 2);
+        assert!(region0.inner.anon_thp_chunks[0]);
+        assert!(!region0.inner.anon_thp_chunks[1]);
+
+        // Dirty two large (> 8-page) file-backed extents separated by 2 pages across the
+        // chunk 1 -> trailing chunk 2 (`chunk == anon_thp.len()`) boundary.
+        let mut bitmap = vec![vec![0u64; num_pages.div_ceil(64)]];
+        let ext1 = (2 * pages_per_thp - 12)..(2 * pages_per_thp - 1);
+        let ext2 = (2 * pages_per_thp + 1)..(2 * pages_per_thp + 12);
+        for p in ext1.clone().chain(ext2.clone()) {
+            mem.write_slice(
+                &vec![0xddu8; page_size],
+                GuestAddress((p * page_size) as u64),
+            )
+            .unwrap();
+            bitmap[0][p / 64] |= 1u64 << (p % 64);
+        }
+        let discarded = mem.revert_dirty_pages(&bitmap).unwrap();
+        assert_eq!(discarded, (ext1.len() + ext2.len()) as u64);
+
+        let mut page_buf = vec![0u8; page_size];
+        for p in ext1.chain(ext2) {
+            mem.read_slice(&mut page_buf, GuestAddress((p * page_size) as u64))
+                .unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == 0x4a),
+                "page {p} did not revert to 0x4a"
             );
         }
     }

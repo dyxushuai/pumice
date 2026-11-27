@@ -1980,7 +1980,9 @@ mod tests {
         let mut vmm = default_vmm();
         let mut event_manager = EventManager::new().unwrap();
         let mut cmdline = default_kernel_cmdline();
-        let console = Arc::new(Mutex::new(Console::new(sock_path.clone(), Some(200)).unwrap()));
+        let console = Arc::new(Mutex::new(
+            Console::new(sock_path.clone(), Some(200)).unwrap(),
+        ));
         vmm.device_manager
             .attach_boot_virtio_device(
                 &vmm.vm,
@@ -2160,7 +2162,9 @@ mod tests {
         let mut base_sock = TempFile::new().unwrap();
         let base_sock_path = base_sock.as_path().to_str().unwrap().to_string();
         base_sock.remove().unwrap();
-        let console_dev = Arc::new(Mutex::new(Console::new(base_sock_path.clone(), Some(0)).unwrap()));
+        let console_dev = Arc::new(Mutex::new(
+            Console::new(base_sock_path.clone(), Some(0)).unwrap(),
+        ));
         vmm.device_manager
             .attach_boot_virtio_device(
                 &vmm.vm,
@@ -2173,9 +2177,8 @@ mod tests {
             .unwrap();
 
         // Initialize 6 valid VirtQueues in guest RAM and activate Console at epoch 2.
-        let vq_bases: [u64; NUM_QUEUES] = [
-            0x20_000, 0x22_000, 0x24_000, 0x26_000, 0x28_000, 0x2a_000,
-        ];
+        let vq_bases: [u64; NUM_QUEUES] =
+            [0x20_000, 0x22_000, 0x24_000, 0x26_000, 0x28_000, 0x2a_000];
         {
             let mem = vmm.vm.as_kvm().unwrap().guest_memory().clone();
             let VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices else {
@@ -2396,7 +2399,8 @@ mod tests {
         client_a.read_exact(&mut rx_buf2).unwrap();
         assert_eq!(rx_buf2, recovered_frame);
 
-        // 5. Sibling B stayed completely isolated at epoch 50 and its own UDS delivers independently.
+        // 5. Sibling B stayed completely isolated at epoch 50 and its own UDS delivers
+        //    independently.
         assert_eq!(console_b.lock().unwrap().epoch_id(), 50);
         let sibling_b_frame = make_wire_frame(0x03, 50, 201, b"sibling-b");
         {
@@ -2417,5 +2421,260 @@ mod tests {
         vmm_b.lock().unwrap().stop(crate::FcExitCode::Ok);
         let _ = std::fs::remove_file(&sock_a_path);
         let _ = std::fs::remove_file(&sock_b_path);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_rollback_smp_running_resume_async_and_racing_pause() {
+        use std::io::Read;
+        use std::time::{Duration, Instant};
+
+        use crate::arch::host_page_size;
+        use crate::builder::tests::insert_vmclock_device;
+        use crate::cpu_config::templates::StaticCpuTemplate;
+        use crate::device_manager::tests::default_device_manager;
+        use crate::resources::VmResources;
+        use crate::seccomp::get_empty_filters;
+        use crate::utils::mib_to_bytes;
+        use crate::vmm_config::boot_source::BootSourceConfig;
+        use crate::vmm_config::instance_info::InstanceInfo;
+        use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
+        use crate::vstate::memory::{Bytes, GuestAddress};
+        use crate::vstate::vm::Vm;
+        use crate::vstate::vm::tests::setup_vm_with_memory;
+
+        let mem_mib = 8usize;
+        let total_bytes = mib_to_bytes(mem_mib);
+        let page_size = host_page_size();
+        let vm = setup_vm_with_memory(total_bytes);
+
+        // Place tiny real-mode tight loops on page 1 that continuously dirty page 2 (vCPU 0)
+        // and page 3 (vCPU 1):
+        //   0x1000: inc byte ptr ds:[0x2000]; jmp 0x1000  (FE 06 00 20 EB FA)
+        //   0x1010: inc byte ptr ds:[0x3000]; jmp 0x1010  (FE 06 00 30 EB FA)
+        vm.guest_memory()
+            .write_slice(&[0xfe, 0x06, 0x00, 0x20, 0xeb, 0xfa], GuestAddress(0x1000))
+            .unwrap();
+        vm.guest_memory()
+            .write_slice(&[0xfe, 0x06, 0x00, 0x30, 0xeb, 0xfa], GuestAddress(0x1010))
+            .unwrap();
+        vm.guest_memory()
+            .write_slice(&[0x11u8], GuestAddress(0x2000))
+            .unwrap();
+        vm.guest_memory()
+            .write_slice(&[0x22u8], GuestAddress(0x3000))
+            .unwrap();
+
+        let vcpus = vm.create_vcpus(2).unwrap();
+        let cpuid = vm
+            .kvm()
+            .fd
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        for (idx, vcpu) in vcpus.iter().enumerate() {
+            vcpu.kvm_vcpu.fd.set_cpuid2(&cpuid).unwrap();
+            let mut sregs = vcpu.kvm_vcpu.fd.get_sregs().unwrap();
+            sregs.cs.base = 0;
+            sregs.cs.selector = 0;
+            sregs.ds.base = 0;
+            sregs.ds.selector = 0;
+            vcpu.kvm_vcpu.fd.set_sregs(&sregs).unwrap();
+            let mut regs = vcpu.kvm_vcpu.fd.get_regs().unwrap();
+            regs.rip = if idx == 0 { 0x1000 } else { 0x1010 };
+            regs.rflags = 0x2;
+            vcpu.kvm_vcpu.fd.set_regs(&regs).unwrap();
+            vcpu.kvm_vcpu
+                .fd
+                .set_mp_state(kvm_bindings::kvm_mp_state {
+                    mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+                })
+                .unwrap();
+        }
+
+        let mut src_vmm = Vmm {
+            instance_info: InstanceInfo::default(),
+            machine_config: MachineConfig {
+                vcpu_count: 2,
+                mem_size_mib: mem_mib,
+                smt: false,
+                cpu_template: Some(crate::cpu_config::templates::CpuTemplateType::Static(
+                    StaticCpuTemplate::None,
+                )),
+                track_dirty_pages: true,
+                huge_pages: HugePageConfig::None,
+                pcie_hotplug_ports: 0,
+                #[cfg(feature = "gdb")]
+                gdb_socket_path: None,
+            },
+            boot_source_config: BootSourceConfig::default(),
+            shutdown_exit_code: None,
+            vm: Vm::Kvm(Arc::new(vm)),
+            device_manager: default_device_manager(),
+            can_create_diff_snapshots: true,
+            c0_baseline: None,
+            c0_clock_realtime: false,
+            rollback_epoch: 0,
+        };
+        insert_vmgenid_device(&mut src_vmm);
+        insert_vmclock_device(&mut src_vmm);
+        let vmgenid_off = usize::try_from(
+            src_vmm
+                .device_manager
+                .acpi_devices
+                .vmgenid()
+                .guest_address
+                .0,
+        )
+        .unwrap();
+        let vmclock_off = usize::try_from(
+            src_vmm
+                .device_manager
+                .acpi_devices
+                .vmclock()
+                .guest_address
+                .0,
+        )
+        .unwrap();
+        let masks = [(vmgenid_off, 16usize), (vmclock_off, 4096usize)];
+
+        let seccomp_filters = get_empty_filters();
+        src_vmm
+            .vm
+            .as_kvm()
+            .unwrap()
+            .start_vcpus(vcpus, seccomp_filters.get("vcpu").unwrap().clone())
+            .unwrap();
+        src_vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+
+        let snap_file = TempFile::new().unwrap();
+        let mem_file = TempFile::new().unwrap();
+        let vm_info = VmInfo::from(&src_vmm);
+        let snap_params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_file_path: mem_file.as_path().to_path_buf(),
+            sync_snapshot_files: false,
+        };
+        create_snapshot(&mut src_vmm, &vm_info, &snap_params).unwrap();
+        src_vmm.stop(crate::FcExitCode::Ok);
+
+        let mut c0_file_bytes = Vec::with_capacity(total_bytes);
+        File::open(mem_file.as_path())
+            .unwrap()
+            .read_to_end(&mut c0_file_bytes)
+            .unwrap();
+        let expected_c0_hash = sha256_masked(&c0_file_bytes, &masks);
+
+        // Restore with `resume_vm: true` so both vCPUs actively execute KVM_RUN.
+        let load_params = LoadSnapshotParams {
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: true,
+            ..default_load_snapshot_params()
+        };
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let vmm_arc = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut event_manager,
+            &get_empty_filters(),
+            &load_params,
+            &mut vm_resources,
+        )
+        .unwrap();
+
+        let mut vmm = vmm_arc.lock().unwrap();
+        vmm.resume_vm().unwrap();
+        assert_eq!(
+            vmm.instance_info.state,
+            crate::vmm_config::instance_info::VmState::Running
+        );
+
+        // Confirm both vCPU 0 and vCPU 1 genuinely execute and mutate guest memory.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut b0 = [0u8; 1];
+            let mut b1 = [0u8; 1];
+            let mem = vmm.vm.as_kvm().unwrap().guest_memory();
+            mem.read_slice(&mut b0, GuestAddress(0x2000)).unwrap();
+            mem.read_slice(&mut b1, GuestAddress(0x3000)).unwrap();
+            if b0[0] != 0x11 && b1[0] != 0x22 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "both SMP vCPUs must mutate their guest counters (got b0={:#x}, b1={:#x})",
+                b0[0],
+                b1[0]
+            );
+            std::thread::yield_now();
+        }
+
+        // Stress 25 back-to-back running rollbacks: each rollback finishes with
+        // `resume_vcpus_async()` and is immediately raced by the next rollback's `pause_vcpus()`.
+        for iter in 1..=25u64 {
+            let res = vmm.rollback(&RollbackParams::default()).unwrap();
+            assert_eq!(res.epoch_id, iter);
+            assert_eq!(
+                vmm.instance_info.state,
+                crate::vmm_config::instance_info::VmState::Running
+            );
+            if iter % 5 == 0 {
+                // Allow vCPUs to run briefly so both dirty pages via KVM_RUN before next rollback.
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        // Race `pause_vm()` directly against the previous `resume_vcpus_async()`, then verify
+        // full RAM SHA-256 invariance via a paused rollback.
+        vmm.pause_vm().unwrap();
+        let paused_res = vmm.rollback(&RollbackParams::default()).unwrap();
+        assert_eq!(paused_res.epoch_id, 26);
+        assert_eq!(
+            vmm.instance_info.state,
+            crate::vmm_config::instance_info::VmState::Paused
+        );
+        let mut ram_buf = vec![0u8; total_bytes];
+        vmm.vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .read_slice(&mut ram_buf, GuestAddress(0))
+            .unwrap();
+        if sha256_masked(&ram_buf, &masks) != expected_c0_hash {
+            let mut diffs = Vec::new();
+            for (i, (&got, &want)) in ram_buf.iter().zip(c0_file_bytes.iter()).enumerate() {
+                if got != want && !masks.iter().any(|&(off, len)| i >= off && i < off + len) {
+                    diffs.push((i, got, want));
+                    if diffs.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+            panic!(
+                "SMP RAM mismatch after 26 rollbacks: b0={:#x} b1={:#x} diffs={diffs:x?}",
+                ram_buf[0x2000], ram_buf[0x3000]
+            );
+        }
+        assert_eq!(ram_buf[0x2000], 0x11);
+        assert_eq!(ram_buf[0x3000], 0x22);
+
+        // Resume, perform one more running rollback (queuing `ResumeAsync`), and immediately race
+        // `stop()` (`VcpuEvent::Finish`) against `ResumeAsync` on both vCPUs.
+        vmm.resume_vm().unwrap();
+        let dirty_page = vec![0xaau8; page_size];
+        vmm.vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .write_slice(&dirty_page, GuestAddress((16 * page_size) as u64))
+            .unwrap();
+        let final_res = vmm.rollback(&RollbackParams::default()).unwrap();
+        assert!(final_res.dirty_pages_discarded >= 1);
+        vmm.stop(crate::FcExitCode::Ok);
     }
 }
