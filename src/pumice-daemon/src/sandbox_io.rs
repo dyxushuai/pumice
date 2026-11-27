@@ -34,7 +34,7 @@ impl SandboxManager {
             ));
         }
 
-        let (console, merged_env, vmm_exit_rx) = {
+        let (console, merged_env, default_cwd, vmm_exit_rx) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -54,8 +54,9 @@ impl SandboxManager {
             })?;
             let mut env = entry.default_env.clone();
             env.extend(params.env);
+            let default_cwd = entry.default_cwd.clone();
             let exit_rx = entry.vmm.as_ref().map(|v| v.subscribe_exit());
-            (console, env, exit_rx)
+            (console, env, default_cwd, exit_rx)
         };
 
         let timeout_ms = if params.timeout_ms == 0 {
@@ -63,10 +64,12 @@ impl SandboxManager {
         } else {
             params.timeout_ms
         };
-        let cwd = if params.cwd.is_empty() {
-            "/".to_string()
-        } else {
+        let cwd = if !params.cwd.is_empty() {
             params.cwd
+        } else if !default_cwd.is_empty() {
+            default_cwd
+        } else {
+            "/".to_string()
         };
         let start_req = ExecStart {
             timeout_ms,

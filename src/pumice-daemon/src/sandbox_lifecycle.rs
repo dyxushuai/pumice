@@ -38,7 +38,8 @@ impl SandboxManager {
         })?;
         if self.config.firecracker_bin.is_none() {
             return Err(SandboxError::FailedPrecondition(
-                "firecracker binary not found (configure --firecracker-bin or PUMICE_FIRECRACKER_BIN)"
+                "firecracker binary not found (configure --firecracker-bin or \
+                 PUMICE_FIRECRACKER_BIN)"
                     .to_string(),
             ));
         }
@@ -134,6 +135,8 @@ impl SandboxManager {
                 asset_version: verified.asset_version.clone(),
                 manifest_digest: verified.manifest_digest.clone(),
                 epoch_id: 0,
+                default_env: verified.default_env.clone(),
+                default_cwd: verified.default_cwd.clone().unwrap_or_default(),
                 is_default_baseline: true,
                 snapshot_path: snap_path,
                 mem_file_path: mem_path,
@@ -211,6 +214,8 @@ impl SandboxManager {
             params.boot_timeout_ms
         });
 
+        let mut default_env = verified.default_env.clone();
+        default_env.extend(params.env);
         self.insert_starting_entry(
             &sandbox_id,
             params.name,
@@ -218,7 +223,7 @@ impl SandboxManager {
             0,
             vcpu_count,
             mem_size_mib,
-            params.env,
+            default_env,
             params.labels,
             &verified,
         )?;
@@ -274,7 +279,8 @@ impl SandboxManager {
         }
     }
 
-    /// Fork a new isolated sandbox from an existing checkpoint using [`crate::spare_pool::SpareVmmPool`].
+    /// Fork a new isolated sandbox from an existing checkpoint using
+    /// [`crate::spare_pool::SpareVmmPool`].
     pub async fn fork_sandbox(
         self: &Arc<Self>,
         checkpoint_id: &str,
@@ -286,7 +292,8 @@ impl SandboxManager {
         let started = Instant::now();
         let cp = self.checkpoints.acquire_ref(checkpoint_id)?;
         let sandbox_id = format!("sb-{}", short_uuid());
-        // Match the `VirtioConsole` epoch persisted in the checkpoint so guest replies are accepted.
+        // Match the `VirtioConsole` epoch persisted in the checkpoint so guest replies are
+        // accepted.
         let initial_epoch = cp.epoch_id;
 
         let verified_stub = VerifiedAssets {
@@ -296,6 +303,8 @@ impl SandboxManager {
             rootfs_path: PathBuf::new(),
             kernel_cmdline: String::new(),
             manifest_digest: cp.manifest_digest.clone(),
+            default_env: cp.default_env.clone(),
+            default_cwd: (!cp.default_cwd.is_empty()).then(|| cp.default_cwd.clone()),
         };
 
         if let Err(err) = self.insert_starting_entry(
@@ -305,7 +314,7 @@ impl SandboxManager {
             initial_epoch,
             cp.vcpu_count,
             cp.mem_size_mib,
-            HashMap::new(),
+            cp.default_env.clone(),
             labels,
             &verified_stub,
         ) {
@@ -375,7 +384,16 @@ impl SandboxManager {
         labels: HashMap<String, String>,
     ) -> Result<(CheckpointRecord, u64), SandboxError> {
         let started = Instant::now();
-        let (vmm, vcpu_count, mem_size_mib, asset_version, manifest_digest, source_epoch_id) = {
+        let (
+            vmm,
+            vcpu_count,
+            mem_size_mib,
+            asset_version,
+            manifest_digest,
+            source_epoch_id,
+            default_env,
+            default_cwd,
+        ) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -398,6 +416,8 @@ impl SandboxManager {
                 entry.asset_version.clone(),
                 entry.manifest_digest.clone(),
                 entry.epoch_id,
+                entry.default_env.clone(),
+                entry.default_cwd.clone(),
             )
         };
 
@@ -431,7 +451,8 @@ impl SandboxManager {
             return Err(SandboxError::Internal(reason));
         }
 
-        // VMM resumed cleanly; transition Checkpointing -> Ready before returning any snapshot error.
+        // VMM resumed cleanly; transition Checkpointing -> Ready before returning any snapshot
+        // error.
         if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
             && entry.phase == SandboxPhase::Checkpointing
@@ -454,6 +475,8 @@ impl SandboxManager {
             asset_version,
             manifest_digest,
             epoch_id: source_epoch_id,
+            default_env,
+            default_cwd,
             is_default_baseline: false,
             snapshot_path: snap_path,
             mem_file_path: mem_path,

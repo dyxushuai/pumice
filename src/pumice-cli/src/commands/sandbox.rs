@@ -74,6 +74,14 @@ pub struct CreateArgs {
     #[arg(long)]
     pub cold: bool,
 
+    /// Imported image name (from `pumice image ls`, or `default`).
+    #[arg(long, conflicts_with = "assets_dir")]
+    pub image: Option<String>,
+
+    /// Directory where imported images are stored (used with `--image`).
+    #[arg(long, env = "PUMICE_IMAGES_DIR")]
+    pub images_dir: Option<PathBuf>,
+
     /// Override offline assets directory for this sandbox.
     #[arg(long)]
     pub assets_dir: Option<PathBuf>,
@@ -207,6 +215,16 @@ pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode
 
 pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCode> {
     let _cold = args.cold;
+    let assets_dir = if let Some(ref image) = args.image {
+        crate::image_build::resolve_image_to_assets_dir(image, args.images_dir.as_deref(), None)?
+            .display()
+            .to_string()
+    } else {
+        args.assets_dir
+            .map(|p| p.display().to_string())
+            .unwrap_or_default()
+    };
+
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .create_sandbox(CreateSandboxRequest {
@@ -215,10 +233,7 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             mem_size_mib: args.mem_mib.unwrap_or(0),
             env: args.env.into_iter().collect(),
             labels: args.labels.into_iter().collect(),
-            assets_dir: args
-                .assets_dir
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+            assets_dir,
             boot_timeout_ms: args.boot_timeout_ms.unwrap_or(0),
             network: None,
             workspace: None,
@@ -442,7 +457,8 @@ pub async fn run_cp(ctx: &CommandContext, args: CpArgs) -> Result<ExitCode> {
         }
         (CopyEndpoint::Local(_), CopyEndpoint::Local(_)) => {
             bail!(
-                "either source or destination must specify `<sandbox_id>:<guest_path>` (both paths look local)"
+                "either source or destination must specify `<sandbox_id>:<guest_path>` (both \
+                 paths look local)"
             )
         }
         (CopyEndpoint::Remote { .. }, CopyEndpoint::Remote { .. }) => {

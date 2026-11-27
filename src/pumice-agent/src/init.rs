@@ -2,18 +2,17 @@
 //!
 //! Boot sequence when running as PID 1 on a read-only DAX `/dev/pmem0` ext4 rootfs:
 //! 1. Mount `devtmpfs` on `/dev`, `devpts` on `/dev/pts`, `proc` on `/proc`, `sysfs` on `/sys`.
-//! 2. Mount `tmpfs` (`size=75%`) on `/mnt/rw` (falling back to `/mnt` if `/mnt/rw` is absent on RO root).
+//! 2. Mount `tmpfs` (`size=75%`) on `/mnt/rw` (falling back to `/mnt` if `/mnt/rw` is absent on RO
+//!    root).
 //! 3. Create `{rw}/upper`, `{rw}/work`, and ensure the overlay merge target exists.
 //! 4. Mount `overlay` (`lowerdir=/,upperdir=...,workdir=...`) on the merge target.
 //! 5. Move `/dev`, `/proc`, `/sys` into the merged root and `pivot_root` cleanly.
 //! 6. Lazy-unmount `/.oldroot`, ensure `/tmp` (`01777`), set sane defaults, and bring up `lo`.
 
 use std::ffi::CString;
-use std::fs;
-use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::ptr;
+use std::{fs, io, ptr};
 
 const TMPFS_OPTS: &str = "size=75%,mode=0755";
 const TMPFS_HUGE_OPTS: &str = "size=75%,mode=0755,huge=always";
@@ -94,10 +93,12 @@ pub fn bootstrap_rootfs() -> io::Result<()> {
     umount_detach("/.oldroot")?;
     let _ = fs::remove_dir("/.oldroot");
 
-    // 6. Runtime environment polish: /tmp, PATH, HOME, hostname, loopback interface.
+    // 6. Runtime environment polish: /tmp, baked image ENV/WORKDIR, defaults, hostname, loopback.
     ensure_dir("/tmp", 0o1777)?;
     let _ = fs::set_permissions("/tmp", fs::Permissions::from_mode(0o1777));
+    load_image_env(Path::new("/etc/pumice/env"));
     ensure_default_env();
+    apply_image_workdir(Path::new("/etc/pumice/workdir"));
     let _ = set_hostname("pumice");
     let _ = bring_up_loopback();
 
@@ -177,6 +178,48 @@ fn format_overlay_opts(upper: &Path, work: &Path) -> String {
         upper.display(),
         work.display()
     )
+}
+
+fn parse_nul_env_bytes(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        let Some((key, val)) = text.split_once('=') else {
+            continue;
+        };
+        if key.is_empty() || key.contains('=') {
+            continue;
+        }
+        out.push((key.to_string(), val.to_string()));
+    }
+    out
+}
+
+fn load_image_env(path: &Path) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    for (key, val) in parse_nul_env_bytes(&bytes) {
+        // SAFETY: called single-threaded during early PID 1 init before any threads exist.
+        unsafe {
+            std::env::set_var(&key, &val);
+        }
+    }
+}
+
+fn apply_image_workdir(path: &Path) {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return;
+    };
+    let dir = raw.trim_matches(['\r', '\n']);
+    if !dir.is_empty() && dir.starts_with('/') && Path::new(dir).is_dir() {
+        let _ = chdir_str(dir);
+    }
 }
 
 fn ensure_default_env() {
@@ -415,5 +458,19 @@ mod tests {
     fn cstr_rejects_interior_nul() {
         cstr("abc\0def").unwrap_err();
         cstr("/mnt/merged").unwrap();
+    }
+
+    #[test]
+    fn parses_nul_delimited_image_env() {
+        let raw = b"PATH=/opt/venv/bin:/usr/bin\0MULTI=line1\nline2\0EQ=a=b=c\0=bad\0NOEQ\0\0";
+        let parsed = parse_nul_env_bytes(raw);
+        assert_eq!(
+            parsed,
+            vec![
+                ("PATH".to_string(), "/opt/venv/bin:/usr/bin".to_string()),
+                ("MULTI".to_string(), "line1\nline2".to_string()),
+                ("EQ".to_string(), "a=b=c".to_string()),
+            ]
+        );
     }
 }

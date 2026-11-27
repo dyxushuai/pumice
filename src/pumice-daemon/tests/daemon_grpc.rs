@@ -6,8 +6,8 @@
 //! - UDS socket (`0600`) and runtime directory (`0700`) permissions
 //! - `flock` double-start prevention and graceful cleanup of socket + PID on shutdown
 //! - `GetCapabilities` and `grpc.reflection.v1` service discovery (`pumice.v1.SandboxService`)
-//! - Explicit state machine via gRPC (cold rollback `FAILED_PRECONDITION`, `RUNNING -> ROLLING_BACK`
-//!   stream abort, checkpoint refcount blocking `RemoveCheckpoint`)
+//! - Explicit state machine via gRPC (cold rollback `FAILED_PRECONDITION`, `RUNNING ->
+//!   ROLLING_BACK` stream abort, checkpoint refcount blocking `RemoveCheckpoint`)
 //! - `CopyToSandbox` & `CopyFromSandbox` over mock `ctrl.sock` (including `CopyFormat::Unspecified`
 //!   auto-fallback to `TarGz` and Invariant I7 malicious tar rejection in daemon)
 //! - Unexpected child VMM `SIGKILL` -> `FAILED` state with `serial_log_tail` via `GetSandbox`
@@ -258,6 +258,8 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
             asset_version: "v1".into(),
             manifest_digest: "digest".into(),
             epoch_id: 0,
+            default_env: HashMap::new(),
+            default_cwd: String::new(),
             is_default_baseline: false,
             snapshot_path: snap,
             mem_file_path: mem,

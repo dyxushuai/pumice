@@ -3,6 +3,7 @@
 pub mod checkpoint;
 pub mod daemon;
 pub mod doctor;
+pub mod image;
 pub mod sandbox;
 
 use std::path::PathBuf;
@@ -40,6 +41,8 @@ pub enum Command {
     Sandbox(sandbox::SandboxArgs),
     /// Manage warm baseline checkpoints.
     Checkpoint(checkpoint::CheckpointArgs),
+    /// Import and manage offline OCI images.
+    Image(image::ImageArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Mcp(McpArgs),
 
@@ -99,6 +102,7 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Doctor(args) => doctor::execute(&ctx, args).await,
         Command::Sandbox(args) => sandbox::execute(&ctx, args).await,
         Command::Checkpoint(args) => checkpoint::execute(&ctx, args).await,
+        Command::Image(args) => image::execute(&ctx, args).await,
         Command::Mcp(args) => mcp::execute(&ctx, args).await,
         Command::Create(args) => sandbox::run_create(&ctx, args).await,
         Command::Ls(args) => sandbox::run_ls(&ctx, args).await,

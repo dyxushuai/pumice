@@ -1,25 +1,46 @@
 //! Host KVM capability probing and offline asset manifest verification.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Required 2 MiB alignment for `virtio-pmem` RO DAX rootfs images.
 pub const PMEM_ALIGNMENT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Default kernel command line if absent from `manifest.json`.
-pub const DEFAULT_KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 ro rootflags=dax init=/sbin/pumice-agent quiet cryptomgr.notests=1";
+pub const DEFAULT_KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 \
+                                          ro rootflags=dax init=/sbin/pumice-agent quiet \
+                                          cryptomgr.notests=1";
 
 /// Linux `KVM_GET_API_VERSION` ioctl number (`_IO(0xAE, 0x00)`).
 const KVM_GET_API_VERSION_IOCTL: libc::Ioctl = 0xAE00;
 /// Linux `KVM_CREATE_VM` ioctl number (`_IO(0xAE, 0x01)`).
 const KVM_CREATE_VM_IOCTL: libc::Ioctl = 0xAE01;
+
+/// Optional OCI image metadata baked into `manifest.json` by `pumice image import`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct ImageConfigManifest {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub source_ref: Option<String>,
+    #[serde(default)]
+    pub oci_digest: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+    #[serde(default)]
+    pub entrypoint: Vec<String>,
+    #[serde(default)]
+    pub cmd: Vec<String>,
+}
 
 /// Parsed offline asset manifest (`manifest.json`).
 #[derive(Debug, Clone, Deserialize)]
@@ -30,6 +51,8 @@ pub struct AssetManifest {
     pub kernel_cmdline: Option<String>,
     #[serde(default)]
     pub agent_embedded: Option<bool>,
+    #[serde(default)]
+    pub image_config: Option<ImageConfigManifest>,
     #[serde(default)]
     pub assets: Option<ManifestAssets>,
     #[serde(default)]
@@ -66,6 +89,10 @@ pub struct VerifiedAssets {
     pub kernel_cmdline: String,
     /// Stable hex SHA-256 over the manifest/asset digests, used to key cached `C0` baselines.
     pub manifest_digest: String,
+    /// Default environment variables baked from OCI image metadata (`manifest.json`).
+    pub default_env: HashMap<String, String>,
+    /// Default working directory baked from OCI image metadata (`manifest.json`).
+    pub default_cwd: Option<String>,
 }
 
 /// Snapshot of host KVM and asset readiness exposed by `GetCapabilities`.
@@ -241,6 +268,23 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "unknown".to_string());
 
+    let (default_env, default_cwd) = if let Some(ref img_cfg) = manifest.image_config {
+        let env_map: HashMap<String, String> = img_cfg
+            .env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let cwd = img_cfg
+            .working_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.starts_with('/'))
+            .map(str::to_string);
+        (env_map, cwd)
+    } else {
+        (HashMap::new(), None)
+    };
+
     let mut digest_hasher = Sha256::new();
     digest_hasher.update(asset_version.as_bytes());
     digest_hasher.update(b"\0");
@@ -249,6 +293,19 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
     digest_hasher.update(kernel_sha.as_bytes());
     digest_hasher.update(b"\0");
     digest_hasher.update(rootfs_sha.as_bytes());
+    if let Some(ref img_cfg) = manifest.image_config {
+        digest_hasher.update(b"\0image_config\0");
+        if let Some(ref wd) = default_cwd {
+            digest_hasher.update(wd.as_bytes());
+        }
+        digest_hasher.update(b"\0");
+        for (k, v) in &img_cfg.env {
+            digest_hasher.update(k.as_bytes());
+            digest_hasher.update(b"=");
+            digest_hasher.update(v.as_bytes());
+            digest_hasher.update(b"\0");
+        }
+    }
     let manifest_digest = encode_hex_lower(&digest_hasher.finalize());
 
     let canonical_assets =
@@ -263,6 +320,8 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
         rootfs_path: canonical_rootfs,
         kernel_cmdline,
         manifest_digest,
+        default_env,
+        default_cwd,
     })
 }
 
@@ -379,5 +438,51 @@ mod tests {
 
         let err = verify_assets(tmp.path()).unwrap_err();
         assert!(err.to_string().contains("2 MiB"), "err={err}");
+    }
+
+    #[test]
+    fn verify_assets_extracts_oci_image_config_and_hashes_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = tmp.path().join("vmlinux");
+        let rootfs = tmp.path().join("rootfs.ext4");
+        fs::write(&kernel, b"fake-vmlinux-bytes").unwrap();
+        fs::write(&rootfs, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        let k_sha = compute_sha256_hex(&kernel).unwrap();
+        let r_sha = compute_sha256_hex(&rootfs).unwrap();
+
+        let base_manifest = serde_json::json!({
+            "asset_version": "oci-app-1234",
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "rootfs": { "filename": "rootfs.ext4", "size_bytes": 2 * 1024 * 1024, "sha256": r_sha }
+            }
+        });
+        fs::write(tmp.path().join("manifest.json"), base_manifest.to_string()).unwrap();
+        let base_verified = verify_assets(tmp.path()).unwrap();
+        assert!(base_verified.default_env.is_empty());
+        assert!(base_verified.default_cwd.is_none());
+
+        let oci_manifest = serde_json::json!({
+            "asset_version": "oci-app-1234",
+            "image_config": {
+                "name": "app",
+                "source_ref": "app:latest",
+                "oci_digest": "sha256:deadbeef",
+                "env": { "PATH": "/opt/venv/bin:/usr/bin", "FOO": "bar" },
+                "working_dir": "/testbed"
+            },
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "rootfs": { "filename": "rootfs.ext4", "size_bytes": 2 * 1024 * 1024, "sha256": r_sha }
+            }
+        });
+        fs::write(tmp.path().join("manifest.json"), oci_manifest.to_string()).unwrap();
+        let oci_verified = verify_assets(tmp.path()).unwrap();
+        assert_eq!(oci_verified.default_cwd.as_deref(), Some("/testbed"));
+        assert_eq!(
+            oci_verified.default_env.get("FOO").map(String::as_str),
+            Some("bar")
+        );
+        assert_ne!(base_verified.manifest_digest, oci_verified.manifest_digest);
     }
 }

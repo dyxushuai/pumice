@@ -3,8 +3,10 @@
 pub mod archive;
 pub mod client;
 pub mod commands;
+pub mod image_build;
 pub mod mcp;
 pub mod mcp_tools;
+pub mod oci;
 pub mod output;
 
 use std::ffi::OsString;

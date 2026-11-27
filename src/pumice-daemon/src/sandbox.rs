@@ -45,6 +45,7 @@ pub(crate) struct SandboxEntry {
     pub(crate) mem_size_mib: u32,
     pub(crate) created_at_unix_ms: u64,
     pub(crate) default_env: HashMap<String, String>,
+    pub(crate) default_cwd: String,
     pub(crate) labels: HashMap<String, String>,
     pub(crate) asset_version: String,
     pub(crate) manifest_digest: String,
@@ -297,7 +298,8 @@ impl SandboxManager {
 
             if entry.parent_checkpoint_id.is_empty() {
                 return Err(SandboxError::FailedPrecondition(format!(
-                    "sandbox '{sandbox_id}' is a cold sandbox with no parent checkpoint; rollback is only supported for forked sandboxes"
+                    "sandbox '{sandbox_id}' is a cold sandbox with no parent checkpoint; rollback \
+                     is only supported for forked sandboxes"
                 )));
             }
 
@@ -407,6 +409,7 @@ impl SandboxManager {
             mem_size_mib: self.config.default_mem_size_mib,
             created_at_unix_ms: now_unix_ms(),
             default_env: HashMap::new(),
+            default_cwd: String::new(),
             labels: HashMap::new(),
             asset_version: "test".to_string(),
             manifest_digest: String::new(),
@@ -462,6 +465,7 @@ impl SandboxManager {
                     mem_size_mib,
                     created_at_unix_ms: now_unix_ms(),
                     default_env,
+                    default_cwd: verified.default_cwd.clone().unwrap_or_default(),
                     labels,
                     asset_version: verified.asset_version.clone(),
                     manifest_digest: verified.manifest_digest.clone(),
@@ -619,15 +623,17 @@ impl SandboxManager {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::baseline::{CheckpointError, CheckpointRecord};
-    use crate::config::CliArgs;
+    use std::fs;
+
     use clap::Parser;
     use pumice_proto::v1::{SandboxState, run_command_event};
     use pumice_proto::wire::{FLAG_NONE, Frame, MsgType};
-    use std::fs;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
+
+    use super::*;
+    use crate::baseline::{CheckpointError, CheckpointRecord};
+    use crate::config::CliArgs;
 
     fn test_manager(tmp: &tempfile::TempDir) -> Arc<SandboxManager> {
         let cli = CliArgs::parse_from([
@@ -687,6 +693,8 @@ mod tests {
                 asset_version: "v1".into(),
                 manifest_digest: "d".into(),
                 epoch_id: 0,
+                default_env: HashMap::new(),
+                default_cwd: String::new(),
                 is_default_baseline: false,
                 snapshot_path: snap,
                 mem_file_path: mem,
