@@ -20,10 +20,15 @@ CONFIG_DAX=y
 CONFIG_FS_DAX=y
 CONFIG_FS_DAX_PMD=y
 
-# Filesystems: RO ext4 lower layer + RAM-backed tmpfs/overlayfs writable layer
+# Filesystems: RO ext4 + kernel-native RO EROFS (FS_DAX via CONFIG_FS_DAX) + RAM-backed tmpfs/overlayfs
 CONFIG_EXT4_FS=y
 CONFIG_EXT4_FS_POSIX_ACL=y
 CONFIG_EXT4_FS_SECURITY=y
+# Linux 6.18 enables EROFS FS_DAX automatically whenever CONFIG_FS_DAX=y (no separate CONFIG_EROFS_FS_DAX symbol)
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_XATTR=y
+CONFIG_EROFS_FS_POSIX_ACL=y
+CONFIG_EROFS_FS_SECURITY=y
 CONFIG_OVERLAY_FS=y
 CONFIG_TMPFS=y
 CONFIG_TMPFS_POSIX_ACL=y

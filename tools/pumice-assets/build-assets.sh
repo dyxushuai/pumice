@@ -3,7 +3,8 @@
 # Produces:
 #   - vmlinux        (uncompressed x86_64 ELF kernel with verified CONFIG_* flags)
 #   - vmlinux.config (exact .config used to build/verify vmlinux)
-#   - rootfs.ext4    (4 KiB block-size RO ext4 image padded to an exact 2 MiB multiple)
+#   - rootfs.ext4    (4 KiB block-size RO ext4 image padded to an exact 2 MiB multiple; default)
+#   - rootfs.erofs   (optional 4 KiB chunk-deduped RO EROFS DAX image aligned to 2 MiB; --rootfs-fs erofs|both)
 #   - manifest.json  (asset version, kernel cmdline, sizes, and SHA-256 digests)
 
 set -euo pipefail
@@ -15,6 +16,8 @@ SMOKE_INIT_FILE="${SCRIPT_DIR}/smoke-init.sh"
 
 PMEM_ALIGNMENT=$((2 * 1024 * 1024)) # 2 MiB (Pmem::ALIGNMENT in Firecracker)
 EXT4_BLOCK_SIZE=4096               # Required by ext4 FS_DAX on x86_64 (PAGE_SIZE)
+EROFS_BLOCK_SIZE=4096              # Required by EROFS FS_DAX on x86_64 (PAGE_SIZE)
+EROFS_CHUNK_SIZE=4096              # 4 KiB chunk-based layout for EROFS S_DAX + content-addressed block dedup
 
 DEFAULT_OUTPUT_DIR="${PUMICE_ASSETS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pumice/assets/default}"
 DEFAULT_CACHE_DIR="${PUMICE_ASSETS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pumice-assets}"
@@ -35,6 +38,7 @@ PREBUILT_CONFIG=""
 SKIP_KERNEL=0
 AGENT_BIN=""
 ROOTFS_SIZE_MB=""
+ROOTFS_FS="ext4"
 USE_DOCKER=1
 JOBS="$(nproc)"
 
@@ -54,9 +58,10 @@ Options:
   --kernel-config <path>   Kernel .config accompanying --vmlinux (default: <vmlinux>.config)
   --skip-kernel            Reuse existing vmlinux + vmlinux.config in --output-dir (still verifies .config)
   --alpine-version <ver>   Alpine version for rootfs (default: ${DEFAULT_ALPINE_VERSION})
-  --rootfs-size-mb <mb>    Override rootfs.ext4 size in MiB (rounded up to exact 2 MiB multiple)
+  --rootfs-fs <fs>         Rootfs filesystem format: ext4 (default), erofs, or both
+  --rootfs-size-mb <mb>    Override rootfs image size in MiB (rounded up to exact 2 MiB multiple)
   --agent-bin <path>       Embed static x86_64 pumice-agent binary at /sbin/pumice-agent
-  --no-docker              Build rootfs without Docker (uses alpine-minirootfs + fakeroot + host mkfs.ext4)
+  --no-docker              Build rootfs without Docker (uses alpine-minirootfs + fakeroot + host mkfs)
   --asset-version <ver>    Asset version recorded in manifest.json (default: ${DEFAULT_ASSET_VERSION})
   --jobs <n>               Parallel make jobs (default: ${JOBS})
   -h, --help               Show this help message
@@ -87,6 +92,7 @@ while [[ $# -gt 0 ]]; do
         --kernel-config) PREBUILT_CONFIG="$2"; shift 2 ;;
         --skip-kernel) SKIP_KERNEL=1; shift ;;
         --alpine-version) ALPINE_VERSION="$2"; shift 2 ;;
+        --rootfs-fs) ROOTFS_FS="$2"; shift 2 ;;
         --rootfs-size-mb) ROOTFS_SIZE_MB="$2"; shift 2 ;;
         --agent-bin) AGENT_BIN="$2"; shift 2 ;;
         --no-docker) USE_DOCKER=0; shift ;;
@@ -98,6 +104,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 [[ "$(uname -m)" == "x86_64" ]] || die "Pumice MVP 1 targets x86_64 (found $(uname -m))"
+case "${ROOTFS_FS}" in
+    ext4|erofs|both) ;;
+    *) die "Unsupported --rootfs-fs '${ROOTFS_FS}' (expected: ext4, erofs, or both)" ;;
+esac
 [[ -f "${FRAGMENT_FILE}" ]] || die "Missing kernel fragment: ${FRAGMENT_FILE}"
 [[ -f "${SMOKE_INIT_FILE}" ]] || die "Missing smoke init script: ${SMOKE_INIT_FILE}"
 
@@ -249,18 +259,20 @@ build_or_verify_kernel() {
 }
 
 build_rootfs_docker() {
-    local out_rootfs="$1"
     local alpine_branch
     alpine_branch="$(printf '%s' "${ALPINE_VERSION}" | awk -F. '{print $1 "." $2}')"
     local image="alpine:${alpine_branch}"
 
-    log "Building Alpine ${alpine_branch} RO ext4 rootfs via Docker (${image})"
+    log "Building Alpine ${alpine_branch} RO rootfs (${ROOTFS_FS}) via Docker (${image})"
 
     local docker_args=(
         run --rm -i
+        -e "PUMICE_ROOTFS_FS=${ROOTFS_FS}"
         -e "PUMICE_ROOTFS_SIZE_MB=${ROOTFS_SIZE_MB}"
         -e "PUMICE_PMEM_ALIGNMENT=${PMEM_ALIGNMENT}"
         -e "PUMICE_EXT4_BLOCK_SIZE=${EXT4_BLOCK_SIZE}"
+        -e "PUMICE_EROFS_BLOCK_SIZE=${EROFS_BLOCK_SIZE}"
+        -e "PUMICE_EROFS_CHUNK_SIZE=${EROFS_CHUNK_SIZE}"
         -e "PUMICE_HOST_UID=$(id -u)"
         -e "PUMICE_HOST_GID=$(id -g)"
         -v "${OUTPUT_DIR}:/out"
@@ -271,7 +283,14 @@ build_rootfs_docker() {
     fi
 
     docker "${docker_args[@]}" "${image}" /bin/sh -eu <<'DOCKER_EOF'
-apk add --no-cache e2fsprogs >/dev/null
+MKFS_PKGS=""
+case "${PUMICE_ROOTFS_FS}" in
+    ext4) MKFS_PKGS="e2fsprogs" ;;
+    erofs) MKFS_PKGS="erofs-utils" ;;
+    both) MKFS_PKGS="e2fsprogs erofs-utils" ;;
+esac
+# shellcheck disable=SC2086
+apk add --no-cache ${MKFS_PKGS} >/dev/null
 
 ROOTFS=/tmp/pumice-rootfs
 rm -rf "${ROOTFS}"
@@ -330,41 +349,89 @@ fi
 # Strip apk caches to keep the RO rootfs compact
 rm -rf "${ROOTFS}/var/cache/apk/"* "${ROOTFS}/tmp/"*
 
-CONTENT_KB="$(du -sk "${ROOTFS}" | awk '{print $1}')"
-if [ -n "${PUMICE_ROOTFS_SIZE_MB}" ]; then
-    SIZE_BYTES=$(( PUMICE_ROOTFS_SIZE_MB * 1024 * 1024 ))
-else
-    PADDED_KB=$(( CONTENT_KB + (CONTENT_KB * 35 / 100) + 32768 ))
-    if [ "${PADDED_KB}" -lt 65536 ]; then
-        PADDED_KB=65536
+if [ "${PUMICE_ROOTFS_FS}" = "ext4" ] || [ "${PUMICE_ROOTFS_FS}" = "both" ]; then
+    CONTENT_KB="$(du -sk "${ROOTFS}" | awk '{print $1}')"
+    if [ -n "${PUMICE_ROOTFS_SIZE_MB}" ]; then
+        SIZE_BYTES=$(( PUMICE_ROOTFS_SIZE_MB * 1024 * 1024 ))
+    else
+        PADDED_KB=$(( CONTENT_KB + (CONTENT_KB * 35 / 100) + 32768 ))
+        if [ "${PADDED_KB}" -lt 65536 ]; then
+            PADDED_KB=65536
+        fi
+        SIZE_BYTES=$(( PADDED_KB * 1024 ))
     fi
-    SIZE_BYTES=$(( PADDED_KB * 1024 ))
+    ALIGNED_BYTES=$(( ((SIZE_BYTES + PUMICE_PMEM_ALIGNMENT - 1) / PUMICE_PMEM_ALIGNMENT) * PUMICE_PMEM_ALIGNMENT ))
+
+    TMP_IMG="/out/.rootfs.ext4.tmp"
+    rm -f "${TMP_IMG}"
+    truncate -s "${ALIGNED_BYTES}" "${TMP_IMG}"
+
+    # 4 KiB block size is mandatory for ext4 FS_DAX on x86_64; ^has_journal keeps RO pmem mounts clean.
+    mkfs.ext4 -q -F \
+        -b "${PUMICE_EXT4_BLOCK_SIZE}" \
+        -L pumice-rootfs \
+        -O ^has_journal \
+        -d "${ROOTFS}" \
+        "${TMP_IMG}"
+
+    e2fsck -fn "${TMP_IMG}" >/dev/null
+    chown "${PUMICE_HOST_UID}:${PUMICE_HOST_GID}" "${TMP_IMG}"
+    mv -f "${TMP_IMG}" /out/rootfs.ext4
 fi
-ALIGNED_BYTES=$(( ((SIZE_BYTES + PUMICE_PMEM_ALIGNMENT - 1) / PUMICE_PMEM_ALIGNMENT) * PUMICE_PMEM_ALIGNMENT ))
 
-TMP_IMG="/out/.rootfs.ext4.tmp"
-rm -f "${TMP_IMG}"
-truncate -s "${ALIGNED_BYTES}" "${TMP_IMG}"
+if [ "${PUMICE_ROOTFS_FS}" = "erofs" ] || [ "${PUMICE_ROOTFS_FS}" = "both" ]; then
+    TMP_EROFS="/out/.rootfs.erofs.tmp"
+    rm -f "${TMP_EROFS}"
+    ALIGN_BLKS=$(( PUMICE_PMEM_ALIGNMENT / PUMICE_EROFS_BLOCK_SIZE ))
+    EXTRA_OPTS=""
+    if mkfs.erofs --help 2>&1 | grep -q -- '--fsalignblks'; then
+        EXTRA_OPTS="--fsalignblks=${ALIGN_BLKS}"
+    fi
+    # Uncompressed 4 KiB block + 4 KiB chunk-based layout with noinline_data guarantees
+    # EROFS_INODE_CHUNK_BASED so Linux sets S_DAX on all regular files while deduplicating
+    # identical 4 KiB blocks.
+    # shellcheck disable=SC2086
+    mkfs.erofs -d 1 \
+        -b "${PUMICE_EROFS_BLOCK_SIZE}" \
+        -L pumice-rootfs \
+        --chunksize="${PUMICE_EROFS_CHUNK_SIZE}" \
+        -E noinline_data \
+        ${EXTRA_OPTS} \
+        "${TMP_EROFS}" "${ROOTFS}"
 
-# 4 KiB block size is mandatory for ext4 FS_DAX on x86_64; ^has_journal keeps RO pmem mounts clean.
-mkfs.ext4 -q -F \
-    -b "${PUMICE_EXT4_BLOCK_SIZE}" \
-    -L pumice-rootfs \
-    -O ^has_journal \
-    -d "${ROOTFS}" \
-    "${TMP_IMG}"
+    ACTUAL_BYTES="$(stat -c '%s' "${TMP_EROFS}")"
+    TARGET_BYTES="${ACTUAL_BYTES}"
+    if [ -n "${PUMICE_ROOTFS_SIZE_MB}" ]; then
+        REQ_BYTES=$(( PUMICE_ROOTFS_SIZE_MB * 1024 * 1024 ))
+        if [ "${REQ_BYTES}" -lt "${ACTUAL_BYTES}" ]; then
+            echo "ERROR: --rootfs-size-mb (${REQ_BYTES}B) is smaller than built EROFS image (${ACTUAL_BYTES}B)" >&2
+            exit 1
+        fi
+        TARGET_BYTES="${REQ_BYTES}"
+    fi
+    ALIGNED_BYTES=$(( ((TARGET_BYTES + PUMICE_PMEM_ALIGNMENT - 1) / PUMICE_PMEM_ALIGNMENT) * PUMICE_PMEM_ALIGNMENT ))
+    if [ "${ACTUAL_BYTES}" -ne "${ALIGNED_BYTES}" ]; then
+        truncate -s "${ALIGNED_BYTES}" "${TMP_EROFS}"
+    fi
 
-e2fsck -fn "${TMP_IMG}" >/dev/null
-chown "${PUMICE_HOST_UID}:${PUMICE_HOST_GID}" "${TMP_IMG}"
-mv -f "${TMP_IMG}" /out/rootfs.ext4
+    fsck.erofs "${TMP_EROFS}" >/dev/null
+    chown "${PUMICE_HOST_UID}:${PUMICE_HOST_GID}" "${TMP_EROFS}"
+    mv -f "${TMP_EROFS}" /out/rootfs.erofs
+fi
 DOCKER_EOF
 }
 
 build_rootfs_nodocker() {
-    local out_rootfs="$1"
-    for cmd in curl tar mkfs.ext4 e2fsck truncate; do
+    for cmd in curl tar truncate; do
         require_cmd "${cmd}"
     done
+    if [[ "${ROOTFS_FS}" == "ext4" || "${ROOTFS_FS}" == "both" ]]; then
+        require_cmd mkfs.ext4
+        require_cmd e2fsck
+    fi
+    if [[ "${ROOTFS_FS}" == "erofs" || "${ROOTFS_FS}" == "both" ]]; then
+        require_cmd mkfs.erofs
+    fi
 
     local alpine_branch
     alpine_branch="$(printf '%s' "${ALPINE_VERSION}" | awk -F. '{print $1 "." $2}')"
@@ -391,20 +458,28 @@ build_rootfs_nodocker() {
         fakeroot_prefix=(fakeroot)
     fi
 
-    local tmp_img="${out_rootfs}.tmp"
-    rm -f "${tmp_img}"
+    local tmp_ext4="${OUTPUT_DIR}/.rootfs.ext4.tmp"
+    local tmp_erofs="${OUTPUT_DIR}/.rootfs.erofs.tmp"
+    rm -f "${tmp_ext4}" "${tmp_erofs}"
 
     "${fakeroot_prefix[@]}" /bin/sh -eu -s -- \
-        "${tarball}" "${rootfs}" "${SMOKE_INIT_FILE}" "${AGENT_BIN}" "${tmp_img}" \
-        "${ROOTFS_SIZE_MB}" "${PMEM_ALIGNMENT}" "${EXT4_BLOCK_SIZE}" <<'STAGE_EOF'
+        "${tarball}" "${rootfs}" "${SMOKE_INIT_FILE}" "${AGENT_BIN}" \
+        "${ROOTFS_FS}" "${tmp_ext4}" "${tmp_erofs}" \
+        "${ROOTFS_SIZE_MB}" "${PMEM_ALIGNMENT}" "${EXT4_BLOCK_SIZE}" \
+        "${EROFS_BLOCK_SIZE}" "${EROFS_CHUNK_SIZE}" <<'STAGE_EOF'
 TARBALL="$1"
 ROOTFS="$2"
 SMOKE_INIT="$3"
 AGENT_BIN="$4"
-TMP_IMG="$5"
-ROOTFS_SIZE_MB="$6"
-PMEM_ALIGNMENT="$7"
-EXT4_BLOCK_SIZE="$8"
+ROOTFS_FS="$5"
+TMP_EXT4="$6"
+TMP_EROFS="$7"
+ROOTFS_SIZE_MB="$8"
+PMEM_ALIGNMENT="$9"
+shift 9
+EXT4_BLOCK_SIZE="$1"
+EROFS_BLOCK_SIZE="$2"
+EROFS_CHUNK_SIZE="$3"
 
 tar -xzf "${TARBALL}" -C "${ROOTFS}"
 mkdir -p \
@@ -436,32 +511,73 @@ else
     ln -sf /sbin/pumice-smoke-init "${ROOTFS}/sbin/pumice-agent"
 fi
 
-CONTENT_KB="$(du -sk "${ROOTFS}" | awk '{print $1}')"
-if [ -n "${ROOTFS_SIZE_MB}" ]; then
-    SIZE_BYTES=$(( ROOTFS_SIZE_MB * 1024 * 1024 ))
-else
-    PADDED_KB=$(( CONTENT_KB + (CONTENT_KB * 35 / 100) + 32768 ))
-    if [ "${PADDED_KB}" -lt 65536 ]; then
-        PADDED_KB=65536
+if [ "${ROOTFS_FS}" = "ext4" ] || [ "${ROOTFS_FS}" = "both" ]; then
+    CONTENT_KB="$(du -sk "${ROOTFS}" | awk '{print $1}')"
+    if [ -n "${ROOTFS_SIZE_MB}" ]; then
+        SIZE_BYTES=$(( ROOTFS_SIZE_MB * 1024 * 1024 ))
+    else
+        PADDED_KB=$(( CONTENT_KB + (CONTENT_KB * 35 / 100) + 32768 ))
+        if [ "${PADDED_KB}" -lt 65536 ]; then
+            PADDED_KB=65536
+        fi
+        SIZE_BYTES=$(( PADDED_KB * 1024 ))
     fi
-    SIZE_BYTES=$(( PADDED_KB * 1024 ))
-fi
-ALIGNED_BYTES=$(( ((SIZE_BYTES + PMEM_ALIGNMENT - 1) / PMEM_ALIGNMENT) * PMEM_ALIGNMENT ))
+    ALIGNED_BYTES=$(( ((SIZE_BYTES + PMEM_ALIGNMENT - 1) / PMEM_ALIGNMENT) * PMEM_ALIGNMENT ))
 
-truncate -s "${ALIGNED_BYTES}" "${TMP_IMG}"
-mkfs.ext4 -q -F \
-    -b "${EXT4_BLOCK_SIZE}" \
-    -L pumice-rootfs \
-    -O ^has_journal \
-    -d "${ROOTFS}" \
-    "${TMP_IMG}"
+    truncate -s "${ALIGNED_BYTES}" "${TMP_EXT4}"
+    mkfs.ext4 -q -F \
+        -b "${EXT4_BLOCK_SIZE}" \
+        -L pumice-rootfs \
+        -O ^has_journal \
+        -d "${ROOTFS}" \
+        "${TMP_EXT4}"
+fi
+
+if [ "${ROOTFS_FS}" = "erofs" ] || [ "${ROOTFS_FS}" = "both" ]; then
+    ALIGN_BLKS=$(( PMEM_ALIGNMENT / EROFS_BLOCK_SIZE ))
+    EXTRA_OPTS=""
+    if mkfs.erofs --help 2>&1 | grep -q -- '--fsalignblks'; then
+        EXTRA_OPTS="--fsalignblks=${ALIGN_BLKS}"
+    fi
+    # shellcheck disable=SC2086
+    mkfs.erofs -d 1 \
+        -b "${EROFS_BLOCK_SIZE}" \
+        -L pumice-rootfs \
+        --chunksize="${EROFS_CHUNK_SIZE}" \
+        -E noinline_data \
+        ${EXTRA_OPTS} \
+        "${TMP_EROFS}" "${ROOTFS}"
+
+    ACTUAL_BYTES="$(stat -c '%s' "${TMP_EROFS}")"
+    TARGET_BYTES="${ACTUAL_BYTES}"
+    if [ -n "${ROOTFS_SIZE_MB}" ]; then
+        REQ_BYTES=$(( ROOTFS_SIZE_MB * 1024 * 1024 ))
+        if [ "${REQ_BYTES}" -lt "${ACTUAL_BYTES}" ]; then
+            echo "ERROR: --rootfs-size-mb (${REQ_BYTES}B) is smaller than built EROFS image (${ACTUAL_BYTES}B)" >&2
+            exit 1
+        fi
+        TARGET_BYTES="${REQ_BYTES}"
+    fi
+    ALIGNED_BYTES=$(( ((TARGET_BYTES + PMEM_ALIGNMENT - 1) / PMEM_ALIGNMENT) * PMEM_ALIGNMENT ))
+    if [ "${ACTUAL_BYTES}" -ne "${ALIGNED_BYTES}" ]; then
+        truncate -s "${ALIGNED_BYTES}" "${TMP_EROFS}"
+    fi
+fi
 STAGE_EOF
 
-    e2fsck -fn "${tmp_img}" >/dev/null
-    mv -f "${tmp_img}" "${out_rootfs}"
+    if [[ "${ROOTFS_FS}" == "ext4" || "${ROOTFS_FS}" == "both" ]]; then
+        e2fsck -fn "${tmp_ext4}" >/dev/null
+        mv -f "${tmp_ext4}" "${OUTPUT_DIR}/rootfs.ext4"
+    fi
+    if [[ "${ROOTFS_FS}" == "erofs" || "${ROOTFS_FS}" == "both" ]]; then
+        if command -v fsck.erofs >/dev/null 2>&1; then
+            fsck.erofs "${tmp_erofs}" >/dev/null
+        fi
+        mv -f "${tmp_erofs}" "${OUTPUT_DIR}/rootfs.erofs"
+    fi
 }
 
-verify_rootfs() {
+verify_rootfs_ext4() {
     local rootfs="$1"
     [[ -f "${rootfs}" ]] || die "rootfs.ext4 was not created: ${rootfs}"
 
@@ -485,11 +601,54 @@ verify_rootfs() {
     log "Verified rootfs.ext4: ${size_bytes} bytes ($(( size_bytes / 1048576 )) MiB, 2 MiB-aligned, 4096B blocks)"
 }
 
+verify_rootfs_erofs() {
+    local rootfs="$1"
+    [[ -f "${rootfs}" ]] || die "rootfs.erofs was not created: ${rootfs}"
+
+    local size_bytes
+    size_bytes="$(stat -c '%s' "${rootfs}")"
+    [[ "${size_bytes}" -gt 0 ]] || die "rootfs.erofs is empty"
+    if [[ $(( size_bytes % PMEM_ALIGNMENT )) -ne 0 ]]; then
+        die "rootfs.erofs size (${size_bytes}) is not an exact multiple of 2 MiB (${PMEM_ALIGNMENT})"
+    fi
+
+    # Verify EROFS superblock magic (0xE0F5E1E2 LE at offset 1024) and blkszbits == 12 (4096B at offset 1036).
+    local sb_magic blkszbits_hex blk_size
+    sb_magic="$(od -An -tx1 -j1024 -N4 "${rootfs}" | tr -d ' \n')"
+    [[ "${sb_magic}" == "e2e1f5e0" ]] || die "rootfs.erofs superblock magic mismatch (got ${sb_magic}, expected e2e1f5e0)"
+    blkszbits_hex="$(od -An -tx1 -j1036 -N1 "${rootfs}" | tr -d ' \n')"
+    blk_size=$(( 1 << 16#${blkszbits_hex} ))
+    [[ "${blk_size}" -eq "${EROFS_BLOCK_SIZE}" ]] || die "rootfs.erofs block size is ${blk_size}, expected ${EROFS_BLOCK_SIZE} for DAX"
+
+    if command -v dump.erofs >/dev/null 2>&1; then
+        local dump_blk
+        dump_blk="$(dump.erofs -s "${rootfs}" 2>/dev/null | awk -F: '/^Filesystem blocksize:/ {gsub(/[[:space:]]/, "", $2); print $2}')"
+        [[ "${dump_blk}" == "${EROFS_BLOCK_SIZE}" ]] || die "dump.erofs block size is ${dump_blk}, expected ${EROFS_BLOCK_SIZE}"
+    fi
+
+    if command -v fsck.erofs >/dev/null 2>&1; then
+        fsck.erofs "${rootfs}" >/dev/null || die "fsck.erofs failed on ${rootfs}"
+    fi
+
+    log "Verified rootfs.erofs: ${size_bytes} bytes ($(( size_bytes / 1048576 )) MiB, 2 MiB-aligned, 4096B blocks/chunks, DAX-ready)"
+}
+
 write_manifest() {
     local out_vmlinux="${OUTPUT_DIR}/vmlinux"
     local out_config="${OUTPUT_DIR}/vmlinux.config"
-    local out_rootfs="${OUTPUT_DIR}/rootfs.ext4"
     local out_manifest="${OUTPUT_DIR}/manifest.json"
+
+    local primary_rootfs_name primary_fs_type primary_block_size
+    if [[ "${ROOTFS_FS}" == "erofs" ]]; then
+        primary_rootfs_name="rootfs.erofs"
+        primary_fs_type="erofs"
+        primary_block_size="${EROFS_BLOCK_SIZE}"
+    else
+        primary_rootfs_name="rootfs.ext4"
+        primary_fs_type="ext4"
+        primary_block_size="${EXT4_BLOCK_SIZE}"
+    fi
+    local out_rootfs="${OUTPUT_DIR}/${primary_rootfs_name}"
 
     local vmlinux_sha config_sha rootfs_sha
     vmlinux_sha="$(sha256sum "${out_vmlinux}" | awk '{print $1}')"
@@ -500,6 +659,34 @@ write_manifest() {
     vmlinux_size="$(stat -c '%s' "${out_vmlinux}")"
     config_size="$(stat -c '%s' "${out_config}")"
     rootfs_size="$(stat -c '%s' "${out_rootfs}")"
+
+    local erofs_extra_asset=""
+    local erofs_extra_sha=""
+    if [[ "${ROOTFS_FS}" == "both" ]]; then
+        local out_erofs="${OUTPUT_DIR}/rootfs.erofs"
+        local erofs_sha erofs_size
+        erofs_sha="$(sha256sum "${out_erofs}" | awk '{print $1}')"
+        erofs_size="$(stat -c '%s' "${out_erofs}")"
+        erofs_extra_asset=",
+    \"rootfs_erofs\": {
+      \"filename\": \"rootfs.erofs\",
+      \"fs_type\": \"erofs\",
+      \"size_bytes\": ${erofs_size},
+      \"block_size\": ${EROFS_BLOCK_SIZE},
+      \"chunk_size\": ${EROFS_CHUNK_SIZE},
+      \"aligned_2mib\": true,
+      \"dax_compatible\": true,
+      \"sha256\": \"${erofs_sha}\"
+    }"
+        erofs_extra_sha=",
+    \"rootfs.erofs\": \"${erofs_sha}\""
+    fi
+
+    local primary_chunk_field=""
+    if [[ "${primary_fs_type}" == "erofs" ]]; then
+        primary_chunk_field="      \"chunk_size\": ${EROFS_CHUNK_SIZE},
+"
+    fi
 
     local agent_embedded="false"
     local init_mode="smoke"
@@ -534,17 +721,19 @@ write_manifest() {
       "sha256": "${config_sha}"
     },
     "rootfs": {
-      "filename": "rootfs.ext4",
+      "filename": "${primary_rootfs_name}",
+      "fs_type": "${primary_fs_type}",
       "size_bytes": ${rootfs_size},
-      "block_size": ${EXT4_BLOCK_SIZE},
-      "aligned_2mib": true,
+      "block_size": ${primary_block_size},
+${primary_chunk_field}      "aligned_2mib": true,
+      "dax_compatible": true,
       "sha256": "${rootfs_sha}"
-    }
+    }${erofs_extra_asset}
   },
   "sha256": {
     "vmlinux": "${vmlinux_sha}",
     "vmlinux.config": "${config_sha}",
-    "rootfs.ext4": "${rootfs_sha}"
+    "${primary_rootfs_name}": "${rootfs_sha}"${erofs_extra_sha}
   }
 }
 EOF
@@ -556,21 +745,30 @@ EOF
 main() {
     build_or_verify_kernel
 
-    local out_rootfs="${OUTPUT_DIR}/rootfs.ext4"
     if [[ "${USE_DOCKER}" -eq 1 ]] && command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
-        build_rootfs_docker "${out_rootfs}"
+        build_rootfs_docker
     else
         if [[ "${USE_DOCKER}" -eq 1 ]]; then
             log "Docker unavailable; falling back to alpine-minirootfs + fakeroot"
         fi
-        build_rootfs_nodocker "${out_rootfs}"
+        build_rootfs_nodocker
     fi
 
-    verify_rootfs "${out_rootfs}"
+    local outputs=("${OUTPUT_DIR}/vmlinux" "${OUTPUT_DIR}/vmlinux.config")
+    if [[ "${ROOTFS_FS}" == "ext4" || "${ROOTFS_FS}" == "both" ]]; then
+        verify_rootfs_ext4 "${OUTPUT_DIR}/rootfs.ext4"
+        outputs+=("${OUTPUT_DIR}/rootfs.ext4")
+    fi
+    if [[ "${ROOTFS_FS}" == "erofs" || "${ROOTFS_FS}" == "both" ]]; then
+        verify_rootfs_erofs "${OUTPUT_DIR}/rootfs.erofs"
+        outputs+=("${OUTPUT_DIR}/rootfs.erofs")
+    fi
+
     write_manifest
+    outputs+=("${OUTPUT_DIR}/manifest.json")
 
     log "Done. Assets ready in ${OUTPUT_DIR}:"
-    ls -lh "${OUTPUT_DIR}/vmlinux" "${OUTPUT_DIR}/vmlinux.config" "${OUTPUT_DIR}/rootfs.ext4" "${OUTPUT_DIR}/manifest.json"
+    ls -lh "${outputs[@]}"
 }
 
 main
