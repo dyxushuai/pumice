@@ -97,6 +97,10 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// Whether `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` (`KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE`) is
+    /// active on this VM so `KVM_GET_DIRTY_LOG` reads without EPT write-protection and
+    /// `KVM_CLEAR_DIRTY_LOG` clears dirty bits after `MADV_DONTNEED`.
+    pub manual_dirty_log_protect: bool,
     /// Test-only countdown that forces the Nth-next `set_user_memory_region` call to fail, used
     /// to exercise partial-failure handling. 0 means never fail.
     #[cfg(test)]
@@ -208,6 +212,21 @@ impl KvmVm {
             attempt += 1;
         };
 
+        let mut manual_dirty_log_protect = false;
+        #[cfg(target_arch = "x86_64")]
+        {
+            const KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2: u32 = 168;
+            const KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE: u64 = 1;
+            let cap = kvm_bindings::kvm_enable_cap {
+                cap: KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2,
+                args: [KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE, 0, 0, 0],
+                ..Default::default()
+            };
+            if fd.enable_cap(&cap).is_ok() {
+                manual_dirty_log_protect = true;
+            }
+        }
+
         let vcpus_exit_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
 
         Ok(VmCommon {
@@ -222,6 +241,7 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            manual_dirty_log_protect,
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
         })
@@ -359,8 +379,10 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Restores vCPU states in place across all paused vCPU threads.
-    pub fn restore_vcpu_states(
+    /// Dispatches `VcpuEvent::RestoreState` to all paused vCPU threads without waiting for
+    /// completion so host memory rollback (`madvise`) can execute in parallel with KVM vCPU
+    /// register/MSR/XSAVE restoration. Must be paired with [`Self::finish_restore_vcpu_states`].
+    pub fn begin_restore_vcpu_states(
         &self,
         state: &Arc<crate::persist::MicrovmState>,
     ) -> Result<(), crate::persist::RollbackError> {
@@ -379,7 +401,15 @@ impl KvmVm {
                 .send_event(crate::VcpuEvent::RestoreState(Arc::clone(state), idx))
                 .map_err(RollbackError::SignalVcpu)?;
         }
+        Ok(())
+    }
 
+    /// Waits for all vCPU threads dispatched by [`Self::begin_restore_vcpu_states`] and
+    /// synchronizes SMP TSC offsets.
+    pub fn finish_restore_vcpu_states(&self) -> Result<(), crate::persist::RollbackError> {
+        use crate::persist::RollbackError;
+
+        let handles = self.vcpus_handles();
         let vcpu_responses = handles
             .iter()
             .map(|handle| {
@@ -410,6 +440,16 @@ impl KvmVm {
         }
 
         Ok(())
+    }
+
+    /// Restores vCPU states in place across all paused vCPU threads.
+    #[allow(dead_code)]
+    pub fn restore_vcpu_states(
+        &self,
+        state: &Arc<crate::persist::MicrovmState>,
+    ) -> Result<(), crate::persist::RollbackError> {
+        self.begin_restore_vcpu_states(state)?;
+        self.finish_restore_vcpu_states()
     }
 
     /// Whether guest memory is eligible for in-place copy-on-write rollback
@@ -554,14 +594,35 @@ impl KvmVm {
             .guest_memory
             .insert_region(Arc::clone(&region))?;
 
-        region
-            .slots()
-            .try_for_each(|(ref slot, plugged)| match plugged {
-                // if the slot is plugged, add it to kvm user memory regions
-                true => self.set_user_memory_region(slot.into()),
-                // if the slot is not plugged, protect accesses to it
-                false => slot.protect(true).map_err(VmError::MemoryError),
-            })?;
+        if !region.kvm_subslots.is_empty() {
+            use vm_memory::Address;
+            let track_dirty = (**region).bitmap().is_some();
+            let base_gpa = region.start_addr().raw_value();
+            let base_hva = region.inner.as_ptr() as u64;
+            for sub in &region.kvm_subslots {
+                let flags = if sub.is_anon_thp || !track_dirty {
+                    0
+                } else {
+                    kvm_bindings::KVM_MEM_LOG_DIRTY_PAGES
+                };
+                self.set_user_memory_region(kvm_userspace_memory_region {
+                    flags,
+                    slot: sub.slot,
+                    guest_phys_addr: base_gpa + sub.byte_offset as u64,
+                    memory_size: sub.byte_len as u64,
+                    userspace_addr: base_hva + sub.byte_offset as u64,
+                })?;
+            }
+        } else {
+            region
+                .slots()
+                .try_for_each(|(ref slot, plugged)| match plugged {
+                    // if the slot is plugged, add it to kvm user memory regions
+                    true => self.set_user_memory_region(slot.into()),
+                    // if the slot is not plugged, protect accesses to it
+                    false => slot.protect(true).map_err(VmError::MemoryError),
+                })?;
+        }
 
         self.common.guest_memory = new_guest_memory;
 
@@ -617,17 +678,34 @@ impl KvmVm {
         state: &GuestMemoryState,
     ) -> Result<(), VmError> {
         for (region, state) in regions.into_iter().zip(state.regions.iter()) {
-            let slot_cnt = state
-                .plugged
-                .len()
-                .try_into()
-                .map_err(|_| VmError::NotEnoughMemorySlots(self.common.max_memslots))?;
+            let subslot_layout = if state.plugged.len() == 1 && state.plugged[0] {
+                GuestRegionMmapExt::compute_thp_subslot_layout(&region)
+            } else {
+                Vec::new()
+            };
+            let slot_cnt: u32 = if !subslot_layout.is_empty() {
+                subslot_layout
+                    .len()
+                    .try_into()
+                    .map_err(|_| VmError::NotEnoughMemorySlots(self.common.max_memslots))?
+            } else {
+                state
+                    .plugged
+                    .len()
+                    .try_into()
+                    .map_err(|_| VmError::NotEnoughMemorySlots(self.common.max_memslots))?
+            };
 
             let next_slot = self
                 .next_kvm_slot(slot_cnt)
                 .ok_or(VmError::NotEnoughMemorySlots(self.common.max_memslots))?;
 
-            let arcd_region = Arc::new(GuestRegionMmapExt::from_state(region, state, next_slot)?);
+            let arcd_region = Arc::new(GuestRegionMmapExt::from_state_with_subslots(
+                region,
+                state,
+                next_slot,
+                &subslot_layout,
+            )?);
 
             self.register_memory_region(arcd_region)?
         }
@@ -666,10 +744,25 @@ impl KvmVm {
     }
 
     /// Takes the pages dirtied since the last take, one bitmap per region, clearing Firecracker's
-    /// bitmap and KVM's log. Guest memory must track dirty pages.
+    /// bitmap and KVM's log (including `KVM_CLEAR_DIRTY_LOG` when manual dirty-log protection is
+    /// enabled). Guest memory must track dirty pages.
     ///
     /// If reading KVM's log fails, the pages taken so far are marked dirty again.
     pub fn take_dirty_bitmap(&self) -> Result<DirtyBitmap, VmError> {
+        let dirty_bitmap = self.take_dirty_bitmap_no_clear()?;
+        if self.common.manual_dirty_log_protect {
+            self.clear_dirty_log(&dirty_bitmap)?;
+        }
+        Ok(dirty_bitmap)
+    }
+
+    /// Takes Firecracker's dirty bitmap merged with KVM's dirty log WITHOUT invoking
+    /// `KVM_CLEAR_DIRTY_LOG`.
+    ///
+    /// Used by in-place rollback so `madvise(MADV_DONTNEED)` zaps dirty EPT SPTEs BEFORE
+    /// [`Self::clear_dirty_log`] runs, allowing KVM to skip redundant EPT write-protection and
+    /// TLB shootdowns on already-zapped pages.
+    pub fn take_dirty_bitmap_no_clear(&self) -> Result<DirtyBitmap, VmError> {
         let guest_memory = self.guest_memory();
         let mut dirty_bitmap = guest_memory.take_dirty();
         let merged = guest_memory.merge_slot_kvm_dirty_logs(&mut dirty_bitmap, |mem_slot| {
@@ -682,6 +775,78 @@ impl KvmVm {
             return Err(err);
         }
         Ok(dirty_bitmap)
+    }
+
+    /// Issues `KVM_CLEAR_DIRTY_LOG` for every non-empty dirty-tracked KVM slot in `dirty_bitmap`
+    /// when `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` is enabled (no-op otherwise).
+    pub fn clear_dirty_log(&self, dirty_bitmap: &DirtyBitmap) -> Result<(), VmError> {
+        if !self.common.manual_dirty_log_protect {
+            return Ok(());
+        }
+        #[repr(C)]
+        struct KvmClearDirtyLog {
+            slot: u32,
+            num_pages: u32,
+            first_page: u64,
+            dirty_bitmap: *mut u64,
+        }
+        // `_IOWR(KVMIO=0xAE, 0xc0, struct kvm_clear_dirty_log (24 bytes))` == `0xc018aec0`.
+        const KVM_CLEAR_DIRTY_LOG: u32 = 0xc018_aec0;
+
+        let page_size = host_page_size();
+        let vm_raw_fd = std::os::fd::AsRawFd::as_raw_fd(self.fd());
+
+        let clear_slot = |slot: u32, num_pages: usize, words: &[u64]| -> Result<(), VmError> {
+            let Some(first_nz) = words.iter().position(|&w| w != 0) else {
+                return Ok(());
+            };
+            let last_nz = words.iter().rposition(|&w| w != 0).unwrap_or(first_nz);
+            let first_page = first_nz * 64;
+            let clear_pages = ((last_nz - first_nz + 1) * 64).min(num_pages - first_page);
+            let mut arg = KvmClearDirtyLog {
+                slot,
+                num_pages: u32::try_from(clear_pages).expect("slot page count fits in u32"),
+                first_page: first_page as u64,
+                dirty_bitmap: words[first_nz..].as_ptr().cast_mut(),
+            };
+            // SAFETY: `vm_raw_fd` is a valid KVM VM fd, `arg` matches `struct kvm_clear_dirty_log`,
+            // and `words[first_nz..]` covers `clear_pages` bits for the duration of the ioctl.
+            let ret = unsafe {
+                libc::ioctl(vm_raw_fd, KVM_CLEAR_DIRTY_LOG as libc::Ioctl, &mut arg)
+            };
+            if ret < 0 {
+                return Err(VmError::GetDirtyLog(vmm_sys_util::errno::Error::last()));
+            }
+            Ok(())
+        };
+
+        for (region, region_bitmap) in self.guest_memory().iter().zip(dirty_bitmap.iter()) {
+            if !region.kvm_subslots.is_empty() {
+                for sub in &region.kvm_subslots {
+                    if sub.is_anon_thp {
+                        continue;
+                    }
+                    let first_page = sub.byte_offset / page_size;
+                    let num_pages = sub.byte_len / page_size;
+                    let first_word = first_page / 64;
+                    let num_words = num_pages.div_ceil(64);
+                    clear_slot(
+                        sub.slot,
+                        num_pages,
+                        &region_bitmap[first_word..first_word + num_words],
+                    )?;
+                }
+            } else {
+                for (i, (mem_slot, plugged)) in region.slots().enumerate() {
+                    if !plugged {
+                        continue;
+                    }
+                    let num_pages = mem_slot.slice.len() / page_size;
+                    clear_slot(mem_slot.slot, num_pages, &region_bitmap[region.slot_words(i)])?;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether guest memory tracks dirty pages. Either every region does, or none does.
@@ -743,7 +908,7 @@ impl KvmVm {
         let mem_size_mib = mem_size_mib(self.guest_memory());
         let expected_size = mem_size_mib * 1024 * 1024;
 
-        if file_existed {
+        let initial_file_len = if file_existed {
             let file_size = file
                 .metadata()
                 .map_err(|e| MemoryBackingFile("get_metadata", e))?
@@ -759,14 +924,55 @@ impl KvmVm {
             if file_size != expected_size {
                 file.set_len(0)
                     .map_err(|err| MemoryBackingFile("truncate", err))?;
+                0
+            } else {
+                file_size
             }
-        }
+        } else {
+            0
+        };
 
         // Set the length of the file to the full size of the memory area.
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
-        self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+        if snapshot_type == SnapshotType::Full && initial_file_len == 0 {
+            self.snapshot_memory_to_file_sparse(&mut file, sync_snapshot_files)
+        } else {
+            self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+        }
+    }
+
+    /// Writes a brand-new `Full` snapshot sparsely (seeking over zero pages), clearing dirty
+    /// tracking if enabled.
+    fn snapshot_memory_to_file_sparse<F: MemoryFile>(
+        &self,
+        file: &mut F,
+        sync_snapshot_files: bool,
+    ) -> Result<(), CreateSnapshotError> {
+        use self::CreateSnapshotError::{Memory, MemoryBackingFile};
+
+        let guest_memory = self.guest_memory();
+        let dirty_bitmap = if self.tracks_dirty_pages() {
+            self.take_dirty_bitmap()?
+        } else {
+            DirtyBitmap::new()
+        };
+        let put_back = |_: &CreateSnapshotError| guest_memory.store_dirty_bitmap(&dirty_bitmap);
+
+        guest_memory
+            .dump_sparse(file)
+            .map_err(Memory)
+            .inspect_err(put_back)?;
+        file.flush()
+            .map_err(|err| MemoryBackingFile("flush", err))
+            .inspect_err(put_back)?;
+        if sync_snapshot_files {
+            file.sync_all()
+                .map_err(|err| MemoryBackingFile("sync_all", err))
+                .inspect_err(put_back)?;
+        }
+        Ok(())
     }
 
     /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it

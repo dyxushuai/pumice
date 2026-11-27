@@ -17,8 +17,8 @@ use kvm_bindings::{
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::fam::{self, FamStruct};
-use vmm_sys_util::ioctl::ioctl_with_ref;
-use vmm_sys_util::{errno, ioctl_iow_nr};
+use vmm_sys_util::ioctl::{ioctl_with_mut_ref, ioctl_with_ref};
+use vmm_sys_util::{errno, ioctl_iow_nr, ioctl_iowr_nr};
 
 use crate::arch::EntryPoint;
 use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
@@ -43,9 +43,18 @@ const TSC_KHZ_TOL_DENOMINATOR: i64 = 1_000_000;
 #[allow(missing_docs)]
 mod ioctls {
     use super::*;
+    #[repr(C)]
+    #[derive(Debug, Default)]
+    pub struct KvmPreFaultMemory {
+        pub gpa: u64,
+        pub size: u64,
+        pub flags: u64,
+        pub padding: [u64; 5],
+    }
     ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr);
     ioctl_iow_nr!(KVM_GET_DEVICE_ATTR, KVMIO, 0xe2, kvm_device_attr);
     ioctl_iow_nr!(KVM_HAS_DEVICE_ATTR, KVMIO, 0xe3, kvm_device_attr);
+    ioctl_iowr_nr!(KVM_PRE_FAULT_MEMORY, KVMIO, 0xd5, KvmPreFaultMemory);
 }
 
 /// A set of MSRs that should be restored separately after all other MSRs have already been restored
@@ -330,6 +339,37 @@ impl KvmVcpu {
             METRICS.vcpu.kvmclock_ctrl_fails.inc();
             warn!("KVM_KVMCLOCK_CTRL call failed {}", err);
         }
+    }
+
+    /// Best-effort pre-fault of `[gpa, gpa + size)` into KVM EPTs via `KVM_PRE_FAULT_MEMORY`.
+    ///
+    /// Populates read-only shared EPT entries without triggering copy-on-write on `MAP_PRIVATE`
+    /// snapshot memory. Returns `false` if the host kernel does not support `KVM_PRE_FAULT_MEMORY`
+    /// so the caller can stop issuing further ranges.
+    pub fn prefault_memory_range(&self, gpa: u64, size: u64) -> bool {
+        let mut range = ioctls::KvmPreFaultMemory {
+            gpa,
+            size,
+            flags: 0,
+            padding: [0; 5],
+        };
+        while range.size > 0 {
+            // SAFETY: `self.fd` is a valid initialized KVM vCPU fd and `range` matches Linux
+            // `struct kvm_pre_fault_memory` (64 bytes, `_IOWR(KVMIO, 0xd5, ...)`).
+            let ret = unsafe {
+                ioctl_with_mut_ref(&self.fd, ioctls::KVM_PRE_FAULT_MEMORY(), &mut range)
+            };
+            if ret == 0 {
+                continue;
+            }
+            let err = errno::Error::last();
+            match err.errno() {
+                libc::EINTR | libc::EAGAIN => continue,
+                libc::ENOTTY | libc::EOPNOTSUPP | libc::EINVAL => return false,
+                _ => break,
+            }
+        }
+        true
     }
 
     /// Get the current XSAVE state for this vCPU.

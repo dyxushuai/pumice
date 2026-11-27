@@ -163,6 +163,7 @@ pub struct Console {
     epoch_id: u64,
     spin_window_us: u64,
     device_ready: bool,
+    runtime_events_registered: bool,
     ports: [PortRuntime; NUM_PORTS],
     pending_ctrl_events: VecDeque<Vec<u8>>,
     stats: ConsoleStats,
@@ -236,6 +237,7 @@ impl Console {
             epoch_id,
             spin_window_us,
             device_ready: false,
+            runtime_events_registered: false,
             ports: [
                 PortRuntime::new(PORT0_NAME, PORT0_RXQ, PORT0_TXQ),
                 PortRuntime::new(PORT1_NAME, PORT1_RXQ, PORT1_TXQ),
@@ -290,6 +292,53 @@ impl Console {
     pub(crate) fn set_port_states(&mut self, states: [ConsolePortState; NUM_PORTS]) {
         self.ports[0].apply_state(states[0]);
         self.ports[1].apply_state(states[1]);
+    }
+
+    pub(crate) fn activate_event(&self) -> &EventFd {
+        &self.activate_event
+    }
+
+    pub(crate) fn set_device_state(&mut self, state: DeviceState) {
+        self.device_state = state;
+    }
+
+    pub(crate) fn runtime_events_registered(&self) -> bool {
+        self.runtime_events_registered
+    }
+
+    /// Reset an inactive `Console` device in place to a saved inactive `ConsoleState` without
+    /// closing the host `ctrl.sock` listener/client connection.
+    pub(crate) fn rollback_inactive_in_place(
+        &mut self,
+        mem: &GuestMemoryMmap,
+        saved: &ConsoleState,
+        new_epoch_id: Option<u64>,
+    ) -> Result<u64, ConsoleError> {
+        let restored_queues = saved.virtio_state.build_queues_checked(
+            mem,
+            VirtioDeviceType::Console,
+            NUM_QUEUES,
+            FIRECRACKER_MAX_QUEUE_SIZE,
+        )?;
+
+        self.commit_dirty();
+
+        self.queues = restored_queues;
+        self.avail_features = saved.virtio_state.avail_features;
+        self.acked_features = saved.virtio_state.acked_features;
+        self.device_ready = saved.device_ready;
+        self.set_port_states(saved.ports);
+
+        self.pending_ctrl_events.clear();
+        for port in &mut self.ports {
+            port.clear_transient_buffers();
+        }
+        self.ipc.reset_buffers_keep_connection();
+        self.drain_queue_events();
+        self.deactivate();
+
+        self.epoch_id = new_epoch_id.unwrap_or_else(|| self.epoch_id.wrapping_add(1));
+        Ok(self.epoch_id)
     }
 
     /// Reset this active `Console` device in place back to a saved `C0` baseline state without
@@ -618,8 +667,11 @@ impl Console {
                         if malformed {
                             self.stats.malformed_guest_frames += 1;
                         }
-                        for raw in forward_frames {
-                            self.ipc.enqueue_host_tx(raw);
+                        if !forward_frames.is_empty() {
+                            for raw in forward_frames {
+                                self.ipc.enqueue_host_tx(raw);
+                            }
+                            self.ipc.flush_tx();
                         }
                     }
                 }
@@ -736,6 +788,44 @@ impl Console {
             }
         }
         progress
+    }
+
+    fn poll_ipc_hot(&mut self) -> bool {
+        let mut routed_frames: Vec<(usize, Vec<u8>)> = Vec::new();
+        let progress = self.ipc.poll_hot_nonblocking(|frame| {
+            let port_idx = frame.header.target_port();
+            routed_frames.push((port_idx, frame.raw));
+        });
+        for (port_idx, raw) in routed_frames {
+            if self.ports[port_idx].enqueue_rx(raw) {
+                self.stats.host_tx_frames += 1;
+            }
+        }
+        progress
+    }
+
+    fn process_data_queues_hot(&mut self) -> Result<bool, InvalidAvailIdx> {
+        let mut progress = false;
+        if (!self.device_ready
+            || !self.pending_ctrl_events.is_empty()
+            || self.queues[CTRL_TXQ].len() > 0)
+            && (self.process_ctrl_tx()? || self.process_ctrl_rx()?)
+        {
+            progress = true;
+        }
+        if self.process_port_tx_inner(0, false)? {
+            progress = true;
+        }
+        if self.process_port_rx_inner(0, false)? {
+            progress = true;
+        }
+        if self.process_port_tx_inner(1, false)? {
+            progress = true;
+        }
+        if self.process_port_rx_inner(1, false)? {
+            progress = true;
+        }
+        Ok(progress)
     }
 
     /// Process all 6 virtqueues in a single non-blocking pass. Returns `true` if any work was done.
@@ -872,9 +962,18 @@ impl Console {
 
         self.suppress_guest_notifications();
 
+        let mut ipc_tick: u32 = 0;
         while last_activity.elapsed() < spin_window && burst_start.elapsed() < max_burst {
-            let ipc_work = self.poll_ipc();
-            let q_work = self.process_all_queues_inner(false)?;
+            let q_work = self.process_data_queues_hot()?;
+            // Poll guest virtqueues tightly (pure memory reads) and check `ctrl.sock` every 8
+            // iterations or immediately on queue progress so guest replies flush in <1 us without
+            // spending 90% of the spin loop inside host `read(EAGAIN)` syscalls.
+            let ipc_work = if q_work || !self.ipc.has_client() || (ipc_tick & 7) == 0 {
+                self.poll_ipc_hot()
+            } else {
+                false
+            };
+            ipc_tick = ipc_tick.wrapping_add(1);
             if ipc_work || q_work {
                 last_activity = Instant::now();
             } else {
@@ -901,7 +1000,7 @@ impl Console {
         Ok(())
     }
 
-    fn register_runtime_events(&self, ops: &mut EventOps) {
+    fn register_runtime_events(&mut self, ops: &mut EventOps) {
         let queue_tokens = [
             (PORT0_RXQ, Self::PROCESS_PORT0_RXQ),
             (PORT0_TXQ, Self::PROCESS_PORT0_TXQ),
@@ -926,6 +1025,7 @@ impl Console {
         )) {
             error!("console: failed to register ipc epoll fd: {err}");
         }
+        self.runtime_events_registered = true;
     }
 
     fn register_activate_event(&self, ops: &mut EventOps) {
@@ -938,7 +1038,7 @@ impl Console {
         }
     }
 
-    fn process_activate_event(&self, ops: &mut EventOps) {
+    fn process_activate_event(&mut self, ops: &mut EventOps) {
         if let Err(err) = self.activate_event.read() {
             error!("console: failed to consume activate event: {err}");
         }

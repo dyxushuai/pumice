@@ -111,10 +111,12 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
         resume_vm: snapshot_config.resume_vm,
         network_overrides: snapshot_config.network_overrides,
         vsock_override: snapshot_config.vsock_override,
+        console_override: snapshot_config.console_override,
         drive_overrides: snapshot_config.drive_overrides,
         pmem_overrides: snapshot_config.pmem_overrides,
         clock_realtime: snapshot_config.clock_realtime,
         huge_pages: snapshot_config.huge_pages,
+        prefault_memory: snapshot_config.prefault_memory,
     };
 
     // Construct the `ParsedRequest` object.
@@ -131,8 +133,8 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
 #[cfg(test)]
 mod tests {
     use vmm::vmm_config::snapshot::{
-        DriveOverride, MemBackendConfig, MemBackendType, NetworkOverride, PmemOverride,
-        SnapshotLoadHugePageConfig,
+        ConsoleOverride, DriveOverride, MemBackendConfig, MemBackendType, NetworkOverride,
+        PmemOverride, SnapshotLoadHugePageConfig,
     };
 
     use super::*;
@@ -216,10 +218,12 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            prefault_memory: false,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert!(
@@ -251,10 +255,12 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert!(
@@ -287,10 +293,12 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert!(
@@ -331,10 +339,12 @@ mod tests {
                 host_dev_name: String::from("vmtap2"),
             }],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         };
         let mut parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert!(
@@ -369,7 +379,11 @@ mod tests {
                     "id": "pmem0",
                     "path_on_host": "/new/pmem0.img"
                 }
-            ]
+            ],
+            "console_override": {
+                "uds_path": "/new/ctrl.sock",
+                "epoch_id": 5
+            }
         }"#;
         let expected_config = LoadSnapshotParams {
             snapshot_path: PathBuf::from("foo"),
@@ -381,6 +395,10 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: Some(ConsoleOverride {
+                uds_path: String::from("/new/ctrl.sock"),
+                epoch_id: Some(5),
+            }),
             drive_overrides: vec![
                 DriveOverride {
                     drive_id: String::from("rootfs"),
@@ -397,6 +415,7 @@ mod tests {
             }],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert_eq!(
@@ -419,10 +438,12 @@ mod tests {
             resume_vm: true,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         };
         let parsed_request = parse_put_snapshot(&Body::new(body), Some("load")).unwrap();
         assert_eq!(

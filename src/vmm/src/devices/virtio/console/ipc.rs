@@ -337,6 +337,30 @@ impl ConsoleIpc {
         self.poll_nonblocking(on_host_frame)
     }
 
+    /// Perform a hot-path non-blocking pass during adaptive spinning: skips `accept4()` when a
+    /// host client is already connected and avoids redundant `flush_tx()` calls when outbound
+    /// queue is empty.
+    pub fn poll_hot_nonblocking<F>(&mut self, mut on_host_frame: F) -> bool
+    where
+        F: FnMut(DecodedFrame),
+    {
+        let mut progress = false;
+
+        if self.client.is_none() && self.accept_pending() {
+            progress = true;
+        }
+
+        if self.read_client(&mut on_host_frame) {
+            progress = true;
+        }
+
+        if !self.tx_queue.is_empty() && self.flush_tx() {
+            progress = true;
+        }
+
+        progress
+    }
+
     /// Perform a single non-blocking pass: accept pending client, drain readable frames from the
     /// host client, and flush queued guest->host frames. Returns `true` if any progress occurred.
     pub fn poll_nonblocking<F>(&mut self, mut on_host_frame: F) -> bool
@@ -460,7 +484,9 @@ impl ConsoleIpc {
         progress
     }
 
-    fn flush_tx(&mut self) -> bool {
+    /// Immediately attempt a non-blocking flush of queued guest->host frames to the connected
+    /// host client, updating `EPOLLOUT` interest if partial writes remain.
+    pub fn flush_tx(&mut self) -> bool {
         let mut progress = false;
         let mut should_disconnect = false;
 

@@ -252,6 +252,33 @@
                 "comment": "Used by the VirtIO balloon device and by musl for some customer workloads. It is also used by aws-lc during random number generation. They setup a memory page that mark with MADV_WIPEONFORK to be able to detect forks. They also call it with -1 to see if madvise is supported in certain platforms."
             },
             {
+                "syscall": "process_madvise",
+                "comment": "Batched MADV_DONTNEED rollback on self (PIDFD_SELF) for Pumice in-place rollback.",
+                "args": [
+                    {
+                        "index": 0,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4294957296,
+                        "comment": "PIDFD_SELF (-10000 as u32)"
+                    },
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 4,
+                        "comment": "libc::MADV_DONTNEED"
+                    },
+                    {
+                        "index": 4,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 0,
+                        "comment": "flags == 0"
+                    }
+                ]
+            },
+            {
                 "syscall": "msync",
                 "comment": "Used by the VirtIO pmem device to sync the file content with the backing file.",
                 "args": [
@@ -745,6 +772,18 @@
                         "op": "eq",
                         "val": 1074835010,
                         "comment": "KVM_GET_DIRTY_LOG"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3222843072,
+                        "comment": "KVM_CLEAR_DIRTY_LOG"
                     }
                 ]
             },

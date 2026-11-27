@@ -581,6 +581,7 @@ pub fn restore_from_snapshot(
         seccomp_filters,
         vm_resources,
         params.clock_realtime,
+        params.prefault_memory,
     )
     .map_err(RestoreFromSnapshotError::Build)
 }
@@ -606,6 +607,16 @@ fn apply_device_overrides<Tr>(
             .backend
             .uds_path
             .clone_from(&entry.uds_path);
+    }
+    if let Some(entry) = &params.console_override {
+        let console = devices
+            .console_device
+            .as_mut()
+            .ok_or(SnapshotStateFromFileError::UnknownConsoleDevice)?;
+        console.device_state.uds_path.clone_from(&entry.uds_path);
+        if let Some(epoch_id) = entry.epoch_id {
+            console.device_state.epoch_id = epoch_id;
+        }
     }
     for entry in &params.drive_overrides {
         match device_state_mut(&mut devices.block_devices, &entry.drive_id)
@@ -648,6 +659,8 @@ pub enum SnapshotStateFromFileError {
     UnknownNetworkDevice,
     /// Unknown Vsock Device.
     UnknownVsockDevice,
+    /// Unknown Console Device.
+    UnknownConsoleDevice,
     /// Unknown Block Device.
     UnknownBlockDevice,
     /// Cannot override the backing file of a vhost-user block device.
@@ -981,10 +994,12 @@ mod tests {
             resume_vm: false,
             network_overrides: vec![],
             vsock_override: None,
+            console_override: None,
             drive_overrides: vec![],
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_memory: false,
         }
     }
 
@@ -1951,5 +1966,456 @@ mod tests {
             p50 < 1000,
             "rollback p50 latency {p50}us exceeded 1000us (1ms) Unit 0 exit gate"
         );
+    }
+
+    #[test]
+    fn test_apply_console_override() {
+        use crate::devices::virtio::console::Console;
+        use crate::vmm_config::snapshot::ConsoleOverride;
+
+        let mut sock = TempFile::new().unwrap();
+        let sock_path = sock.as_path().to_str().unwrap().to_string();
+        sock.remove().unwrap();
+
+        let mut vmm = default_vmm();
+        let mut event_manager = EventManager::new().unwrap();
+        let mut cmdline = default_kernel_cmdline();
+        let console = Arc::new(Mutex::new(Console::new(sock_path.clone(), Some(200)).unwrap()));
+        vmm.device_manager
+            .attach_boot_virtio_device(
+                &vmm.vm,
+                String::from("console"),
+                console,
+                &mut cmdline,
+                &mut event_manager,
+                false,
+            )
+            .unwrap();
+
+        let mut states = vmm.device_manager.save().virtio_state;
+        let params = LoadSnapshotParams {
+            console_override: Some(ConsoleOverride {
+                uds_path: String::from("/override/ctrl.sock"),
+                epoch_id: Some(7),
+            }),
+            ..default_load_snapshot_params()
+        };
+        match &mut states {
+            VirtioDevicesState::Mmio(devices) => {
+                apply_device_overrides(devices, &params).unwrap();
+                let cs = &devices.console_device.as_ref().unwrap().device_state;
+                assert_eq!(cs.uds_path, "/override/ctrl.sock");
+                assert_eq!(cs.epoch_id, 7);
+
+                devices.console_device = None;
+                assert!(matches!(
+                    apply_device_overrides(devices, &params),
+                    Err(SnapshotStateFromFileError::UnknownConsoleDevice)
+                ));
+            }
+            VirtioDevicesState::Pci(_) => unreachable!("default_vmm uses MMIO"),
+        }
+        let _ = std::fs::remove_file(&sock_path);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_rollback_with_console_epoch_sync_stale_drop_and_sibling_fork_isolation() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        use crate::arch::host_page_size;
+        use crate::builder::tests::insert_entropy_device;
+        use crate::device_manager::VirtioDevices;
+        use crate::device_manager::tests::default_device_manager;
+        use crate::devices::virtio::console::ipc::{
+            FrameHeader, WIRE_HEADER_LEN, WIRE_MAGIC, WIRE_VERSION,
+        };
+        use crate::devices::virtio::console::persist::ConsolePortState;
+        use crate::devices::virtio::console::{
+            CONSOLE_DEV_ID, Console, NUM_QUEUES, PORT0_TXQ, VIRTIO_CONSOLE_F_MULTIPORT,
+        };
+        use crate::devices::virtio::device::{VirtioDevice, VirtioDeviceType};
+        use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
+        use crate::devices::virtio::test_utils::VirtQueue;
+        use crate::resources::VmResources;
+        use crate::seccomp::get_empty_filters;
+        use crate::utils::mib_to_bytes;
+        use crate::vmm_config::boot_source::BootSourceConfig;
+        use crate::vmm_config::entropy::EntropyDeviceConfig;
+        use crate::vmm_config::instance_info::InstanceInfo;
+        use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
+        use crate::vmm_config::pmem::PmemConfig;
+        use crate::vmm_config::snapshot::{ConsoleOverride, PmemOverride};
+        use crate::vstate::bus::BusDevice;
+        use crate::vstate::memory::{Bytes, GuestAddress};
+        use crate::vstate::vm::Vm;
+        use crate::vstate::vm::tests::setup_vm_with_memory;
+
+        fn make_wire_frame(msg_type: u8, epoch_id: u64, req_id: u64, payload: &[u8]) -> Vec<u8> {
+            let hdr = FrameHeader {
+                magic: WIRE_MAGIC,
+                version: WIRE_VERSION,
+                msg_type,
+                flags: 0,
+                reserved: 0,
+                epoch_id,
+                req_id,
+                payload_len: u32::try_from(payload.len()).unwrap(),
+            };
+            let mut out = Vec::with_capacity(WIRE_HEADER_LEN + payload.len());
+            out.extend_from_slice(&hdr.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn push_tx_frames(
+            mem: &crate::vstate::memory::GuestMemoryMmap,
+            vq_base: u64,
+            frames: &[(u16, u64, &[u8])],
+        ) {
+            let vq = VirtQueue::new(GuestAddress(vq_base), mem, 16);
+            for &(desc_idx, buf_addr, data) in frames {
+                mem.write_slice(data, GuestAddress(buf_addr)).unwrap();
+                vq.dtable[desc_idx as usize].set(
+                    buf_addr,
+                    u32::try_from(data.len()).unwrap(),
+                    0,
+                    0,
+                );
+                let avail_idx = vq.avail.idx.get();
+                vq.avail.ring[(avail_idx % 16) as usize].set(desc_idx);
+                vq.avail.idx.set(avail_idx.wrapping_add(1));
+            }
+        }
+
+        // Build a C0 snapshot containing RO Pmem + Entropy + activated VirtioConsole (epoch=2).
+        let mem_mib = 8usize;
+        let vm = setup_vm_with_memory(mib_to_bytes(mem_mib));
+        let vcpus = vm.create_vcpus(1).unwrap();
+        let cpuid = vm
+            .kvm()
+            .fd
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        for vcpu in &vcpus {
+            vcpu.kvm_vcpu.fd.set_cpuid2(&cpuid).unwrap();
+        }
+
+        let mut vmm = Vmm {
+            instance_info: InstanceInfo::default(),
+            machine_config: MachineConfig {
+                vcpu_count: 1,
+                mem_size_mib: mem_mib,
+                smt: false,
+                cpu_template: Some(crate::cpu_config::templates::CpuTemplateType::Static(
+                    StaticCpuTemplate::None,
+                )),
+                track_dirty_pages: true,
+                huge_pages: HugePageConfig::None,
+                pcie_hotplug_ports: 0,
+                #[cfg(feature = "gdb")]
+                gdb_socket_path: None,
+            },
+            boot_source_config: BootSourceConfig::default(),
+            shutdown_exit_code: None,
+            vm: Vm::Kvm(Arc::new(vm)),
+            device_manager: default_device_manager(),
+            can_create_diff_snapshots: true,
+            c0_baseline: None,
+            c0_clock_realtime: false,
+            rollback_epoch: 0,
+        };
+        insert_vmgenid_device(&mut vmm);
+        insert_vmclock_device(&mut vmm);
+
+        let mut event_manager = EventManager::new().unwrap();
+        let mut cmdline = default_kernel_cmdline();
+
+        let pmem_file = TempFile::new().unwrap();
+        pmem_file
+            .as_file()
+            .write_all(&vec![0x22u8; 2 * 1024 * 1024])
+            .unwrap();
+        insert_pmem_devices(
+            &mut vmm,
+            &mut cmdline,
+            &mut event_manager,
+            vec![PmemConfig {
+                id: String::from("rootfs"),
+                path_on_host: pmem_file.as_path().to_str().unwrap().to_string(),
+                root_device: false,
+                read_only: true,
+                rate_limiter: None,
+            }],
+        );
+        insert_entropy_device(
+            &mut vmm,
+            &mut cmdline,
+            &mut event_manager,
+            EntropyDeviceConfig::default(),
+        );
+
+        let mut base_sock = TempFile::new().unwrap();
+        let base_sock_path = base_sock.as_path().to_str().unwrap().to_string();
+        base_sock.remove().unwrap();
+        let console_dev = Arc::new(Mutex::new(Console::new(base_sock_path.clone(), Some(0)).unwrap()));
+        vmm.device_manager
+            .attach_boot_virtio_device(
+                &vmm.vm,
+                String::from(CONSOLE_DEV_ID),
+                console_dev.clone(),
+                &mut cmdline,
+                &mut event_manager,
+                false,
+            )
+            .unwrap();
+
+        // Initialize 6 valid VirtQueues in guest RAM and activate Console at epoch 2.
+        let vq_bases: [u64; NUM_QUEUES] = [
+            0x20_000, 0x22_000, 0x24_000, 0x26_000, 0x28_000, 0x2a_000,
+        ];
+        {
+            let mem = vmm.vm.as_kvm().unwrap().guest_memory().clone();
+            let VirtioDevices::Mmio(mmio) = &vmm.device_manager.virtio_devices else {
+                unreachable!()
+            };
+            let mmio_dev = mmio
+                .get_virtio_device(VirtioDeviceType::Console, CONSOLE_DEV_ID)
+                .unwrap();
+            let mut transport = mmio_dev.inner.lock().unwrap();
+            {
+                let mut dev = transport.locked_device();
+                dev.set_acked_features(
+                    (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_CONSOLE_F_MULTIPORT),
+                );
+                let c = dev.as_mut_any().downcast_mut::<Console>().unwrap();
+                for (q_idx, &base) in vq_bases.iter().enumerate() {
+                    let vq = VirtQueue::new(GuestAddress(base), &mem, 16);
+                    let mut q = vq.create_queue();
+                    q.config.max_size = 256;
+                    c.queues[q_idx] = q;
+                }
+                c.activate(mem.clone(), transport.interrupt.clone())
+                    .unwrap();
+                c.set_device_ready(true);
+                c.set_epoch_id(2);
+                c.set_port_states([
+                    ConsolePortState {
+                        guest_ready: true,
+                        guest_open: true,
+                        host_open: true,
+                    },
+                    ConsolePortState {
+                        guest_ready: true,
+                        guest_open: true,
+                        host_open: true,
+                    },
+                ]);
+            }
+            transport.device_status = 0x1 | 0x2 | 0x4 | 0x8;
+        }
+
+        let seccomp_filters = get_empty_filters();
+        vmm.vm
+            .as_kvm()
+            .unwrap()
+            .start_vcpus(vcpus, seccomp_filters.get("vcpu").unwrap().clone())
+            .unwrap();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+
+        let snap_file = TempFile::new().unwrap();
+        let mem_file = TempFile::new().unwrap();
+        let vm_info = VmInfo::from(&vmm);
+        create_snapshot(
+            &mut vmm,
+            &vm_info,
+            &CreateSnapshotParams {
+                snapshot_type: SnapshotType::Full,
+                snapshot_path: snap_file.as_path().to_path_buf(),
+                mem_file_path: mem_file.as_path().to_path_buf(),
+                sync_snapshot_files: false,
+            },
+        )
+        .unwrap();
+        vmm.stop(crate::FcExitCode::Ok);
+        drop(vmm);
+        let _ = std::fs::remove_file(&base_sock_path);
+
+        // Restore two sibling VMs (A and B) from the same C0 snapshot with distinct UDS paths.
+        let mut sock_a = TempFile::new().unwrap();
+        let sock_a_path = sock_a.as_path().to_str().unwrap().to_string();
+        sock_a.remove().unwrap();
+
+        let mut sock_b = TempFile::new().unwrap();
+        let sock_b_path = sock_b.as_path().to_str().unwrap().to_string();
+        sock_b.remove().unwrap();
+
+        let make_load_params = |uds: &str, ep: Option<u64>| LoadSnapshotParams {
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: false,
+            pmem_overrides: vec![PmemOverride {
+                id: String::from("rootfs"),
+                path_on_host: pmem_file.as_path().to_str().unwrap().to_string(),
+            }],
+            console_override: Some(ConsoleOverride {
+                uds_path: uds.to_string(),
+                epoch_id: ep,
+            }),
+            ..default_load_snapshot_params()
+        };
+
+        let mut em_a = EventManager::new().unwrap();
+        let mut res_a = VmResources::default();
+        let vmm_a = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut em_a,
+            &get_empty_filters(),
+            &make_load_params(&sock_a_path, None),
+            &mut res_a,
+        )
+        .unwrap();
+
+        let mut em_b = EventManager::new().unwrap();
+        let mut res_b = VmResources::default();
+        let vmm_b = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut em_b,
+            &get_empty_filters(),
+            &make_load_params(&sock_b_path, Some(50)),
+            &mut res_b,
+        )
+        .unwrap();
+
+        // Connect live host UDS clients to both sibling VMs.
+        let mut client_a = UnixStream::connect(&sock_a_path).unwrap();
+        client_a
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let mut client_b = UnixStream::connect(&sock_b_path).unwrap();
+        client_b
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let _ = em_a.run_with_timeout(10);
+        let _ = em_a.run_with_timeout(10);
+        let _ = em_b.run_with_timeout(10);
+        let _ = em_b.run_with_timeout(10);
+
+        let console_a = res_a.console.get().unwrap().clone();
+        let console_b = res_b.console.get().unwrap().clone();
+        assert_eq!(console_a.lock().unwrap().epoch_id(), 2);
+        assert_eq!(console_b.lock().unwrap().epoch_id(), 50);
+
+        // 1. Auto-increment rollback on sibling A: epoch 2 -> 3 (strictly synced with Console).
+        {
+            let mut v = vmm_a.lock().unwrap();
+            let rb1 = v.rollback(&RollbackParams::default()).unwrap();
+            assert_eq!(rb1.epoch_id, 3);
+            assert_eq!(console_a.lock().unwrap().epoch_id(), 3);
+        }
+
+        // 2. Explicit epoch rollback on sibling A: epoch -> 10.
+        {
+            let mut v = vmm_a.lock().unwrap();
+            let rb2 = v.rollback(&RollbackParams { epoch_id: Some(10) }).unwrap();
+            assert_eq!(rb2.epoch_id, 10);
+            assert_eq!(console_a.lock().unwrap().epoch_id(), 10);
+        }
+
+        // 3. Stale-epoch frame (epoch=3) is dropped, current-epoch frame (epoch=10) arrives over
+        //    the ALREADY-CONNECTED ctrl.sock (zero reconnect!).
+        let stale_frame = make_wire_frame(0x03, 3, 101, b"stale");
+        let fresh_frame = make_wire_frame(0x03, 10, 102, b"fresh");
+        {
+            let v = vmm_a.lock().unwrap();
+            let mem = v.vm.as_kvm().unwrap().guest_memory();
+            push_tx_frames(
+                mem,
+                vq_bases[PORT0_TXQ],
+                &[
+                    (0, 0x80_000, stale_frame.as_slice()),
+                    (1, 0x81_000, fresh_frame.as_slice()),
+                ],
+            );
+            let mut c = console_a.lock().unwrap();
+            assert!(c.process_port_tx(0).unwrap());
+            assert_eq!(c.stats().stale_epoch_drops, 1);
+            assert_eq!(c.stats().guest_tx_frames, 1);
+        }
+        let mut rx_buf = vec![0u8; fresh_frame.len()];
+        client_a.read_exact(&mut rx_buf).unwrap();
+        assert_eq!(rx_buf, fresh_frame);
+
+        // 4. Simulate untrusted guest MMIO reset (device_status = 0) on sibling A before rollback,
+        //    plus dirty RAM write, then roll back and verify full recovery on the SAME UDS!
+        {
+            let mut v = vmm_a.lock().unwrap();
+            let mem = v.vm.as_kvm().unwrap().guest_memory();
+            mem.write_slice(&vec![0xeeu8; host_page_size()], GuestAddress(0x90_000))
+                .unwrap();
+            let VirtioDevices::Mmio(mmio) = &v.device_manager.virtio_devices else {
+                unreachable!()
+            };
+            let mmio_dev = mmio
+                .get_virtio_device(VirtioDeviceType::Console, CONSOLE_DEV_ID)
+                .unwrap();
+            mmio_dev
+                .inner
+                .lock()
+                .unwrap()
+                .write(0, 0x70, &0u32.to_le_bytes());
+            assert!(!console_a.lock().unwrap().is_activated());
+
+            let rb3 = v.rollback(&RollbackParams::default()).unwrap();
+            assert_eq!(rb3.epoch_id, 11);
+            assert!(rb3.dirty_pages_discarded >= 1);
+        }
+        assert!(console_a.lock().unwrap().is_activated());
+        assert!(console_a.lock().unwrap().device_ready());
+        assert_eq!(console_a.lock().unwrap().epoch_id(), 11);
+
+        // Post-recovery frame at epoch=11 arrives cleanly on existing client_a without reconnect.
+        let recovered_frame = make_wire_frame(0x03, 11, 103, b"after-reset");
+        {
+            let v = vmm_a.lock().unwrap();
+            let mem = v.vm.as_kvm().unwrap().guest_memory();
+            push_tx_frames(
+                mem,
+                vq_bases[PORT0_TXQ],
+                &[(0, 0x80_000, recovered_frame.as_slice())],
+            );
+            assert!(console_a.lock().unwrap().process_port_tx(0).unwrap());
+        }
+        let mut rx_buf2 = vec![0u8; recovered_frame.len()];
+        client_a.read_exact(&mut rx_buf2).unwrap();
+        assert_eq!(rx_buf2, recovered_frame);
+
+        // 5. Sibling B stayed completely isolated at epoch 50 and its own UDS delivers independently.
+        assert_eq!(console_b.lock().unwrap().epoch_id(), 50);
+        let sibling_b_frame = make_wire_frame(0x03, 50, 201, b"sibling-b");
+        {
+            let v = vmm_b.lock().unwrap();
+            let mem = v.vm.as_kvm().unwrap().guest_memory();
+            push_tx_frames(
+                mem,
+                vq_bases[PORT0_TXQ],
+                &[(0, 0x80_000, sibling_b_frame.as_slice())],
+            );
+            assert!(console_b.lock().unwrap().process_port_tx(0).unwrap());
+        }
+        let mut rx_b = vec![0u8; sibling_b_frame.len()];
+        client_b.read_exact(&mut rx_b).unwrap();
+        assert_eq!(rx_b, sibling_b_frame);
+
+        vmm_a.lock().unwrap().stop(crate::FcExitCode::Ok);
+        vmm_b.lock().unwrap().stop(crate::FcExitCode::Ok);
+        let _ = std::fs::remove_file(&sock_a_path);
+        let _ = std::fs::remove_file(&sock_b_path);
     }
 }

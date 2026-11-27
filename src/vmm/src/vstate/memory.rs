@@ -47,6 +47,93 @@ pub type GuestMemoryMmap = vm_memory::GuestRegionCollection<GuestRegionMmapExt>;
 /// without requiring `process_madvise` in the seccomp policy.
 pub const MADV_EXTENT_THRESHOLD: usize = 256;
 
+/// Issues `MADV_DONTNEED` across `iovecs`, preferring Linux's batched `process_madvise(PIDFD_SELF)`
+/// syscall (chunked to `UIO_MAXIOV = 1024`) and transparently falling back to per-range `madvise`
+/// on kernels without `PIDFD_SELF` support.
+fn madvise_dontneed_batch(iovecs: &[libc::iovec]) -> Result<(), MemoryError> {
+    if iovecs.is_empty() {
+        return Ok(());
+    }
+    if iovecs.len() == 1 {
+        let iov = iovecs[0];
+        // SAFETY: caller guarantees `iov` points to a valid page-aligned guest memory subrange
+        // while vCPUs are paused.
+        let ret = unsafe { libc::madvise(iov.iov_base, iov.iov_len, libc::MADV_DONTNEED) };
+        if ret < 0 {
+            return Err(MemoryError::Madvise(io::Error::last_os_error()));
+        }
+        return Ok(());
+    }
+
+    const PIDFD_SELF: libc::c_int = -10000;
+    const IOV_MAX: usize = 1024;
+
+    for chunk in iovecs.chunks(IOV_MAX) {
+        let mut remaining = chunk;
+        while !remaining.is_empty() {
+            // SAFETY: `remaining` contains valid page-aligned guest memory ranges while vCPUs are
+            // paused; `PIDFD_SELF` targets the current process.
+            let ret = unsafe {
+                libc::syscall(
+                    libc::SYS_process_madvise,
+                    PIDFD_SELF,
+                    remaining.as_ptr(),
+                    remaining.len(),
+                    libc::MADV_DONTNEED,
+                    0u32,
+                )
+            };
+            if ret >= 0 {
+                let mut done_bytes = usize::try_from(ret).unwrap_or(0);
+                let mut advanced = 0usize;
+                while advanced < remaining.len() && done_bytes >= remaining[advanced].iov_len {
+                    done_bytes -= remaining[advanced].iov_len;
+                    advanced += 1;
+                }
+                if advanced == remaining.len() {
+                    break;
+                }
+                if advanced > 0 {
+                    remaining = &remaining[advanced..];
+                    if done_bytes > 0 {
+                        // Partial progress inside `remaining[0]`; finish `remaining[0]` directly.
+                        let iov = remaining[0];
+                        // SAFETY: `done_bytes < iov.iov_len` and page-aligned from kernel return.
+                        let r2 = unsafe {
+                            libc::madvise(
+                                iov.iov_base.cast::<u8>().add(done_bytes).cast(),
+                                iov.iov_len - done_bytes,
+                                libc::MADV_DONTNEED,
+                            )
+                        };
+                        if r2 < 0 {
+                            return Err(MemoryError::Madvise(io::Error::last_os_error()));
+                        }
+                        remaining = &remaining[1..];
+                    }
+                    continue;
+                }
+            } else {
+                let err = io::Error::last_os_error();
+                let raw = err.raw_os_error();
+                if !matches!(raw, Some(libc::ENOSYS | libc::EBADF | libc::EINVAL | libc::EPERM)) {
+                    return Err(MemoryError::Madvise(err));
+                }
+            }
+            // Fallback to per-range `madvise` when `process_madvise(PIDFD_SELF)` is unsupported.
+            for iov in remaining {
+                // SAFETY: caller guarantees `iov` points to a valid page-aligned guest range.
+                let r = unsafe { libc::madvise(iov.iov_base, iov.iov_len, libc::MADV_DONTNEED) };
+                if r < 0 {
+                    return Err(MemoryError::Madvise(io::Error::last_os_error()));
+                }
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Coalesces set bits in a page-granularity dirty `bitmap` into contiguous
 /// `(start_page, page_count)` extents, clamped to `num_pages`.
 pub fn coalesce_dirty_extents(bitmap: &[u64], num_pages: usize) -> Vec<(usize, usize)> {
@@ -428,6 +515,10 @@ pub struct GuestRegionMmap {
     /// Held for its `Drop` impl which unmaps the guest memory region.
     _region: RawGuestRegionMmap,
     proxy: vm_memory::GuestRegionMmap<Option<AtomicBitmap>>,
+    /// Per-2 MiB chunk mask indicating sparse all-zero snapshot holes overmapped with
+    /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE` + `MADV_HUGEPAGE` so guest writes in
+    /// untouched zero RAM allocate 2 MiB THPs and discard in O(chunks) via `MADV_DONTNEED`.
+    pub(crate) anon_thp_chunks: Vec<bool>,
 }
 
 impl Deref for GuestRegionMmap {
@@ -490,8 +581,134 @@ impl GuestRegionMmap {
             _region: region,
             proxy: vm_memory::GuestRegionMmap::new(mmap_region, guest_base)
                 .ok_or(MemoryError::VmMemoryError)?,
+            anon_thp_chunks: Vec::new(),
         })
     }
+
+    /// Overmaps 2 MiB-aligned sparse holes of a `MAP_PRIVATE` file-backed snapshot region
+    /// with anonymous `MADV_HUGEPAGE` mappings.
+    ///
+    /// Every byte inside a `SEEK_HOLE`..`SEEK_DATA` interval of the snapshot backing file is
+    /// guaranteed to read as `0x00`. Replacing 2 MiB-aligned hole chunks with
+    /// `MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE` + `MADV_HUGEPAGE` preserves exact C0
+    /// contents (zero bytes) and shared page-cache `PSS` for all non-zero snapshot chunks,
+    /// while letting guest allocations in untouched zero RAM back onto 2 MiB THPs so
+    /// `MADV_DONTNEED` rollback discards tens of MiB in microseconds instead of walking
+    /// thousands of 4 KiB pages.
+    pub(crate) fn overlay_sparse_holes_with_anon_thp(&mut self) {
+        let thp_chunk = GUEST_MEMORY_ALIGNMENT;
+        let region_size = self.size();
+        let base_ptr = self.as_ptr();
+        if region_size < thp_chunk || !(base_ptr as usize).is_multiple_of(thp_chunk) {
+            return;
+        }
+        let Some(f_off) = self.file_offset() else {
+            return;
+        };
+        let fd = f_off.file().as_raw_fd();
+        let file_start = f_off.start();
+        let Some(region_end) = file_start.checked_add(region_size as u64) else {
+            return;
+        };
+
+        let mut hole_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = file_start;
+        while cursor < region_end {
+            // SAFETY: `fd` is an open regular snapshot file descriptor.
+            let hole_start = unsafe { libc::lseek(fd, cursor as libc::off_t, libc::SEEK_HOLE) };
+            if hole_start < 0 {
+                break;
+            }
+            let hole_start = (hole_start as u64).min(region_end);
+            if hole_start >= region_end {
+                break;
+            }
+            // SAFETY: `fd` is an open regular snapshot file descriptor.
+            let next_data = unsafe { libc::lseek(fd, hole_start as libc::off_t, libc::SEEK_DATA) };
+            let hole_end = if next_data < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ENXIO) {
+                    region_end
+                } else {
+                    break;
+                }
+            } else {
+                (next_data as u64).min(region_end)
+            };
+
+            if hole_end > hole_start {
+                let rel_start = u64_to_usize(hole_start - file_start);
+                let rel_end = u64_to_usize(hole_end - file_start);
+                let aligned_start = align_up!(rel_start, thp_chunk);
+                let aligned_end = align_down!(rel_end, thp_chunk);
+                if aligned_end > aligned_start {
+                    hole_ranges.push((aligned_start, aligned_end - aligned_start));
+                }
+            }
+            if hole_end <= cursor {
+                break;
+            }
+            cursor = hole_end;
+        }
+        // Restore file offset to 0 as hygiene.
+        // SAFETY: `fd` is valid.
+        unsafe {
+            let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+        }
+
+        if hole_ranges.is_empty() {
+            return;
+        }
+
+        let num_chunks = region_size / thp_chunk;
+        let mut mask = vec![false; num_chunks];
+        let mut overlaid_any = false;
+        for (off, len) in hole_ranges {
+            // SAFETY: `[base_ptr + off, base_ptr + off + len)` is a 2 MiB-aligned subrange
+            // strictly inside our owned `RawGuestRegionMmap` mapping, and no vCPUs exist yet.
+            let mapped = unsafe {
+                libc::mmap(
+                    base_ptr.add(off).cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                continue;
+            }
+            // Best-effort THP hint; ignore error if kernel THP is disabled.
+            // SAFETY: `mapped`..`mapped + len` is our valid anonymous VMA.
+            unsafe {
+                let _ = libc::madvise(mapped, len, libc::MADV_HUGEPAGE);
+            }
+            let first_chunk = off / thp_chunk;
+            let chunk_cnt = len / thp_chunk;
+            for item in &mut mask[first_chunk..first_chunk + chunk_cnt] {
+                *item = true;
+            }
+            overlaid_any = true;
+        }
+
+        if overlaid_any {
+            self.anon_thp_chunks = mask;
+        }
+    }
+}
+
+/// A contiguous 2 MiB-aligned KVM memslot slice within a single-slot snapshot `Dram` region.
+///
+/// Sparse-zero 2 MiB hole runs (`is_anon_thp == true`) are registered WITHOUT
+/// `KVM_MEM_LOG_DIRTY_PAGES` so KVM backs them with 2 MiB EPT huge pages; non-zero snapshot runs
+/// (`is_anon_thp == false`) retain exact 4 KiB KVM dirty tracking.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct KvmSubslot {
+    pub(crate) slot: u32,
+    pub(crate) byte_offset: usize,
+    pub(crate) byte_len: usize,
+    pub(crate) is_anon_thp: bool,
 }
 
 /// An extension to GuestMemoryRegion that can be split into multiple KVM slots of
@@ -509,6 +726,12 @@ pub struct GuestRegionMmapExt {
     slot_size: usize,
     /// a bitvec indicating whether slot `i` is plugged into KVM (1) or not (0)
     pub plugged: Mutex<BitVec>,
+    /// Optional split KVM memslots separating file-backed snapshot runs from 2 MiB anonymous THP
+    /// hole runs so KVM maps THP hole runs using 2 MiB EPT huge pages.
+    pub(crate) kvm_subslots: Vec<KvmSubslot>,
+    /// Pre-allocated scratch buffer for `mincore()` scans over `anon_thp` subslots during rollback
+    /// so hot rollbacks avoid per-call 46 KiB heap allocations and zero-fills.
+    pub(crate) mincore_scratch: Mutex<Vec<u8>>,
 }
 
 /// A guest memory slot, which is a slice of a guest memory region
@@ -660,6 +883,8 @@ impl GuestRegionMmapExt {
             slot_from: slot,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(true, 1)),
+            kvm_subslots: Vec::new(),
+            mincore_scratch: Mutex::new(Vec::new()),
         }
     }
 
@@ -681,13 +906,51 @@ impl GuestRegionMmapExt {
             slot_from,
             slot_size,
             plugged: Mutex::new(BitVec::repeat(false, slot_cnt)),
+            kvm_subslots: Vec::new(),
+            mincore_scratch: Mutex::new(Vec::new()),
         }
     }
 
+    /// Computes maximal contiguous 2 MiB-aligned `(byte_offset, byte_len, is_anon_thp)` runs for
+    /// a restored `GuestRegionMmap` that has anonymous THP hole overlays. Returns empty when the
+    /// region has no THP overlays or cannot be evenly divided into 2 MiB chunks.
+    pub(crate) fn compute_thp_subslot_layout(region: &GuestRegionMmap) -> Vec<(usize, usize, bool)> {
+        let mask = &region.anon_thp_chunks;
+        if mask.is_empty() {
+            return Vec::new();
+        }
+        let region_len = u64_to_usize(region.len());
+        let thp_chunk = GUEST_MEMORY_ALIGNMENT;
+        if mask.len() * thp_chunk != region_len {
+            return Vec::new();
+        }
+        let mut runs = Vec::new();
+        let mut i = 0;
+        while i < mask.len() {
+            let is_thp = mask[i];
+            let start = i;
+            while i < mask.len() && mask[i] == is_thp {
+                i += 1;
+            }
+            runs.push((start * thp_chunk, (i - start) * thp_chunk, is_thp));
+        }
+        runs
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_state(
         region: GuestRegionMmap,
         state: &GuestMemoryRegionState,
         slot_from: u32,
+    ) -> Result<Self, MemoryError> {
+        Self::from_state_with_subslots(region, state, slot_from, &[])
+    }
+
+    pub(crate) fn from_state_with_subslots(
+        region: GuestRegionMmap,
+        state: &GuestMemoryRegionState,
+        slot_from: u32,
+        subslot_layout: &[(usize, usize, bool)],
     ) -> Result<Self, MemoryError> {
         let slot_cnt = state.plugged.len();
         let region_len = u64_to_usize(region.len());
@@ -701,12 +964,32 @@ impl GuestRegionMmapExt {
             });
         }
 
+        let kvm_subslots: Vec<KvmSubslot> = subslot_layout
+            .iter()
+            .enumerate()
+            .map(|(i, &(byte_offset, byte_len, is_anon_thp))| KvmSubslot {
+                slot: slot_from + u32::try_from(i).expect("subslot count fits in u32"),
+                byte_offset,
+                byte_len,
+                is_anon_thp,
+            })
+            .collect();
+
+        let max_thp_pages = kvm_subslots
+            .iter()
+            .filter(|s| s.is_anon_thp)
+            .map(|s| s.byte_len / host_page_size())
+            .max()
+            .unwrap_or(0);
+
         Ok(GuestRegionMmapExt {
             inner: region,
             slot_size,
             region_type: state.region_type,
             slot_from,
             plugged: Mutex::new(BitVec::from_iter(state.plugged.iter())),
+            kvm_subslots,
+            mincore_scratch: Mutex::new(vec![0u8; max_thp_pages]),
         })
     }
 
@@ -1235,13 +1518,19 @@ pub fn snapshot_file(
     track_dirty_pages: bool,
     huge_pages: HugePageConfig,
 ) -> Result<Vec<GuestRegionMmap>, MemoryError> {
-    memory_regions_from_ranges_file_backed(
+    let mut mapped = memory_regions_from_ranges_file_backed(
         regions,
         libc::MAP_PRIVATE,
         FileOffset::new(file, 0),
         track_dirty_pages,
         huge_pages.madvise_flags(),
-    )
+    )?;
+    if huge_pages == HugePageConfig::None {
+        for region in &mut mapped {
+            region.overlay_sparse_holes_with_anon_thp();
+        }
+    }
+    Ok(mapped)
 }
 
 /// Marks as dirty the `len` bytes of guest memory mapped at host address `ptr`.
@@ -1295,6 +1584,13 @@ where
 
     /// Dumps all contents of GuestMemoryMmap to a writer.
     fn dump<T: WriteVolatile + std::io::Seek>(&self, writer: &mut T) -> Result<(), MemoryError>;
+
+    /// Dumps all non-zero pages of GuestMemoryMmap to a newly truncated writer, skipping
+    /// all-zero pages via `seek` to produce a sparse snapshot memory file.
+    fn dump_sparse<T: WriteVolatile + std::io::Seek>(
+        &self,
+        writer: &mut T,
+    ) -> Result<(), MemoryError>;
 
     /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
     fn dump_dirty<T: WriteVolatile + std::io::Seek>(
@@ -1425,6 +1721,90 @@ impl GuestMemoryExtension for GuestMemoryMmap {
             .map_err(MemoryError::WriteMemory)
     }
 
+    /// Dumps all non-zero pages of GuestMemoryMmap to a newly created writer, seeking over
+    /// all-zero pages so the resulting backing file preserves sparse holes.
+    fn dump_sparse<T: WriteVolatile + std::io::Seek>(
+        &self,
+        writer: &mut T,
+    ) -> Result<(), MemoryError> {
+        let page_size = host_page_size();
+        let mut page_buf = vec![0u8; page_size];
+
+        for (mem_slot, plugged) in self.iter().flat_map(|region| region.slots()) {
+            let slot_len = mem_slot.slice.len();
+            if !plugged {
+                let ilen = i64::try_from(slot_len).map_err(|_| MemoryError::SlotSizeTooLarge)?;
+                writer
+                    .seek(SeekFrom::Current(ilen))
+                    .map_err(MemoryError::SeekError)?;
+                continue;
+            }
+
+            let mut skip_size: usize = 0;
+            let mut write_start: usize = 0;
+            let mut write_size: usize = 0;
+            let mut off: usize = 0;
+
+            while off < slot_len {
+                let step = page_size.min(slot_len - off);
+                let sub = mem_slot
+                    .slice
+                    .subslice(off, step)
+                    .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
+                sub.copy_to(&mut page_buf[..step]);
+                let is_zero = page_buf[..step]
+                    .chunks_exact(8)
+                    .all(|w| w == [0u8; 8])
+                    && page_buf[..step].chunks_exact(8).remainder().iter().all(|&b| b == 0);
+
+                if is_zero {
+                    if write_size > 0 {
+                        let slice = mem_slot
+                            .slice
+                            .subslice(write_start, write_size)
+                            .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
+                        writer
+                            .write_all_volatile(&slice)
+                            .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
+                        write_size = 0;
+                    }
+                    skip_size += step;
+                } else {
+                    if skip_size > 0 {
+                        let iskip =
+                            i64::try_from(skip_size).map_err(|_| MemoryError::SlotSizeTooLarge)?;
+                        writer
+                            .seek(SeekFrom::Current(iskip))
+                            .map_err(MemoryError::SeekError)?;
+                        skip_size = 0;
+                    }
+                    if write_size == 0 {
+                        write_start = off;
+                    }
+                    write_size += step;
+                }
+                off += step;
+            }
+
+            if write_size > 0 {
+                let slice = mem_slot
+                    .slice
+                    .subslice(write_start, write_size)
+                    .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
+                writer
+                    .write_all_volatile(&slice)
+                    .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
+            }
+            if skip_size > 0 {
+                let iskip = i64::try_from(skip_size).map_err(|_| MemoryError::SlotSizeTooLarge)?;
+                writer
+                    .seek(SeekFrom::Current(iskip))
+                    .map_err(MemoryError::SeekError)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Dumps all pages of GuestMemoryMmap present in `dirty_bitmap` to a writer.
     fn dump_dirty<T: WriteVolatile + std::io::Seek>(
         &self,
@@ -1490,6 +1870,93 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         F: FnMut(&GuestMemorySlot<'_>) -> Result<Vec<u64>, E>,
     {
         for (region, region_bitmap) in self.iter().zip(dirty_bitmap.iter_mut()) {
+            if !region.kvm_subslots.is_empty() {
+                let page_size = host_page_size();
+                let base_ptr = region.inner.as_ptr();
+                let mut mincore_buf = region.mincore_scratch.lock().expect("Poisoned lock");
+                for sub in &region.kvm_subslots {
+                    let first_page = sub.byte_offset / page_size;
+                    let num_pages = sub.byte_len / page_size;
+                    let first_word = first_page / 64;
+                    let num_words = num_pages.div_ceil(64);
+                    let words = &mut region_bitmap[first_word..first_word + num_words];
+                    if !sub.is_anon_thp {
+                        let sub_slot = GuestMemorySlot {
+                            slot: sub.slot,
+                            guest_addr: region.start_addr().unchecked_add(sub.byte_offset as u64),
+                            slice: region
+                                .inner
+                                .get_slice(
+                                    MemoryRegionAddress(sub.byte_offset as u64),
+                                    sub.byte_len,
+                                )
+                                .expect("subslot range should be valid"),
+                        };
+                        let log = read_log(&sub_slot)?;
+                        assert_eq!(log.len(), words.len());
+                        for (word, bits) in words.iter_mut().zip(log) {
+                            *word |= bits;
+                        }
+                    } else {
+                        if mincore_buf.len() < num_pages {
+                            mincore_buf.resize(num_pages, 0);
+                        }
+                        // SAFETY: `[base_ptr + sub.byte_offset, +sub.byte_len)` is a valid
+                        // page-aligned mapping owned by `region`, and `mincore_buf` has at least
+                        // `num_pages` bytes.
+                        let ret = unsafe {
+                            libc::mincore(
+                                base_ptr.add(sub.byte_offset).cast(),
+                                sub.byte_len,
+                                mincore_buf.as_mut_ptr(),
+                            )
+                        };
+                        if ret == 0 {
+                            let pages_per_thp = GUEST_MEMORY_ALIGNMENT / page_size;
+                            let words_per_thp = pages_per_thp / 64;
+                            for (chunk_idx, chunk_bytes) in mincore_buf[..num_pages]
+                                .chunks_exact(pages_per_thp)
+                                .enumerate()
+                            {
+                                // 8-byte-at-a-time SWAR check for untouched 2 MiB sparse hole.
+                                let any_set = chunk_bytes.chunks_exact(8).any(|c| {
+                                    (u64::from_ne_bytes(c.try_into().unwrap())
+                                        & 0x0101_0101_0101_0101)
+                                        != 0
+                                });
+                                if !any_set {
+                                    continue;
+                                }
+                                let w_base = chunk_idx * words_per_thp;
+                                let all_set = chunk_bytes.chunks_exact(8).all(|c| {
+                                    (u64::from_ne_bytes(c.try_into().unwrap())
+                                        & 0x0101_0101_0101_0101)
+                                        == 0x0101_0101_0101_0101
+                                });
+                                if all_set {
+                                    for w in &mut words[w_base..w_base + words_per_thp] {
+                                        *w = u64::MAX;
+                                    }
+                                } else {
+                                    for (w_off, w_bytes) in chunk_bytes.chunks_exact(64).enumerate()
+                                    {
+                                        let mut mask = 0u64;
+                                        for (b_idx, &v) in w_bytes.iter().enumerate() {
+                                            if (v & 1) != 0 {
+                                                mask |= 1u64 << b_idx;
+                                            }
+                                        }
+                                        words[w_base + w_off] |= mask;
+                                    }
+                                }
+                            }
+                        } else {
+                            words.fill(u64::MAX);
+                        }
+                    }
+                }
+                continue;
+            }
             for (i, (mem_slot, plugged)) in region.slots().enumerate() {
                 if plugged {
                     let log = read_log(&mem_slot)?;
@@ -1595,8 +2062,80 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                 total_dirty_pages += extents.iter().map(|&(_, cnt)| cnt as u64).sum::<u64>();
                 let ptr_guard = mem_slot.slice.ptr_guard_mut();
                 let slot_base = ptr_guard.as_ptr();
+                let anon_thp = &region.inner.anon_thp_chunks;
 
-                if extents.len() > MADV_EXTENT_THRESHOLD {
+                if !anon_thp.is_empty() && region.slot_size == region.size() {
+                    // With `tmpfs huge=always` routing large dirty writes into 2 MiB `anon_thp`
+                    // huge-EPT subslots, file-backed dirty pages shrink to ~700-900 pages across
+                    // ~225 tiny extents. Coalescing tiny gaps (<= 8 pages = 32 KiB) cuts per-iovec
+                    // KVM `mmu_notifier` invalidations by ~3-4x while keeping spanned pages small.
+                    const MAX_FILE_GAP_PAGES: usize = 8;
+                    let pages_per_thp = GUEST_MEMORY_ALIGNMENT / page_size;
+                    let mut dirty_thp = vec![false; anon_thp.len()];
+                    let mut file_extents: Vec<(usize, usize)> = Vec::new();
+
+                    for (start_page, page_cnt) in extents {
+                        let mut cur = start_page;
+                        let end = start_page + page_cnt;
+                        while cur < end {
+                            let chunk = cur / pages_per_thp;
+                            let chunk_end = ((chunk + 1) * pages_per_thp).min(end);
+                            if anon_thp.get(chunk).copied().unwrap_or(false) {
+                                dirty_thp[chunk] = true;
+                            } else if let Some(last) = file_extents.last_mut()
+                                && cur >= last.1
+                                && (cur - last.1) <= MAX_FILE_GAP_PAGES
+                                && (cur / pages_per_thp == (last.1 - 1) / pages_per_thp
+                                    || !anon_thp[((last.1 - 1) / pages_per_thp) + 1..=chunk]
+                                        .iter()
+                                        .any(|&is_thp| is_thp))
+                            {
+                                last.1 = chunk_end;
+                            } else {
+                                file_extents.push((cur, chunk_end));
+                            }
+                            cur = chunk_end;
+                        }
+                    }
+
+                    // Build a single iovec list combining coalesced 2 MiB THP ranges and tightly
+                    // gap-coalesced file-backed ranges, then submit via `process_madvise(PIDFD_SELF)`
+                    // (single syscall + batched `tlb_gather_mmu` on Linux 6.16+/7.0) with
+                    // transparent fallback to per-extent `madvise` on older kernels.
+                    let mut iovecs: Vec<libc::iovec> = Vec::with_capacity(file_extents.len() + 8);
+                    let mut c = 0usize;
+                    while c < dirty_thp.len() {
+                        if !dirty_thp[c] {
+                            c += 1;
+                            continue;
+                        }
+                        let start_c = c;
+                        while c < dirty_thp.len() && dirty_thp[c] {
+                            c += 1;
+                        }
+                        let byte_offset = start_c * GUEST_MEMORY_ALIGNMENT;
+                        let byte_len = (c - start_c) * GUEST_MEMORY_ALIGNMENT;
+                        // SAFETY: `start_c..c` are valid 2 MiB-aligned anonymous hole chunks
+                        // inside this guest memory slot; vCPUs are paused.
+                        iovecs.push(libc::iovec {
+                            iov_base: unsafe { slot_base.add(byte_offset).cast() },
+                            iov_len: byte_len,
+                        });
+                    }
+
+                    for (start_page, end_page) in file_extents {
+                        let byte_offset = start_page * page_size;
+                        let byte_len = (end_page - start_page) * page_size;
+                        // SAFETY: `[start_page, end_page)` lies within file-backed ranges of
+                        // this guest memory slot; vCPUs are paused.
+                        iovecs.push(libc::iovec {
+                            iov_base: unsafe { slot_base.add(byte_offset).cast() },
+                            iov_len: byte_len,
+                        });
+                    }
+
+                    madvise_dontneed_batch(&iovecs)?;
+                } else if extents.len() > MADV_EXTENT_THRESHOLD {
                     // SAFETY: `slot_base` and `slot_len` cover an existing page-aligned
                     // `MAP_PRIVATE` file-backed guest memory slot; vCPUs are paused.
                     let ret =

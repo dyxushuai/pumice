@@ -74,6 +74,18 @@ pub struct VsockOverride {
     pub uds_path: String,
 }
 
+/// Allows for changing the host UDS (and optional initial epoch) of the virtio-console backend
+/// during snapshot restore.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConsoleOverride {
+    /// The path to the UDS that will be used for the virtio-console control plane.
+    pub uds_path: String,
+    /// Optional initial epoch identifier for the restored console device.
+    #[serde(default)]
+    pub epoch_id: Option<u64>,
+}
+
 /// Allows for changing the backing file of a block device during snapshot restore
 #[derive(Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -138,6 +150,8 @@ pub struct LoadSnapshotParams {
     pub network_overrides: Vec<NetworkOverride>,
     /// When set, the vsock backend UDS path will be overridden
     pub vsock_override: Option<VsockOverride>,
+    /// When set, the virtio-console UDS path (and optional epoch) will be overridden.
+    pub console_override: Option<ConsoleOverride>,
     /// The block devices whose backing files to override on load.
     pub drive_overrides: Vec<DriveOverride>,
     /// The pmem devices whose backing files to override on load.
@@ -148,6 +162,10 @@ pub struct LoadSnapshotParams {
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// [x86_64 only] When set to true, pre-faults resident snapshot pages into KVM EPTs via
+    /// `KVM_PRE_FAULT_MEMORY` before spawning vCPU threads so post-resume execution avoids
+    /// cold EPT read-fault exits without breaking shared page-cache `PSS`.
+    pub prefault_memory: bool,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -180,6 +198,9 @@ pub struct LoadSnapshotConfig {
     /// Whether or not to override the vsock backend UDS path.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vsock_override: Option<VsockOverride>,
+    /// Whether or not to override the virtio-console UDS path (and optional epoch).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub console_override: Option<ConsoleOverride>,
     /// The block devices whose backing files to override on load.
     #[serde(default)]
     pub drive_overrides: Vec<DriveOverride>,
@@ -192,6 +213,10 @@ pub struct LoadSnapshotConfig {
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// [x86_64 only] When set to true, pre-faults resident snapshot pages into KVM EPTs via
+    /// `KVM_PRE_FAULT_MEMORY` during restore.
+    #[serde(default)]
+    pub prefault_memory: bool,
 }
 
 /// Stores the configuration used for managing snapshot memory.

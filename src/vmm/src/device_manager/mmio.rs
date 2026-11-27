@@ -92,6 +92,13 @@ pub enum MmioRollbackError {
         /// Identifier of the device.
         device_id: String,
     },
+    /// Failed to roll back VirtIO console device {device_id}: {source}
+    ConsoleRollback {
+        /// Identifier of the console device.
+        device_id: String,
+        /// Underlying console rollback error.
+        source: crate::devices::virtio::console::ConsoleError,
+    },
 }
 
 /// This represents the size of the mmio device specified to the kernel through ACPI and as a
@@ -430,6 +437,14 @@ impl MMIOVirtioDevices {
                         });
                     }
                 }
+                VirtioDeviceType::Console => {
+                    if state.console_device.is_none() {
+                        return Err(MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        });
+                    }
+                }
                 _ => {
                     return Err(MmioRollbackError::UnsupportedDevice {
                         device_type: *device_type,
@@ -442,18 +457,25 @@ impl MMIOVirtioDevices {
     }
 
     /// Resets all attached MMIO VirtIO transports, queues, and eventfds in place to `state`.
+    ///
+    /// Returns the resulting `VirtioConsole` epoch identifier when a console device is attached,
+    /// keeping `Vmm::rollback` and `VirtioConsole.epoch_id` strictly synchronized.
     pub(crate) fn reset_to_state(
         &mut self,
         mem: &crate::vstate::memory::GuestMemoryMmap,
         state: &crate::device_manager::persist::DeviceStates<
             crate::device_manager::persist::MMIODeviceState,
         >,
-    ) -> Result<(), MmioRollbackError> {
+        epoch_id: Option<u64>,
+    ) -> Result<Option<u64>, MmioRollbackError> {
+        use crate::devices::virtio::console::Console;
         use crate::devices::virtio::device::{ActiveState, DeviceState};
         use crate::devices::virtio::pmem::device::Pmem;
         use crate::devices::virtio::rng::Entropy;
         use crate::devices::virtio::transport::VirtioInterrupt;
         use crate::devices::virtio::transport::mmio::drain_eventfd;
+
+        let mut console_epoch = None;
 
         for ((device_type, device_id), mmio_dev) in &self.virtio_devices {
             let mut transport = mmio_dev.inner.lock().expect("Poisoned lock");
@@ -547,6 +569,54 @@ impl MMIOVirtioDevices {
                         entropy.deactivate();
                     }
                 }
+                VirtioDeviceType::Console => {
+                    let saved = state.console_device.as_ref().ok_or_else(|| {
+                        MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    transport.reset_to_state(&saved.transport_state.transport_state);
+                    drop(transport);
+
+                    let mut dev = device_arc.lock().expect("Poisoned lock");
+                    for q in 0..dev.num_queues() {
+                        if let Some(evt) = dev.queue_event(q) {
+                            drain_eventfd(evt);
+                        }
+                    }
+                    let console = dev.as_mut_any().downcast_mut::<Console>().ok_or_else(|| {
+                        MmioRollbackError::DowncastFailed {
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    let new_epoch = if saved.device_state.virtio_state.activated {
+                        if console.runtime_events_registered() {
+                            drain_eventfd(console.activate_event());
+                        }
+                        if !console.is_activated() {
+                            console.set_device_state(DeviceState::Activated(ActiveState {
+                                mem: mem.clone(),
+                                interrupt,
+                            }));
+                        }
+                        console
+                            .rollback_in_place(&saved.device_state, epoch_id)
+                            .map_err(|source| MmioRollbackError::ConsoleRollback {
+                                device_id: device_id.clone(),
+                                source,
+                            })?
+                    } else {
+                        drain_eventfd(console.activate_event());
+                        console
+                            .rollback_inactive_in_place(mem, &saved.device_state, epoch_id)
+                            .map_err(|source| MmioRollbackError::ConsoleRollback {
+                                device_id: device_id.clone(),
+                                source,
+                            })?
+                    };
+                    console_epoch = Some(new_epoch);
+                }
                 _ => {
                     return Err(MmioRollbackError::UnsupportedDevice {
                         device_type: *device_type,
@@ -555,7 +625,7 @@ impl MMIOVirtioDevices {
                 }
             }
         }
-        Ok(())
+        Ok(console_epoch)
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1175,9 +1245,13 @@ pub(crate) mod tests {
     #[test]
     fn test_mmio_rollback_restores_activated_state_after_guest_reset() {
         use std::io::Write;
+        use std::os::unix::net::UnixStream;
 
         use vmm_sys_util::tempfile::TempFile;
 
+        use crate::devices::virtio::console::persist::ConsolePortState;
+        use crate::devices::virtio::console::{Console, NUM_QUEUES, VIRTIO_CONSOLE_F_MULTIPORT};
+        use crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1;
         use crate::devices::virtio::pmem::device::Pmem;
         use crate::devices::virtio::rng::Entropy;
         use crate::rate_limiter::RateLimiter;
@@ -1189,14 +1263,14 @@ pub(crate) mod tests {
         const STATUS_INIT: u32 = 0x0;
         const STATUS_ACTIVE: u32 = 0x1 | 0x2 | 0x4 | 0x8; // ACKNOWLEDGE | DRIVER | DRIVER_OK | FEATURES_OK
 
-        let vm = Arc::new(setup_vm_with_memory(0x20000));
+        let vm = Arc::new(setup_vm_with_memory(0x40000));
         vm.setup_irqchip().unwrap();
         let mem = vm.guest_memory().clone();
         let mut event_manager = EventManager::new().unwrap();
         let mut cmdline = kernel_cmdline::Cmdline::new(4096).unwrap();
         let mut mmio_devices = MMIOVirtioDevices::new();
 
-        // Attach RO Pmem + Entropy.
+        // Attach RO Pmem + Entropy + VirtioConsole.
         let pmem_file = TempFile::new().unwrap();
         pmem_file
             .as_file()
@@ -1216,6 +1290,12 @@ pub(crate) mod tests {
             .unwrap(),
         ));
         let entropy = Arc::new(Mutex::new(Entropy::new(RateLimiter::default()).unwrap()));
+        let mut console_sock = TempFile::new().unwrap();
+        let console_sock_path = console_sock.as_path().to_str().unwrap().to_string();
+        console_sock.remove().unwrap();
+        let console = Arc::new(Mutex::new(
+            Console::new(console_sock_path.clone(), Some(0)).unwrap(),
+        ));
 
         mmio_devices
             .register_virtio_test_device(
@@ -1237,8 +1317,18 @@ pub(crate) mod tests {
                 "rng",
             )
             .unwrap();
+        mmio_devices
+            .register_virtio_test_device(
+                &vm,
+                mem.clone(),
+                console.clone(),
+                &mut event_manager,
+                &mut cmdline,
+                "console",
+            )
+            .unwrap();
 
-        // Configure valid rings and activate both devices as if guest booted to C0.
+        // Configure valid rings and activate all devices as if guest booted to C0.
         let active_status = STATUS_ACTIVE;
         for (dev_type, dev_id, base_addr) in [
             (VirtioDeviceType::Pmem, "pmem0", 0x1000u64),
@@ -1259,17 +1349,63 @@ pub(crate) mod tests {
             }
             transport.device_status = active_status;
         }
+        {
+            let mmio_dev = mmio_devices
+                .get_virtio_device(VirtioDeviceType::Console, "console")
+                .unwrap();
+            let mut transport = mmio_dev.inner.lock().unwrap();
+            {
+                let mut dev = transport.locked_device();
+                let features =
+                    (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_CONSOLE_F_MULTIPORT);
+                dev.set_acked_features(features);
+                for q_idx in 0..NUM_QUEUES {
+                    let base = 0x8000u64 + u64::try_from(q_idx).unwrap() * 0x1000;
+                    let q = dev.queue_config_mut(q_idx).unwrap();
+                    q.size = 16;
+                    q.desc_table_address = GuestAddress(base);
+                    q.avail_ring_address = GuestAddress(base + 0x100);
+                    q.used_ring_address = GuestAddress(base + 0x200);
+                    q.ready = true;
+                }
+                dev.activate(mem.clone(), transport.interrupt.clone())
+                    .unwrap();
+                let c = dev.as_mut_any().downcast_mut::<Console>().unwrap();
+                c.set_device_ready(true);
+                c.set_epoch_id(3);
+                c.set_port_states([
+                    ConsolePortState {
+                        guest_ready: true,
+                        guest_open: true,
+                        host_open: true,
+                    },
+                    ConsolePortState {
+                        guest_ready: true,
+                        guest_open: true,
+                        host_open: true,
+                    },
+                ]);
+            }
+            transport.device_status = active_status;
+        }
         assert!(pmem.lock().unwrap().is_activated());
         assert!(entropy.lock().unwrap().is_activated());
+        assert!(console.lock().unwrap().is_activated());
+
+        // Connect a live host UDS client to ctrl.sock and accept it via EventManager.
+        let _host_client = UnixStream::connect(&console_sock_path).unwrap();
+        let _ = event_manager.run_with_timeout(10);
+        let _ = event_manager.run_with_timeout(10);
 
         // Capture C0 snapshot state.
         let saved = mmio_devices.save();
         mmio_devices.validate_rollback_devices(&saved).unwrap();
 
-        // Simulate untrusted guest writing 0 (INIT) to MMIO device_status (offset 0x70) on both.
+        // Simulate untrusted guest writing 0 (INIT) to MMIO device_status (offset 0x70) on all.
         for (dev_type, dev_id) in [
             (VirtioDeviceType::Pmem, "pmem0"),
             (VirtioDeviceType::Rng, "rng"),
+            (VirtioDeviceType::Console, "console"),
         ] {
             let mmio_dev = mmio_devices.get_virtio_device(dev_type, dev_id).unwrap();
             let mut transport = mmio_dev.inner.lock().unwrap();
@@ -1278,6 +1414,8 @@ pub(crate) mod tests {
         }
         assert!(!pmem.lock().unwrap().is_activated());
         assert!(!entropy.lock().unwrap().is_activated());
+        assert!(!console.lock().unwrap().is_activated());
+        assert!(!console.lock().unwrap().device_ready());
 
         // Inject stale pending notifications on activate_event and queue_event(0).
         {
@@ -1290,15 +1428,39 @@ pub(crate) mod tests {
             e.activate_event().write(1).unwrap();
             e.queue_event(0).unwrap().write(1).unwrap();
         }
+        {
+            let c = console.lock().unwrap();
+            c.activate_event().write(1).unwrap();
+            c.queue_event(0).unwrap().write(1).unwrap();
+        }
 
-        // Rollback must restore activation state, transport status, and drain all stale eventfds.
-        mmio_devices.reset_to_state(&mem, &saved).unwrap();
+        // Rollback must restore activation state, transport status, console epoch/ports,
+        // preserve the live UDS client, and drain all stale eventfds.
+        let new_epoch = mmio_devices.reset_to_state(&mem, &saved, Some(9)).unwrap();
+        assert_eq!(new_epoch, Some(9));
 
         assert!(pmem.lock().unwrap().is_activated());
         assert!(entropy.lock().unwrap().is_activated());
+        {
+            let c = console.lock().unwrap();
+            assert!(c.is_activated());
+            assert!(c.device_ready());
+            assert_eq!(c.epoch_id(), 9);
+            assert!(c.port_states()[0].guest_open);
+            assert!(c.port_states()[1].guest_open);
+            assert_eq!(
+                c.activate_event().read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(
+                c.queue_event(0).unwrap().read().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
         for (dev_type, dev_id) in [
             (VirtioDeviceType::Pmem, "pmem0"),
             (VirtioDeviceType::Rng, "rng"),
+            (VirtioDeviceType::Console, "console"),
         ] {
             let mmio_dev = mmio_devices.get_virtio_device(dev_type, dev_id).unwrap();
             let transport = mmio_dev.inner.lock().unwrap();
@@ -1326,5 +1488,6 @@ pub(crate) mod tests {
                 std::io::ErrorKind::WouldBlock
             );
         }
+        let _ = std::fs::remove_file(&console_sock_path);
     }
 }

@@ -616,43 +616,72 @@ impl Vmm {
             };
 
             let was_running = self.instance_info.state == VmState::Running;
+            let t_pause0 = std::time::Instant::now();
             if was_running {
                 kvm_vm.pause_vcpus().map_err(RollbackError::PauseVcpus)?;
                 self.instance_info.state = VmState::Paused;
             }
+            let pause_us = t_pause0.elapsed().as_micros();
+
+            // Dispatch vCPU register/MSR/XSAVE/LAPIC restore immediately so vCPU threads restore
+            // KVM vCPU state IN PARALLEL with host dirty-page bitmap + `madvise` revert (they
+            // touch disjoint kernel state and never access guest RAM while paused).
+            kvm_vm.begin_restore_vcpu_states(&c0)?;
 
             // Flush host-side dirty bits accumulated by VirtIO devices before taking the bitmap.
             self.device_manager.commit_dirty();
 
-            // Query and clear KVM dirty log + Firecracker host dirty bitmap.
-            // Note: we intentionally use KVM_GET_DIRTY_LOG directly rather than enabling
-            // KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, because local rollback immediately discards
-            // all dirty pages in one pass without needing deferred re-protection.
-            let dirty_bitmap = kvm_vm
-                .take_dirty_bitmap()
-                .map_err(RollbackError::DirtyBitmap)?;
+            // Query KVM dirty log + Firecracker host dirty bitmap WITHOUT write-protecting EPTs
+            // yet when `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` is active.
+            let t_bmp0 = std::time::Instant::now();
+            let dirty_bitmap = match kvm_vm.take_dirty_bitmap_no_clear() {
+                Ok(b) => b,
+                Err(err) => {
+                    let _ = kvm_vm.finish_restore_vcpu_states();
+                    return Err(RollbackError::DirtyBitmap(err));
+                }
+            };
+            let bmp_us = t_bmp0.elapsed().as_micros();
 
-            // Discard private CoW pages via coalesced MADV_DONTNEED (or whole-slot fallback
-            // above MADV_EXTENT_THRESHOLD) so reads revert to the immutable backing file.
-            let dirty_pages_discarded = kvm_vm
-                .guest_memory()
-                .revert_dirty_pages(&dirty_bitmap)
-                .map_err(RollbackError::RevertMemory)?;
+            // Discard private CoW pages via batched `process_madvise`/`madvise(MADV_DONTNEED)`
+            // so dirty EPT SPTEs are zapped BEFORE `KVM_CLEAR_DIRTY_LOG`.
+            let t_rev0 = std::time::Instant::now();
+            let dirty_pages_discarded = match kvm_vm.guest_memory().revert_dirty_pages(&dirty_bitmap)
+            {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = kvm_vm.finish_restore_vcpu_states();
+                    return Err(RollbackError::RevertMemory(err));
+                }
+            };
+            if let Err(err) = kvm_vm.clear_dirty_log(&dirty_bitmap) {
+                let _ = kvm_vm.finish_restore_vcpu_states();
+                return Err(RollbackError::DirtyBitmap(err));
+            }
+            let rev_us = t_rev0.elapsed().as_micros();
 
-            // Restore vCPU registers/MSRs/LAPIC/XSAVE/events in place (skipping KVM_SET_CPUID2)
-            // and align SMP TSC offsets BEFORE restoring KVM VM clock/irqchip state, matching
-            // `build_microvm_from_snapshot` ordering so KVM_SET_CLOCK preserves TSC offsets.
-            kvm_vm.restore_vcpu_states(&c0)?;
+            // Wait for overlapped vCPU state restoration (and SMP TSC sync) to complete BEFORE
+            // restoring KVM VM clock/irqchip state so KVM_SET_CLOCK preserves TSC offsets.
+            let t_vcpu0 = std::time::Instant::now();
+            kvm_vm.finish_restore_vcpu_states()?;
+            let vcpu_us = t_vcpu0.elapsed().as_micros();
 
             // Restore KVM VM state (PIT2, KVM clock, PIC master/slave, IOAPIC, allocator).
+            let t_vm0 = std::time::Instant::now();
             kvm_vm
                 .restore_state(&c0.vm_state, self.c0_clock_realtime)
                 .map_err(RollbackError::RestoreVmState)?;
+            let vm_us = t_vm0.elapsed().as_micros();
 
             // Reset MMIO VirtIO transports, queues, and eventfds in place.
-            if let VirtioDevices::Mmio(mmio_devices) = &mut self.device_manager.virtio_devices {
-                mmio_devices.reset_to_state(kvm_vm.guest_memory(), saved_mmio)?;
-            }
+            let t_dev0 = std::time::Instant::now();
+            let console_epoch = if let VirtioDevices::Mmio(mmio_devices) =
+                &mut self.device_manager.virtio_devices
+            {
+                mmio_devices.reset_to_state(kvm_vm.guest_memory(), saved_mmio, params.epoch_id)?
+            } else {
+                None
+            };
 
             // Drain any stale legacy device IRQ eventfds (COM1 serial, i8042 keyboard).
             if let Some(legacy) = &self.device_manager.legacy_devices {
@@ -678,18 +707,28 @@ impl Vmm {
             self.device_manager
                 .acpi_devices
                 .refresh_for_rollback(kvm_vm.guest_memory())?;
+            let dev_us = t_dev0.elapsed().as_micros();
 
-            self.rollback_epoch = params
-                .epoch_id
-                .unwrap_or_else(|| self.rollback_epoch.saturating_add(1));
+            self.rollback_epoch = console_epoch.unwrap_or_else(|| {
+                params
+                    .epoch_id
+                    .unwrap_or_else(|| self.rollback_epoch.saturating_add(1))
+            });
 
+            let t_res0 = std::time::Instant::now();
             if was_running {
                 self.device_manager.kick_virtio_devices();
                 kvm_vm.resume_vcpus().map_err(RollbackError::ResumeVcpus)?;
                 self.instance_info.state = VmState::Running;
             }
+            let res_us = t_res0.elapsed().as_micros();
 
             let rollback_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            debug!(
+                "rollback breakdown: total={rollback_us}us pages={dirty_pages_discarded} \
+                 pause={pause_us}us bitmap={bmp_us}us revert={rev_us}us vcpu={vcpu_us}us \
+                 vm={vm_us}us dev={dev_us}us resume={res_us}us"
+            );
             Ok(RollbackResult {
                 epoch_id: self.rollback_epoch,
                 dirty_pages_discarded,

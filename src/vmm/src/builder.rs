@@ -523,6 +523,108 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
     }
 }
 
+/// Pre-faults resident page-cache extents of a restored snapshot (both DRAM and read-only
+/// `virtio-pmem` DAX rootfs mappings) into KVM EPTs via `KVM_PRE_FAULT_MEMORY` on vCPU 0 before
+/// vCPU threads start.
+#[cfg(target_arch = "x86_64")]
+fn prefault_resident_snapshot_memory(
+    vcpu0: &crate::vstate::vcpu::Vcpu,
+    guest_memory: &crate::vstate::memory::GuestMemoryMmap,
+    device_manager: &DeviceManager,
+) {
+    use vm_memory::{Address, GuestMemoryBackend};
+    let page_size = crate::arch::host_page_size();
+
+    let prefault_hva_range = |base_ptr: *const u8, len: usize, base_gpa: u64| -> (usize, bool) {
+        let num_pages = len / page_size;
+        if num_pages == 0 {
+            return (0, false);
+        }
+        let mut vec = vec![0u8; num_pages];
+        // SAFETY: `[base_ptr, base_ptr + num_pages * page_size)` is a valid page-aligned guest
+        // mapping and `vec` has length `num_pages`.
+        let ret = unsafe {
+            libc::mincore(
+                base_ptr.cast_mut().cast(),
+                num_pages * page_size,
+                vec.as_mut_ptr(),
+            )
+        };
+        if ret != 0 {
+            return (0, false);
+        }
+        let mut idx = 0usize;
+        let mut prefaulted_pages = 0usize;
+        while idx < num_pages {
+            if (vec[idx] & 1) == 0 {
+                idx += 1;
+                continue;
+            }
+            let start = idx;
+            while idx < num_pages && (vec[idx] & 1) != 0 {
+                idx += 1;
+            }
+            let gpa = base_gpa + (start * page_size) as u64;
+            let span_len = ((idx - start) * page_size) as u64;
+            if !vcpu0.kvm_vcpu.prefault_memory_range(gpa, span_len) {
+                return (prefaulted_pages, true);
+            }
+            prefaulted_pages += idx - start;
+        }
+        (prefaulted_pages, false)
+    };
+
+    for region in guest_memory.iter() {
+        if region.region_type != crate::vstate::memory::GuestRegionType::Dram {
+            continue;
+        }
+        for (mem_slot, plugged) in region.slots() {
+            if !plugged {
+                continue;
+            }
+            let slot_len = mem_slot.slice.len();
+            let base_ptr = mem_slot.slice.ptr_guard_mut().as_ptr();
+            let base_gpa = mem_slot.guest_addr.raw_value();
+            let (prefaulted_pages, failed) = prefault_hva_range(base_ptr, slot_len, base_gpa);
+            crate::logger::debug!(
+                "prefault_resident_snapshot_memory (dram): slot_pages={} \
+                 prefaulted_pages={prefaulted_pages} failed={failed}",
+                slot_len / page_size
+            );
+            if failed {
+                return;
+            }
+        }
+    }
+
+    if let crate::device_manager::VirtioDevices::Mmio(mmio_devices) = &device_manager.virtio_devices
+    {
+        use crate::devices::virtio::device::VirtioDeviceType;
+        use crate::devices::virtio::pmem::device::Pmem;
+        for ((device_type, _), mmio_dev) in &mmio_devices.virtio_devices {
+            if *device_type != VirtioDeviceType::Pmem {
+                continue;
+            }
+            let device_arc = mmio_dev.inner.lock().expect("Poisoned lock").device();
+            let dev = device_arc.lock().expect("Poisoned lock");
+            if let Some(pmem) = dev.as_any().downcast_ref::<Pmem>() {
+                let len = usize::try_from(pmem.mmap.file_len).unwrap_or(0);
+                let base_ptr = pmem.mmap.mmap_ptr as *const u8;
+                let base_gpa = pmem.guest_region.config_space.start;
+                let (prefaulted_pages, failed) = prefault_hva_range(base_ptr, len, base_gpa);
+                crate::logger::debug!(
+                    "prefault_resident_snapshot_memory (pmem): file_pages={} \
+                     prefaulted_pages={prefaulted_pages} failed={failed}",
+                    len / page_size
+                );
+                if failed {
+                    return;
+                }
+            }
+        }
+    }
+}
+
 /// Builds and starts a microVM based on the provided MicrovmState.
 ///
 /// An `Arc` reference of the built `Vmm` is also plugged in the `EventManager`, while another
@@ -537,6 +639,7 @@ pub fn build_microvm_from_snapshot(
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
+    prefault_memory: bool,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
@@ -630,6 +733,20 @@ pub fn build_microvm_from_snapshot(
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
 
+    // Pre-fault resident DRAM and RO `virtio-pmem` DAX pages into KVM EPTs before vCPU threads
+    // start so warm forks avoid cold read-fault exits on first execution.
+    #[cfg(target_arch = "x86_64")]
+    if prefault_memory && let Some(vcpu0) = vcpus.first() {
+        prefault_resident_snapshot_memory(vcpu0, kvm_vm.guest_memory(), &device_manager);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = prefault_memory;
+
+    let initial_rollback_epoch = vm_resources
+        .console
+        .get()
+        .map_or(0, |c| c.lock().expect("Poisoned lock").epoch_id());
+
     let c0_baseline = if kvm_vm.is_rollback_eligible() {
         Some(Arc::new(microvm_state))
     } else {
@@ -646,7 +763,7 @@ pub fn build_microvm_from_snapshot(
         can_create_diff_snapshots: true,
         c0_baseline,
         c0_clock_realtime: clock_realtime,
-        rollback_epoch: 0,
+        rollback_epoch: initial_rollback_epoch,
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
