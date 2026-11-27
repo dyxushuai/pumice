@@ -96,6 +96,21 @@ impl ACPIDeviceManager {
             .do_post_restore(mem)?;
         Ok(())
     }
+
+    /// Refreshes attached ACPI devices (`VmGenId` and `VmClock`) after an in-place rollback.
+    ///
+    /// Must be called after `MADV_DONTNEED` and `KvmVm::restore_state` so the dirty-tracked
+    /// writes land on top of `C0` and the resulting GED interrupts are not overwritten.
+    pub fn refresh_for_rollback(&mut self, mem: &GuestMemoryMmap) -> Result<(), ACPIDeviceError> {
+        if let Some(vmgenid) = self.vmgenid.as_mut() {
+            vmgenid.refresh_in_place(mem)?;
+        }
+        if let Some(vmclock) = self.vmclock.as_mut() {
+            while vmclock.interrupt_evt.read().is_ok() {}
+            vmclock.do_post_restore(mem)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

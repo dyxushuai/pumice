@@ -34,28 +34,28 @@ pub enum PersistError {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueueState {
     /// The maximal size in elements offered by the device
-    max_size: u16,
+    pub(crate) max_size: u16,
 
     /// The queue size in elements the driver selected
-    size: u16,
+    pub(crate) size: u16,
 
     /// Indicates if the queue is finished with configuration
-    ready: bool,
+    pub(crate) ready: bool,
 
     /// Guest physical address of the descriptor table
-    desc_table: u64,
+    pub(crate) desc_table: u64,
 
     /// Guest physical address of the available ring
-    avail_ring: u64,
+    pub(crate) avail_ring: u64,
 
     /// Guest physical address of the used ring
-    used_ring: u64,
+    pub(crate) used_ring: u64,
 
-    next_avail: Wrapping<u16>,
-    next_used: Wrapping<u16>,
+    pub(crate) next_avail: Wrapping<u16>,
+    pub(crate) next_used: Wrapping<u16>,
 
     /// The number of added used buffers since last guest kick
-    num_added: Wrapping<u16>,
+    pub(crate) num_added: Wrapping<u16>,
 }
 
 /// Auxiliary structure for restoring queues.
@@ -197,19 +197,37 @@ impl VirtioDeviceState {
             })
             .collect()
     }
+
+    /// Restores existing `queues` in place from this saved [`VirtioDeviceState`].
+    pub fn restore_queues_in_place(
+        &self,
+        mem: &GuestMemoryMmap,
+        queues: &mut [Queue],
+    ) -> Result<(), PersistError> {
+        if self.queues.len() != queues.len() {
+            return Err(PersistError::InvalidInput);
+        }
+        let uses_notif_suppression = (self.acked_features & (1u64 << VIRTIO_RING_F_EVENT_IDX)) != 0;
+        for (queue, queue_state) in queues.iter_mut().zip(self.queues.iter()) {
+            queue
+                .restore_in_place(mem, queue_state, self.activated, uses_notif_suppression)
+                .map_err(PersistError::QueueConstruction)?;
+        }
+        Ok(())
+    }
 }
 
 /// Transport information saved in snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MmioTransportState {
     // The register where feature bits are stored.
-    features_select: u32,
+    pub(crate) features_select: u32,
     // The register where features page is selected.
-    acked_features_select: u32,
-    queue_select: u32,
-    device_status: u32,
-    config_generation: u32,
-    interrupt_status: u32,
+    pub(crate) acked_features_select: u32,
+    pub(crate) queue_select: u32,
+    pub(crate) device_status: u32,
+    pub(crate) config_generation: u32,
+    pub(crate) interrupt_status: u32,
 }
 
 /// Auxiliary structure for initializing the transport when resuming from a snapshot.
@@ -552,5 +570,89 @@ mod tests {
     fn test_vsock_over_mmiotransport_persistence() {
         let (mmio_transport, interrupt, mem, vsock) = default_vsock();
         generic_mmiotransport_persistence_test(mmio_transport, interrupt, mem, vsock);
+    }
+
+    #[test]
+    fn test_mmio_transport_and_queue_in_place_reset() {
+        use crate::devices::virtio::queue::Queue;
+        use crate::devices::virtio::test_utils::VirtQueue;
+        use crate::vstate::bus::BusDevice;
+
+        let mem = default_mem();
+        let interrupt = Arc::new(IrqTrigger::new());
+        let entropy = Arc::new(Mutex::new(
+            crate::devices::virtio::rng::Entropy::new(crate::rate_limiter::RateLimiter::default())
+                .unwrap(),
+        ));
+        let mut transport =
+            MmioTransport::new(mem.clone(), interrupt.clone(), entropy.clone(), false);
+
+        // Configure a valid queue and activate the transport.
+        let vq = VirtQueue::new(GuestAddress(0x1000), &mem, 16);
+        let mut queue = vq.create_queue();
+        queue.initialize(&mem).unwrap();
+        queue.next_avail = Wrapping(3);
+        queue.next_used = Wrapping(2);
+        queue.num_added = Wrapping(1);
+
+        let saved_dev_state = VirtioDeviceState {
+            device_type: VirtioDeviceType::Rng,
+            avail_features: 1u64
+                << crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1,
+            acked_features: 1u64
+                << crate::devices::virtio::generated::virtio_config::VIRTIO_F_VERSION_1,
+            queues: vec![queue.save()],
+            activated: true,
+        };
+
+        // Write recognizable transport registers, then snapshot transport state.
+        transport.write(0, 0x14, &1u32.to_le_bytes()); // features_select = 1
+        transport.write(0, 0x24, &1u32.to_le_bytes()); // acked_features_select = 1
+        transport.write(0, 0x30, &0u32.to_le_bytes()); // queue_select = 0
+        transport.write(0, 0x70, &0x07u32.to_le_bytes()); // device_status = ACK|DRIVER|DRIVER_OK
+        let saved_transport_state = transport.save();
+
+        // Mutate transport registers, queue cursors, and trigger a pending IRQ.
+        transport.write(0, 0x14, &0u32.to_le_bytes());
+        transport.write(0, 0x24, &0u32.to_le_bytes());
+        transport.write(0, 0x30, &5u32.to_le_bytes());
+        transport.write(0, 0x70, &0x80u32.to_le_bytes()); // FAILED
+        interrupt.irq_evt.write(1).unwrap();
+        interrupt
+            .irq_status
+            .store(0x3, std::sync::atomic::Ordering::SeqCst);
+
+        queue.next_avail = Wrapping(99);
+        queue.next_used = Wrapping(88);
+        queue.num_added = Wrapping(7);
+        queue.config.ready = false;
+
+        // Reset both transport and queue in place.
+        transport.reset_to_state(&saved_transport_state);
+        let mut queues = vec![queue];
+        saved_dev_state
+            .restore_queues_in_place(&mem, &mut queues)
+            .unwrap();
+
+        assert_eq!(transport.save(), saved_transport_state);
+        // Stale pending IRQ eventfd was drained.
+        assert_eq!(
+            interrupt.irq_evt.read().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        // Queue state matches snapshot and is re-initialized.
+        assert!(queues[0].config.ready);
+        assert_eq!(queues[0].next_avail, Wrapping(3));
+        assert_eq!(queues[0].next_used, Wrapping(2));
+        assert_eq!(queues[0].num_added, Wrapping(1));
+        assert_eq!(queues[0].config.size, 16);
+
+        // Queue count mismatch is rejected cleanly.
+        let mut empty_queues: Vec<Queue> = Vec::new();
+        assert!(
+            saved_dev_state
+                .restore_queues_in_place(&mem, &mut empty_queues)
+                .is_err()
+        );
     }
 }

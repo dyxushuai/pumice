@@ -303,6 +303,14 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
+            // RestoreState cannot be performed on a running Vcpu.
+            Ok(VcpuEvent::RestoreState(..)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "restore state unavailable while running",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
@@ -370,6 +378,45 @@ impl Vcpu {
                             .send(VcpuResponse::Error(VcpuError::VcpuResponse(err)))
                             .expect("vcpu channel unexpectedly closed");
                     });
+
+                VcpuRunState::Paused
+            }
+            Ok(VcpuEvent::RestoreState(microvm_state, idx)) => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    match microvm_state.vcpu_states.get(idx) {
+                        Some(vcpu_state) => {
+                            match self.kvm_vcpu.restore_state_in_place(vcpu_state) {
+                                Ok(()) => {
+                                    self.response_sender
+                                        .send(VcpuResponse::RestoredState)
+                                        .expect("vcpu channel unexpectedly closed");
+                                }
+                                Err(err) => {
+                                    self.response_sender
+                                        .send(VcpuResponse::Error(VcpuError::VcpuResponse(err)))
+                                        .expect("vcpu channel unexpectedly closed");
+                                }
+                            }
+                        }
+                        None => {
+                            self.response_sender
+                                .send(VcpuResponse::NotAllowed(format!(
+                                    "missing saved vCPU state for index {idx}"
+                                )))
+                                .expect("vcpu channel unexpectedly closed");
+                        }
+                    }
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let _ = (microvm_state, idx);
+                    self.response_sender
+                        .send(VcpuResponse::NotAllowed(String::from(
+                            "in-place vCPU state restore is only supported on x86_64",
+                        )))
+                        .expect("vcpu channel unexpectedly closed");
+                }
 
                 VcpuRunState::Paused
             }
@@ -538,6 +585,8 @@ pub enum VcpuEvent {
     SaveState,
     /// Event to dump CPU configuration of a paused Vcpu.
     DumpCpuConfig,
+    /// Event to restore the state of a paused Vcpu in place (skipping CPUID setup).
+    RestoreState(Arc<crate::persist::MicrovmState>, usize),
 }
 
 /// List of responses that the Vcpu reports.
@@ -554,6 +603,8 @@ pub enum VcpuResponse {
     Resumed,
     /// Vcpu state is saved.
     SavedState(Box<VcpuState>),
+    /// Vcpu state was restored in place.
+    RestoredState,
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
 }
@@ -566,6 +617,7 @@ impl fmt::Debug for VcpuResponse {
             Resumed => write!(f, "VcpuResponse::Resumed"),
             Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
             SavedState(_) => write!(f, "VcpuResponse::SavedState"),
+            RestoredState => write!(f, "VcpuResponse::RestoredState"),
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
@@ -837,11 +889,11 @@ pub(crate) mod tests {
             use crate::VcpuResponse::*;
             // Guard match with no wildcard to make sure we catch new enum variants.
             match self {
-                Paused | Resumed | Exited(_) => (),
+                Paused | Resumed | RestoredState | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
             };
             match (self, other) {
-                (Paused, Paused) | (Resumed, Resumed) => true,
+                (Paused, Paused) | (Resumed, Resumed) | (RestoredState, RestoredState) => true,
                 (Exited(code), Exited(other_code)) => code == other_code,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))

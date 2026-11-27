@@ -7,6 +7,7 @@
 
 use std::num::Wrapping;
 use std::sync::atomic::{Ordering, fence};
+
 use vm_memory::GuestMemoryBackend;
 
 use crate::logger::error;
@@ -291,6 +292,37 @@ impl Queue {
     /// Resets both configuration and runtime state while preserving the maximum size.
     pub fn reset(&mut self) {
         *self = Self::new(self.config.max_size);
+    }
+
+    /// Restores queue configuration, ring cursors, and memory slices in place from a saved
+    /// [`crate::devices::virtio::persist::QueueState`].
+    pub fn restore_in_place(
+        &mut self,
+        mem: &crate::vstate::memory::GuestMemoryMmap,
+        state: &crate::devices::virtio::persist::QueueState,
+        is_activated: bool,
+        uses_notif_suppression: bool,
+    ) -> Result<(), QueueError> {
+        self.config = QueueConfig {
+            max_size: state.max_size,
+            size: state.size,
+            ready: state.ready,
+            desc_table_address: GuestAddress(state.desc_table),
+            avail_ring_address: GuestAddress(state.avail_ring),
+            used_ring_address: GuestAddress(state.used_ring),
+        };
+        self.desc_table = GuestMemorySlice::UNRESOLVED;
+        self.avail_ring = GuestMemorySlice::UNRESOLVED;
+        self.used_ring = GuestMemorySliceMut::UNRESOLVED;
+        self.next_avail = state.next_avail;
+        self.next_used = state.next_used;
+        self.uses_notif_suppression = uses_notif_suppression;
+        self.num_added = state.num_added;
+
+        if is_activated && self.config.ready {
+            self.initialize(mem)?;
+        }
+        Ok(())
     }
 
     fn desc_table_size(&self) -> usize {

@@ -29,6 +29,7 @@ use super::request::metrics::parse_put_metrics;
 use super::request::mmds::{parse_get_mmds, parse_patch_mmds, parse_put_mmds};
 use super::request::net::{parse_patch_net, parse_put_net};
 use super::request::pmem::{parse_patch_pmem, parse_put_pmem};
+use super::request::rollback::parse_put_vm_rollback;
 use super::request::snapshot::{parse_patch_vm_state, parse_put_snapshot};
 use super::request::version::parse_get_version;
 use super::request::vsock::parse_put_vsock;
@@ -124,6 +125,9 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Put, "entropy", Some(body)) => parse_put_entropy(body),
             (Method::Put, "hotplug", Some(body)) if path_tokens.next() == Some("memory") => {
                 parse_put_memory_hotplug(body)
+            }
+            (Method::Put, "vm", body) if path_tokens.next() == Some("rollback") => {
+                parse_put_vm_rollback(body)
             }
             (Method::Put, _, None) => method_to_error(Method::Put),
             (Method::Patch, "balloon", body) => parse_patch_balloon(body, path_tokens),
@@ -225,6 +229,7 @@ impl ParsedRequest {
                     &serde_json::json!({ "firecracker_version": version.as_str() }),
                 ),
                 VmmData::FullVmConfig(config) => Self::success_response_with_data(config),
+                VmmData::Rollback(result) => Self::success_response_with_data(result),
             },
             Err(vmm_action_error) => {
                 let mut response = match vmm_action_error {
@@ -641,6 +646,7 @@ pub mod tests {
                 VmmData::MachineConfiguration(cfg) => {
                     http_response(&serde_json::to_string(cfg).unwrap(), 200)
                 }
+                VmmData::Rollback(res) => http_response(&serde_json::to_string(res).unwrap(), 200),
                 VmmData::MmdsValue(value) => {
                     http_response(&serde_json::to_string(value).unwrap(), 200)
                 }
@@ -670,6 +676,11 @@ pub mod tests {
         verify_ok_response_with(VmmData::EnclaveConfiguration(EnclaveConfig::default()));
         verify_ok_response_with(VmmData::FullVmConfig(VmmConfig::default()));
         verify_ok_response_with(VmmData::MachineConfiguration(MachineConfig::default()));
+        verify_ok_response_with(VmmData::Rollback(vmm::persist::RollbackResult {
+            epoch_id: 1,
+            dirty_pages_discarded: 42,
+            rollback_us: 350,
+        }));
         verify_ok_response_with(VmmData::MmdsValue(serde_json::from_str("{}").unwrap()));
         verify_ok_response_with(VmmData::InstanceInformation(InstanceInfo::default()));
         verify_ok_response_with(VmmData::VmmVersion(String::default()));
@@ -1130,5 +1141,41 @@ pub mod tests {
         connection.try_read().unwrap();
         let req = connection.pop_parsed_request().unwrap();
         ParsedRequest::try_from(&req).unwrap();
+    }
+
+    #[test]
+    fn test_try_from_put_vm_rollback() {
+        let (mut sender, receiver) = UnixStream::pair().unwrap();
+        let mut connection = HttpConnection::new(receiver);
+
+        // Empty body succeeds.
+        sender
+            .write_all(http_request("PUT", "/vm/rollback", None).as_bytes())
+            .unwrap();
+        connection.try_read().unwrap();
+        let req = connection.pop_parsed_request().unwrap();
+        assert_eq!(
+            vmm_action_from_request(ParsedRequest::try_from(&req).unwrap()),
+            VmmAction::Rollback(vmm::persist::RollbackParams { epoch_id: None })
+        );
+
+        // JSON body with explicit epoch_id succeeds.
+        sender
+            .write_all(http_request("PUT", "/vm/rollback", Some(r#"{"epoch_id": 7}"#)).as_bytes())
+            .unwrap();
+        connection.try_read().unwrap();
+        let req = connection.pop_parsed_request().unwrap();
+        assert_eq!(
+            vmm_action_from_request(ParsedRequest::try_from(&req).unwrap()),
+            VmmAction::Rollback(vmm::persist::RollbackParams { epoch_id: Some(7) })
+        );
+
+        // Unsupported HTTP method fails.
+        sender
+            .write_all(http_request("GET", "/vm/rollback", None).as_bytes())
+            .unwrap();
+        connection.try_read().unwrap();
+        let req = connection.pop_parsed_request().unwrap();
+        ParsedRequest::try_from(&req).unwrap_err();
     }
 }

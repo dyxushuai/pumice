@@ -786,6 +786,71 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Used during in-place VM rollback to restore PIT2 state",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1081126560,
+                        "comment": "KVM_SET_PIT2"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place VM rollback to restore KVM clock state",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1076932219,
+                        "comment": "KVM_SET_CLOCK"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place VM rollback to restore PIC/IOAPIC irqchip state",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 2181607011,
+                        "comment": "KVM_SET_IRQCHIP"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during SMP in-place VM rollback to probe vCPU TSC offset attribute",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075359459,
+                        "comment": "KVM_HAS_DEVICE_ATTR"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during SMP in-place VM rollback to read vCPU 0 TSC offset",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1075359458,
+                        "comment": "KVM_GET_DEVICE_ATTR"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "args": [
                     {
                         "index": 1,
@@ -1923,6 +1988,123 @@
                         "op": "eq",
                         "val": 44717,
                         "comment": "KVM_KVMCLOCK_CTRL. We call this after pausing vCPUs to avoid soft lockups in the guest."
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074048665,
+                        "comment": "KVM_SET_MP_STATE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1083223682,
+                        "comment": "KVM_SET_REGS"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1094233732,
+                        "comment": "KVM_SET_SREGS"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback (covers set_xsave2)",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1342221989,
+                        "comment": "KVM_SET_XSAVE"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1099476647,
+                        "comment": "KVM_SET_XCRS"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1082175138,
+                        "comment": "KVM_SET_DEBUGREGS"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1140895375,
+                        "comment": "KVM_SET_LAPIC"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074310793,
+                        "comment": "KVM_SET_MSRS"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
+                "comment": "Used during in-place vCPU state restore on rollback",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1077980832,
+                        "comment": "KVM_SET_VCPU_EVENTS"
                     }
                 ]
             },

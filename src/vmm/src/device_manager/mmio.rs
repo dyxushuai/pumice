@@ -58,6 +58,37 @@ pub enum MmioError {
     AmlError(#[from] aml::AmlError),
 }
 
+/// Errors encountered while resetting MMIO VirtIO devices in place during rollback.
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum MmioRollbackError {
+    /// Device {device_type:?} (id={device_id}) does not support in-place rollback
+    UnsupportedDevice {
+        /// Type of the unsupported device.
+        device_type: VirtioDeviceType,
+        /// Identifier of the unsupported device.
+        device_id: String,
+    },
+    /// Saved snapshot state is missing MMIO device {device_type:?} (id={device_id})
+    MissingSavedState {
+        /// Type of the missing device.
+        device_type: VirtioDeviceType,
+        /// Identifier of the missing device.
+        device_id: String,
+    },
+    /// Failed to restore VirtIO queue state for device {device_id}: {source}
+    RestoreQueues {
+        /// Identifier of the device whose queues failed to restore.
+        device_id: String,
+        /// Underlying persistence error.
+        source: crate::devices::virtio::persist::PersistError,
+    },
+    /// Failed to downcast MMIO device {device_id} to expected concrete type
+    DowncastFailed {
+        /// Identifier of the device.
+        device_id: String,
+    },
+}
+
 /// This represents the size of the mmio device specified to the kernel through ACPI and as a
 /// command line option.
 /// It has to be larger than 0x100 (the offset where the configuration space starts from
@@ -347,6 +378,140 @@ impl MMIOVirtioDevices {
     #[cfg(target_arch = "x86_64")]
     pub(crate) fn append_aml_bytes(&self, dsdt_data: &mut Vec<u8>) -> Result<(), aml::AmlError> {
         dsdt_data.extend_from_slice(&self.dsdt_data);
+        Ok(())
+    }
+
+    /// Validates that every attached MMIO VirtIO device supports in-place rollback and has a
+    /// matching entry in `state`. Called before mutating VM state so rejections stay clean.
+    pub(crate) fn validate_rollback_devices(
+        &self,
+        state: &crate::device_manager::persist::DeviceStates<
+            crate::device_manager::persist::MMIODeviceState,
+        >,
+    ) -> Result<(), MmioRollbackError> {
+        for (device_type, device_id) in self.virtio_devices.keys() {
+            match device_type {
+                VirtioDeviceType::Pmem => {
+                    if !state
+                        .pmem_devices
+                        .iter()
+                        .any(|saved| saved.device_id == *device_id)
+                    {
+                        return Err(MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        });
+                    }
+                }
+                VirtioDeviceType::Rng => {
+                    if state.entropy_device.is_none() {
+                        return Err(MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        });
+                    }
+                }
+                _ => {
+                    return Err(MmioRollbackError::UnsupportedDevice {
+                        device_type: *device_type,
+                        device_id: device_id.clone(),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resets all attached MMIO VirtIO transports, queues, and eventfds in place to `state`.
+    pub(crate) fn reset_to_state(
+        &mut self,
+        mem: &crate::vstate::memory::GuestMemoryMmap,
+        state: &crate::device_manager::persist::DeviceStates<
+            crate::device_manager::persist::MMIODeviceState,
+        >,
+    ) -> Result<(), MmioRollbackError> {
+        use crate::devices::virtio::pmem::device::Pmem;
+        use crate::devices::virtio::rng::Entropy;
+        use crate::devices::virtio::transport::mmio::drain_eventfd;
+
+        for ((device_type, device_id), mmio_dev) in &self.virtio_devices {
+            let mut transport = mmio_dev.inner.lock().expect("Poisoned lock");
+            let device_arc = transport.device();
+
+            match device_type {
+                VirtioDeviceType::Pmem => {
+                    let saved = state
+                        .pmem_devices
+                        .iter()
+                        .find(|d| d.device_id == *device_id)
+                        .ok_or_else(|| MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        })?;
+                    transport.reset_to_state(&saved.transport_state.transport_state);
+                    drop(transport);
+
+                    let mut dev = device_arc.lock().expect("Poisoned lock");
+                    for q in 0..dev.num_queues() {
+                        if let Some(evt) = dev.queue_event(q) {
+                            drain_eventfd(evt);
+                        }
+                    }
+                    let pmem = dev.as_mut_any().downcast_mut::<Pmem>().ok_or_else(|| {
+                        MmioRollbackError::DowncastFailed {
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    pmem.acked_features = saved.device_state.virtio_state.acked_features;
+                    drain_eventfd(&pmem.activate_event);
+                    saved
+                        .device_state
+                        .virtio_state
+                        .restore_queues_in_place(mem, &mut pmem.queues)
+                        .map_err(|source| MmioRollbackError::RestoreQueues {
+                            device_id: device_id.clone(),
+                            source,
+                        })?;
+                }
+                VirtioDeviceType::Rng => {
+                    let saved = state.entropy_device.as_ref().ok_or_else(|| {
+                        MmioRollbackError::MissingSavedState {
+                            device_type: *device_type,
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    transport.reset_to_state(&saved.transport_state.transport_state);
+                    drop(transport);
+
+                    let mut dev = device_arc.lock().expect("Poisoned lock");
+                    for q in 0..dev.num_queues() {
+                        if let Some(evt) = dev.queue_event(q) {
+                            drain_eventfd(evt);
+                        }
+                    }
+                    let entropy = dev.as_mut_any().downcast_mut::<Entropy>().ok_or_else(|| {
+                        MmioRollbackError::DowncastFailed {
+                            device_id: device_id.clone(),
+                        }
+                    })?;
+                    entropy.set_acked_features(saved.device_state.virtio_state.acked_features);
+                    saved
+                        .device_state
+                        .virtio_state
+                        .restore_queues_in_place(mem, &mut entropy.queues)
+                        .map_err(|source| MmioRollbackError::RestoreQueues {
+                            device_id: device_id.clone(),
+                            source,
+                        })?;
+                }
+                _ => {
+                    return Err(MmioRollbackError::UnsupportedDevice {
+                        device_type: *device_type,
+                        device_id: device_id.clone(),
+                    });
+                }
+            }
+        }
         Ok(())
     }
 

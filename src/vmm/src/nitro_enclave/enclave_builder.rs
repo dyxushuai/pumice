@@ -16,11 +16,10 @@ use crate::devices::virtio::block::BlockError;
 use crate::devices::virtio::device::VirtioDevice;
 use crate::logger::{debug, info};
 use crate::nitro_enclave::cpu_accounting::AccountingThreads;
-use crate::nitro_enclave::eif;
 use crate::nitro_enclave::enclave_vm::{EnclaveVm, MAX_SUPPORTED_ENCLAVE_VCPUS};
-use crate::nitro_enclave::ne_ioctl;
 use crate::nitro_enclave::ne_ioctl::NitroEnclavesDevFd;
 use crate::nitro_enclave::serial_console::ConsoleReader;
+use crate::nitro_enclave::{eif, ne_ioctl};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::utils::mib_to_bytes;
@@ -66,7 +65,8 @@ pub enum EnclaveBuilderError {
         /// Maximum vCPUs supported by a Nitro Enclave VM.
         max: u16,
     },
-    /// Hypervisor does not support required matched flags: requested={requested:#06x}, supported={supported:#06x}, missing={missing:#06x}
+    /// Hypervisor does not support required matched flags: requested={requested:#06x},
+    /// supported={supported:#06x}, missing={missing:#06x}
     UnsupportedFlags {
         /// Matched flags requested by the enclave config.
         requested: u64,
@@ -371,8 +371,8 @@ pub fn build_and_boot_enclave(
     normalized_config.numa_nodes = Some(numa_nodes.clone());
     let mut enclave_vm = EnclaveVm::new(dev_fd, create_flags, normalized_config)?;
     info!(
-        "Enclave VM created: slot={:#x}, direct_mode={}, cpu_overcommit={}, \
-         cpu_accounting={}, create_flags=0x{:x}",
+        "Enclave VM created: slot={:#x}, direct_mode={}, cpu_overcommit={}, cpu_accounting={}, \
+         create_flags=0x{:x}",
         enclave_vm.slot_uid(),
         enclave_config.direct_mode,
         enclave_config.cpu_overcommit,
@@ -494,6 +494,9 @@ pub fn build_and_boot_enclave(
         vm: Vm::Enclave(enclave_vm),
         device_manager,
         can_create_diff_snapshots: true,
+        c0_baseline: None,
+        c0_clock_realtime: false,
+        rollback_epoch: 0,
     };
     let vmm = Arc::new(Mutex::new(vmm));
     // Enclave VMs are already running after the NE start ioctl — there is no
@@ -638,8 +641,8 @@ fn validate_numa_config(
         // constrains nothing.
         if idx != last && !node.mem_size_mib.is_multiple_of(SECTION_MIB) {
             return Err(err(format!(
-                "parent_numa {} mem_size_mib {} must be a multiple of {SECTION_MIB} MiB \
-                 (every node but the last)",
+                "parent_numa {} mem_size_mib {} must be a multiple of {SECTION_MIB} MiB (every \
+                 node but the last)",
                 node.parent_numa, node.mem_size_mib
             )));
         }

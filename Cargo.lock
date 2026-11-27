@@ -2620,6 +2620,7 @@ dependencies = [
  "memfd",
  "micro_http",
  "proptest",
+ "seccompiler",
  "serde",
  "serde_json",
  "slab",

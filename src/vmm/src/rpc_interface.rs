@@ -19,7 +19,10 @@ use crate::devices::virtio::device::VirtioDeviceId;
 use crate::devices::virtio::mem::VirtioMemStatus;
 use crate::logger::{LoggerConfig, info, warn, *};
 use crate::mmds::data_store::{self, Mmds, MmdsDatastoreError};
-use crate::persist::{CreateSnapshotError, RestoreFromSnapshotError, VmInfo};
+use crate::persist::{
+    CreateSnapshotError, RestoreFromSnapshotError, RollbackError, RollbackParams, RollbackResult,
+    VmInfo,
+};
 use crate::resources::VmmConfig;
 use crate::seccomp::BpfThreadMap;
 use crate::vmm_config::balloon::{
@@ -172,6 +175,8 @@ pub enum VmmAction {
     HotUnplugDevice(VirtioDeviceId, bool),
     /// Hot-unplug a passthrough device.
     HotUnplugPassthroughDevice(String, bool),
+    /// Roll back a snapshot-restored microVM in place to its cached `C0` baseline.
+    Rollback(RollbackParams),
 }
 
 /// Wrapper for all errors associated with VMM actions.
@@ -249,6 +254,8 @@ pub enum VmmActionError {
     DevicePassthroughConfig(#[from] DevicePassthroughConfigError),
     /// Incompatible device configuration: {0}
     IncompatibleDeviceConfiguration(#[from] ResourcesError),
+    /// Rollback error: {0}
+    Rollback(#[from] RollbackError),
 }
 
 /// The enum represents the response sent by the VMM in case of success. The response is either
@@ -266,6 +273,8 @@ pub enum VmmData {
     FullVmConfig(VmmConfig),
     /// The microVM configuration represented by `VmConfig`.
     MachineConfiguration(MachineConfig),
+    /// Result of an in-place microVM rollback.
+    Rollback(RollbackResult),
     /// Mmds contents.
     MmdsValue(serde_json::Value),
     /// The microVM instance information.
@@ -561,6 +570,7 @@ impl<'a> PrebootApiController<'a> {
             | StopFreePageHinting
             | HotUnplugDevice(..)
             | HotUnplugPassthroughDevice(..)
+            | Rollback(_)
             | SendCtrlAltDel => Err(VmmActionError::OperationNotSupportedPreBoot),
         }
     }
@@ -908,6 +918,13 @@ impl RuntimeApiController {
                 value,
             ),
             Resume => self.resume(),
+            Rollback(params) => self
+                .vmm
+                .lock()
+                .expect("Poisoned lock")
+                .rollback(&params)
+                .map(VmmData::Rollback)
+                .map_err(VmmActionError::Rollback),
             SendCtrlAltDel => self.send_ctrl_alt_del(),
             UpdateBalloon(balloon_update) => self
                 .vmm

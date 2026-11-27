@@ -391,6 +391,9 @@ pub fn build_microvm_for_boot(
         vm,
         device_manager,
         can_create_diff_snapshots: true,
+        c0_baseline: None,
+        c0_clock_realtime: false,
+        rollback_epoch: 0,
     };
     let vmm = Arc::new(Mutex::new(vmm));
 
@@ -605,7 +608,7 @@ pub fn build_microvm_from_snapshot(
     kvm_vm.restore_state(&microvm_state.vm_state, clock_realtime)?;
 
     // Restore the boot source config paths.
-    vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
+    vm_resources.boot_source.config = microvm_state.vm_info.boot_source.clone();
 
     let vm = Vm::Kvm(kvm_vm.clone());
 
@@ -627,6 +630,12 @@ pub fn build_microvm_from_snapshot(
     let mut device_manager =
         DeviceManager::restore(device_ctor_args, &microvm_state.device_states)?;
 
+    let c0_baseline = if kvm_vm.is_rollback_eligible() {
+        Some(Arc::new(microvm_state))
+    } else {
+        None
+    };
+
     let vmm = Vmm {
         instance_info: instance_info.clone(),
         machine_config: vm_resources.machine_config.clone(),
@@ -635,6 +644,9 @@ pub fn build_microvm_from_snapshot(
         vm,
         device_manager,
         can_create_diff_snapshots: true,
+        c0_baseline,
+        c0_clock_realtime: clock_realtime,
+        rollback_epoch: 0,
     };
 
     // Move vcpus to their own threads and start their state machine in the 'Paused' state.
@@ -1080,6 +1092,9 @@ pub(crate) mod tests {
             vm: Vm::Kvm(Arc::new(vm)),
             device_manager: default_device_manager(),
             can_create_diff_snapshots: true,
+            c0_baseline: None,
+            c0_clock_realtime: false,
+            rollback_epoch: 0,
         }
     }
 
@@ -1103,6 +1118,9 @@ pub(crate) mod tests {
             vm: Vm::Kvm(vm),
             device_manager,
             can_create_diff_snapshots: true,
+            c0_baseline: None,
+            c0_clock_realtime: false,
+            rollback_epoch: 0,
         }
     }
 

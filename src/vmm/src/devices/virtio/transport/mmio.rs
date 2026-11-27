@@ -95,6 +95,21 @@ impl MmioTransport {
         self.device.clone()
     }
 
+    /// Resets MMIO transport registers and interrupt status in place from a saved
+    /// [`crate::devices::virtio::persist::MmioTransportState`], draining any stale
+    /// pending notification on `interrupt.irq_evt`.
+    pub fn reset_to_state(&mut self, state: &crate::devices::virtio::persist::MmioTransportState) {
+        self.features_select = state.features_select;
+        self.acked_features_select = state.acked_features_select;
+        self.queue_select = state.queue_select;
+        self.device_status = state.device_status;
+        self.config_generation = state.config_generation;
+        self.interrupt
+            .irq_status
+            .store(state.interrupt_status, Ordering::SeqCst);
+        drain_eventfd(&self.interrupt.irq_evt);
+    }
+
     fn check_device_status(&self, set: u32, clr: u32) -> bool {
         self.device_status & (set | clr) == set
     }
@@ -398,6 +413,11 @@ impl From<VirtioInterruptType> for IrqType {
 pub struct IrqTrigger {
     pub(crate) irq_status: Arc<AtomicU32>,
     pub(crate) irq_evt: EventFd,
+}
+
+/// Drains any pending counter from a non-blocking [`EventFd`].
+pub(crate) fn drain_eventfd(fd: &EventFd) {
+    while fd.read().is_ok() {}
 }
 
 impl Default for IrqTrigger {

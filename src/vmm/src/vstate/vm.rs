@@ -359,6 +359,65 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Restores vCPU states in place across all paused vCPU threads.
+    pub fn restore_vcpu_states(
+        &self,
+        state: &Arc<crate::persist::MicrovmState>,
+    ) -> Result<(), crate::persist::RollbackError> {
+        use crate::persist::RollbackError;
+
+        let mut handles = self.vcpus_handles();
+        if handles.len() != state.vcpu_states.len() {
+            return Err(RollbackError::VcpuCountMismatch {
+                live: handles.len(),
+                saved: state.vcpu_states.len(),
+            });
+        }
+
+        for (idx, handle) in handles.iter_mut().enumerate() {
+            handle
+                .send_event(crate::VcpuEvent::RestoreState(Arc::clone(state), idx))
+                .map_err(RollbackError::SignalVcpu)?;
+        }
+
+        let vcpu_responses = handles
+            .iter()
+            .map(|handle| {
+                handle
+                    .response_receiver()
+                    .recv_timeout(crate::RECV_TIMEOUT_SEC)
+            })
+            .collect::<Result<Vec<crate::VcpuResponse>, _>>()
+            .map_err(|_| RollbackError::UnexpectedVcpuResponse)?;
+
+        for response in vcpu_responses {
+            match response {
+                crate::VcpuResponse::RestoredState => (),
+                crate::VcpuResponse::Error(err) => {
+                    return Err(RollbackError::RestoreVcpuState(err));
+                }
+                crate::VcpuResponse::NotAllowed(reason) => {
+                    return Err(RollbackError::VcpuNotAllowed(reason));
+                }
+                _ => return Err(RollbackError::UnexpectedVcpuResponse),
+            }
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        if handles.len() > 1 {
+            let fds: Vec<&kvm_ioctls::VcpuFd> = handles.iter().map(|h| &h.vcpu_fd).collect();
+            crate::arch::x86_64::vcpu::synchronize_vcpu_tsc_offsets(&fds);
+        }
+
+        Ok(())
+    }
+
+    /// Whether guest memory is eligible for in-place copy-on-write rollback
+    /// (`MAP_PRIVATE` file-backed mapping with dirty page tracking enabled).
+    pub fn is_rollback_eligible(&self) -> bool {
+        self.guest_memory().is_rollback_eligible()
+    }
+
     /// Saves vCPU states by requesting each vCPU thread to serialize its state.
     pub fn save_vcpu_states(
         &self,
@@ -1391,7 +1450,8 @@ pub(crate) mod tests {
             vector_ctl: 0x0, // un-masked
             ..configs[1].clone()
         };
-        // `update` and `register` will update the in-memory GSI config of its route (and only its route)
+        // `update` and `register` will update the in-memory GSI config of its route (and only its
+        // route)
         msix_group.update(0, &unmasked0, pci_sbdf).unwrap();
         msix_group.register(1, &unmasked1, pci_sbdf).unwrap();
         for i in 0..4 {

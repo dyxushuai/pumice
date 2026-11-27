@@ -71,6 +71,9 @@ itertools = "0.15.0"
 proptest = { version = "1.11.0", default-features = false, features = ["std"] }
 utils = { path = "../utils", features = ["test-utils"] }
 
+[target.'cfg(not(target_env = "musl"))'.dev-dependencies]
+seccompiler = { path = "../seccompiler" }
+
 [[bench]]
 name = "cpu_templates"
 harness = false

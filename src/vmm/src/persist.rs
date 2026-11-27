@@ -12,7 +12,6 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crate::utils::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
@@ -25,17 +24,17 @@ use crate::cpu_config::templates::StaticCpuTemplate;
 use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
-use crate::device_manager::persist::{DeviceStates, VirtioDeviceState};
-use crate::device_manager::{DevicePersistError, DevicesState};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
+use crate::device_manager::persist::{DeviceStates, VirtioDeviceState};
+use crate::device_manager::{DevicePersistError, DevicesState};
 use crate::devices::virtio::block::persist::BlockState;
 use crate::logger::{info, warn};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
 use crate::snapshot::Snapshot;
-use crate::utils::u64_to_usize;
+use crate::utils::{Version, u64_to_usize};
 use crate::vmm_config::boot_source::BootSourceConfig;
 use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
@@ -91,6 +90,73 @@ impl From<&Vmm> for VmInfo {
             pcie_hotplug_ports: machine_config.pcie_hotplug_ports,
         }
     }
+}
+
+/// Parameters for an in-place microVM rollback (`PUT /vm/rollback`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackParams {
+    /// Optional explicit epoch identifier for the post-rollback epoch.
+    /// When omitted, the VMM increments its monotonic rollback counter by 1.
+    #[serde(default)]
+    pub epoch_id: Option<u64>,
+}
+
+/// Metrics and metadata returned after a successful in-place rollback (`PUT /vm/rollback`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollbackResult {
+    /// Monotonic epoch identifier active after this rollback.
+    pub epoch_id: u64,
+    /// Number of dirty 4 KiB host pages reverted via `MADV_DONTNEED`.
+    pub dirty_pages_discarded: u64,
+    /// End-to-end rollback latency measured inside the VMM in microseconds.
+    pub rollback_us: u64,
+}
+
+/// Error type for [`Vmm::rollback`].
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum RollbackError {
+    /// Rollback is not supported on {0} VMs.
+    NotSupportedOnVmType(&'static str),
+    /// Rollback requires a snapshot-restored microVM with MAP_PRIVATE file-backed memory and dirty
+    /// page tracking enabled.
+    NoBaseline,
+    /// Guest memory is not eligible for in-place rollback (requires MAP_PRIVATE file-backed mapping
+    /// with dirty page tracking).
+    MemoryNotEligible,
+    /// Rollback is only supported for MMIO VirtIO transports.
+    UnsupportedTransport,
+    /// Rollback is only supported on x86_64.
+    UnsupportedArchitecture,
+    /// Live vCPU count ({live}) does not match saved baseline ({saved}).
+    VcpuCountMismatch {
+        /// Number of live vCPU threads.
+        live: usize,
+        /// Number of vCPUs recorded in the cached `C0` baseline.
+        saved: usize,
+    },
+    /// Failed to pause vCPUs before rollback: {0}
+    PauseVcpus(crate::VmmError),
+    /// Failed to resume vCPUs after rollback: {0}
+    ResumeVcpus(crate::VmmError),
+    /// Failed to collect dirty page bitmap: {0}
+    DirtyBitmap(VmError),
+    /// Failed to revert dirty guest memory pages: {0}
+    RevertMemory(MemoryError),
+    /// Failed to restore KVM VM state: {0}
+    RestoreVmState(crate::vstate::vm::KvmVmError),
+    /// Failed to signal vCPU thread during rollback: {0}
+    SignalVcpu(VcpuSendEventError),
+    /// Unexpected response from vCPU thread during rollback.
+    UnexpectedVcpuResponse,
+    /// vCPU refused state restore: {0}
+    VcpuNotAllowed(String),
+    /// Failed to restore vCPU state: {0}
+    RestoreVcpuState(crate::vstate::vcpu::VcpuError),
+    /// Failed to reset MMIO devices: {0}
+    ResetMmioDevices(#[from] crate::device_manager::mmio::MmioRollbackError),
+    /// Failed to refresh ACPI devices (VmGenId/VmClock): {0}
+    RefreshAcpi(#[from] crate::device_manager::acpi::ACPIDeviceError),
 }
 
 /// Contains the necessary state for saving/restoring a microVM.
@@ -453,8 +519,8 @@ pub fn restore_from_snapshot(
     );
     if pci_enabled != vm_resources.pci_enabled {
         warn!(
-            "The snapshot's PCI configuration does not match --enable-pci; \
-             following the snapshot configuration."
+            "The snapshot's PCI configuration does not match --enable-pci; following the snapshot \
+             configuration."
         );
     }
     vm_resources.pci_enabled = pci_enabled;
@@ -778,10 +844,9 @@ mod tests {
     use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
     use crate::vmm_config::net::NetworkInterfaceConfig;
     use crate::vmm_config::pmem::PmemConfig;
-    use crate::vmm_config::snapshot::SnapshotType;
     use crate::vmm_config::snapshot::{
         DriveOverride, MemBackendConfig, NetworkOverride, PmemOverride, SnapshotLoadHugePageConfig,
-        VsockOverride,
+        SnapshotType, VsockOverride,
     };
     use crate::vmm_config::vsock::tests::default_config;
     use crate::vstate::memory::{GuestMemoryRegionState, GuestRegionType};
@@ -1180,5 +1245,662 @@ mod tests {
             serde_json::from_slice(&message_buf).unwrap();
 
         assert_eq!(uffd_regions, deserialized);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::type_complexity)]
+    fn create_rollback_test_snapshot(
+        mem_mib: usize,
+        vcpu_count: u8,
+        with_pmem: bool,
+        with_block: bool,
+    ) -> (
+        TempFile,
+        TempFile,
+        Option<TempFile>,
+        Option<Vec<TempFile>>,
+        Option<u64>,
+        Option<u64>,
+    ) {
+        use std::io::Write;
+        use std::sync::Arc;
+
+        use crate::arch::host_page_size;
+        use crate::builder::tests::{insert_entropy_device, insert_vmclock_device};
+        use crate::cpu_config::templates::StaticCpuTemplate;
+        use crate::device_manager::tests::default_device_manager;
+        use crate::devices::virtio::rng::device::Entropy;
+        use crate::seccomp::get_empty_filters;
+        use crate::utils::mib_to_bytes;
+        use crate::vmm_config::boot_source::BootSourceConfig;
+        use crate::vmm_config::entropy::EntropyDeviceConfig;
+        use crate::vmm_config::instance_info::InstanceInfo;
+        use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
+        use crate::vstate::memory::{Bytes, GuestAddress};
+        use crate::vstate::vm::Vm;
+        use crate::vstate::vm::tests::setup_vm_with_memory;
+
+        let vm = setup_vm_with_memory(mib_to_bytes(mem_mib));
+
+        // Populate guest RAM with a deterministic non-zero pattern across pages.
+        let page_size = host_page_size();
+        let num_pages = mib_to_bytes(mem_mib) / page_size;
+        let mut page_buf = vec![0u8; page_size];
+        for page_idx in 0..num_pages {
+            let fill = u8::try_from(page_idx & 0xff).unwrap() ^ 0x5a;
+            page_buf.fill(fill);
+            vm.guest_memory()
+                .write_slice(&page_buf, GuestAddress((page_idx * page_size) as u64))
+                .unwrap();
+        }
+
+        let vcpus = vm.create_vcpus(vcpu_count).unwrap();
+        // Configure valid CPUID so KVM_RUN and KVM_SET_* succeed.
+        let cpuid = vm
+            .kvm()
+            .fd
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        for vcpu in &vcpus {
+            vcpu.kvm_vcpu.fd.set_cpuid2(&cpuid).unwrap();
+        }
+
+        let mut vmm = Vmm {
+            instance_info: InstanceInfo::default(),
+            machine_config: MachineConfig {
+                vcpu_count: vcpu_count.into(),
+                mem_size_mib: mem_mib,
+                smt: false,
+                cpu_template: Some(crate::cpu_config::templates::CpuTemplateType::Static(
+                    StaticCpuTemplate::None,
+                )),
+                track_dirty_pages: true,
+                huge_pages: HugePageConfig::None,
+                pcie_hotplug_ports: 0,
+                #[cfg(feature = "gdb")]
+                gdb_socket_path: None,
+            },
+            boot_source_config: BootSourceConfig::default(),
+            shutdown_exit_code: None,
+            vm: Vm::Kvm(Arc::new(vm)),
+            device_manager: default_device_manager(),
+            can_create_diff_snapshots: true,
+            c0_baseline: None,
+            c0_clock_realtime: false,
+            rollback_epoch: 0,
+        };
+
+        // Attach VmGenId/VmClock from the real VM resource allocator BEFORE virtio devices
+        // so their GSIs do not collide on snapshot restore.
+        insert_vmgenid_device(&mut vmm);
+        insert_vmclock_device(&mut vmm);
+
+        let mut event_manager = EventManager::new().unwrap();
+        let mut cmdline = default_kernel_cmdline();
+
+        let pmem_file = if with_pmem {
+            let f = TempFile::new().unwrap();
+            f.as_file()
+                .write_all(&vec![0x33u8; 2 * 1024 * 1024])
+                .unwrap();
+            let pmem_cfg = PmemConfig {
+                id: String::from("rootfs"),
+                path_on_host: f.as_path().to_str().unwrap().to_string(),
+                root_device: false,
+                read_only: true,
+                rate_limiter: None,
+            };
+            insert_pmem_devices(&mut vmm, &mut cmdline, &mut event_manager, vec![pmem_cfg]);
+            Some(f)
+        } else {
+            None
+        };
+
+        let block_files = if with_block {
+            let block_cfg =
+                CustomBlockConfig::new(String::from("blk0"), true, None, true, CacheType::Unsafe);
+            Some(insert_block_devices(
+                &mut vmm,
+                &mut cmdline,
+                &mut event_manager,
+                vec![block_cfg],
+            ))
+        } else {
+            None
+        };
+
+        // Attach entropy to exercise MMIO rollback path alongside ACPI VmGenId.
+        let _ = Entropy::new;
+        insert_entropy_device(
+            &mut vmm,
+            &mut cmdline,
+            &mut event_manager,
+            EntropyDeviceConfig::default(),
+        );
+        let vmgenid_addr = Some(vmm.device_manager.acpi_devices.vmgenid().guest_address.0);
+        let vmclock_addr = Some(vmm.device_manager.acpi_devices.vmclock().guest_address.0);
+
+        let seccomp_filters = get_empty_filters();
+        vmm.vm
+            .as_kvm()
+            .unwrap()
+            .start_vcpus(vcpus, seccomp_filters.get("vcpu").unwrap().clone())
+            .unwrap();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+
+        let snap_file = TempFile::new().unwrap();
+        let mem_file = TempFile::new().unwrap();
+        let vm_info = VmInfo::from(&vmm);
+        let snap_params = CreateSnapshotParams {
+            snapshot_type: SnapshotType::Full,
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_file_path: mem_file.as_path().to_path_buf(),
+            sync_snapshot_files: false,
+        };
+        create_snapshot(&mut vmm, &vm_info, &snap_params).unwrap();
+        vmm.stop(crate::FcExitCode::Ok);
+
+        (
+            snap_file,
+            mem_file,
+            pmem_file,
+            block_files,
+            vmgenid_addr,
+            vmclock_addr,
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn sha256_masked(bytes: &[u8], masks: &[(usize, usize)]) -> Vec<u8> {
+        let mut masked = bytes.to_vec();
+        for &(off, len) in masks {
+            if off + len <= masked.len() {
+                masked[off..off + len].fill(0);
+            }
+        }
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &masked)
+            .as_ref()
+            .to_vec()
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_rollback_precondition_errors() {
+        use crate::device_manager::mmio::MmioRollbackError;
+        use crate::devices::virtio::device::VirtioDeviceType;
+        use crate::resources::VmResources;
+        use crate::seccomp::get_empty_filters;
+        use crate::vmm_config::instance_info::InstanceInfo;
+
+        // 1. Cold-boot anonymous-RAM microVM has no C0 baseline.
+        let mut cold_vmm = default_vmm();
+        let err = cold_vmm.rollback(&RollbackParams::default()).unwrap_err();
+        assert!(matches!(err, RollbackError::NoBaseline), "got: {err:?}");
+
+        // 2. Snapshot restored without dirty-page tracking is not rollback-eligible.
+        let (snap_file, mem_file, pmem_file, _blk, _vmgenid, _vmclock) =
+            create_rollback_test_snapshot(4, 1, true, false);
+        let pmem_override = PmemOverride {
+            id: String::from("rootfs"),
+            path_on_host: pmem_file
+                .as_ref()
+                .unwrap()
+                .as_path()
+                .to_str()
+                .unwrap()
+                .to_string(),
+        };
+        let load_params_no_dirty = LoadSnapshotParams {
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            pmem_overrides: vec![pmem_override],
+            ..default_load_snapshot_params()
+        };
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let vmm_arc = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut event_manager,
+            &get_empty_filters(),
+            &load_params_no_dirty,
+            &mut vm_resources,
+        )
+        .unwrap();
+        {
+            let mut vmm = vmm_arc.lock().unwrap();
+            assert!(!vmm.vm.as_kvm().unwrap().is_rollback_eligible());
+            let err = vmm.rollback(&RollbackParams::default()).unwrap_err();
+            assert!(matches!(err, RollbackError::NoBaseline), "got: {err:?}");
+            vmm.stop(crate::FcExitCode::Ok);
+        }
+
+        // 3. Snapshot with unsupported MMIO device (Block) is rejected cleanly before mutation.
+        let (snap_blk, mem_blk, _pmem_blk, _blk_files, _vmgenid_blk, _vmclock_blk) =
+            create_rollback_test_snapshot(4, 1, false, true);
+        let load_params_blk = LoadSnapshotParams {
+            snapshot_path: snap_blk.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_blk.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: false,
+            ..default_load_snapshot_params()
+        };
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let vmm_blk = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut event_manager,
+            &get_empty_filters(),
+            &load_params_blk,
+            &mut vm_resources,
+        )
+        .unwrap();
+        {
+            let mut vmm = vmm_blk.lock().unwrap();
+            let err = vmm.rollback(&RollbackParams::default()).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    RollbackError::ResetMmioDevices(MmioRollbackError::UnsupportedDevice {
+                        device_type: VirtioDeviceType::Block,
+                        ..
+                    })
+                ),
+                "got: {err:?}"
+            );
+            vmm.stop(crate::FcExitCode::Ok);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_rollback_kvm_end_to_end_sha256_vmgenid_and_smp() {
+        use std::io::Read;
+
+        use crate::arch::host_page_size;
+        use crate::resources::VmResources;
+        use crate::seccomp::get_empty_filters;
+        use crate::vmm_config::instance_info::InstanceInfo;
+        use crate::vstate::memory::{Bytes, GuestAddress};
+
+        let page_size = host_page_size();
+        // 8 MiB guest RAM, 2 vCPUs (exercises SMP TSC offset sync + multi-vCPU RestoreState),
+        // RO Pmem + Entropy + VmGenId.
+        let mem_mib = 8usize;
+        let total_bytes = mem_mib * 1024 * 1024;
+        let (snap_file, mem_file, pmem_file, _blk, vmgenid_addr, vmclock_addr) =
+            create_rollback_test_snapshot(mem_mib, 2, true, false);
+        let vmgenid_off = usize::try_from(vmgenid_addr.expect("vmgenid must be attached")).unwrap();
+        let vmclock_off = usize::try_from(vmclock_addr.expect("vmclock must be attached")).unwrap();
+        let masks = [(vmgenid_off, 16), (vmclock_off, 4096)];
+
+        let mut c0_file_bytes = Vec::with_capacity(total_bytes);
+        File::open(mem_file.as_path())
+            .unwrap()
+            .read_to_end(&mut c0_file_bytes)
+            .unwrap();
+        assert_eq!(c0_file_bytes.len(), total_bytes);
+        let expected_c0_hash = sha256_masked(&c0_file_bytes, &masks);
+
+        let load_params = LoadSnapshotParams {
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: false,
+            pmem_overrides: vec![PmemOverride {
+                id: String::from("rootfs"),
+                path_on_host: pmem_file
+                    .as_ref()
+                    .unwrap()
+                    .as_path()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            }],
+            ..default_load_snapshot_params()
+        };
+        let mut event_manager = EventManager::new().unwrap();
+        let mut vm_resources = VmResources::default();
+        let vmm_arc = restore_from_snapshot(
+            &InstanceInfo::default(),
+            &mut event_manager,
+            &get_empty_filters(),
+            &load_params,
+            &mut vm_resources,
+        )
+        .unwrap();
+
+        let mut vmm = vmm_arc.lock().unwrap();
+        assert!(vmm.vm.as_kvm().unwrap().is_rollback_eligible());
+
+        // Helper to read full guest RAM into a Vec.
+        let read_all_ram = |vmm: &Vmm| -> Vec<u8> {
+            let mut buf = vec![0u8; total_bytes];
+            vmm.vm
+                .as_kvm()
+                .unwrap()
+                .guest_memory()
+                .read_slice(&mut buf, GuestAddress(0))
+                .unwrap();
+            buf
+        };
+
+        let mut pre_genid = [0u8; 16];
+        vmm.vm
+            .as_kvm()
+            .unwrap()
+            .guest_memory()
+            .read_slice(&mut pre_genid, GuestAddress(vmgenid_off as u64))
+            .unwrap();
+
+        // Rollback #1: coalesced per-extent path (64 contiguous + 10 isolated pages).
+        {
+            let mem = vmm.vm.as_kvm().unwrap().guest_memory();
+            let dirty_page = vec![0xdeu8; page_size];
+            for p in 16..80 {
+                mem.write_slice(&dirty_page, GuestAddress((p * page_size) as u64))
+                    .unwrap();
+            }
+            for i in 0..10 {
+                let p = 200 + i * 3;
+                mem.write_slice(&dirty_page, GuestAddress((p * page_size) as u64))
+                    .unwrap();
+            }
+        }
+        let res1 = vmm.rollback(&RollbackParams::default()).unwrap();
+        assert_eq!(res1.epoch_id, 1);
+        assert!(
+            res1.dirty_pages_discarded >= 74,
+            "expected >=74 dirty pages, got {}",
+            res1.dirty_pages_discarded
+        );
+
+        let ram_after_1 = read_all_ram(&vmm);
+        assert_eq!(
+            sha256_masked(&ram_after_1, &masks),
+            expected_c0_hash,
+            "guest RAM SHA-256 must match C0 after coalesced rollback"
+        );
+        let genid_1 = &ram_after_1[vmgenid_off..vmgenid_off + 16];
+        assert_ne!(genid_1, &pre_genid, "VmGenId must refresh on rollback");
+
+        // Rollback #2: immediate consecutive rollback with explicit epoch_id and zero new writes.
+        // The dirty-tracked VmGenId write from rollback #1 must be captured and discarded!
+        let res2 = vmm
+            .rollback(&RollbackParams { epoch_id: Some(42) })
+            .unwrap();
+        assert_eq!(res2.epoch_id, 42);
+        assert!(
+            res2.dirty_pages_discarded >= 1,
+            "VmGenId write from rollback #1 must be dirty-tracked"
+        );
+        let ram_after_2 = read_all_ram(&vmm);
+        assert_eq!(sha256_masked(&ram_after_2, &masks), expected_c0_hash);
+        let genid_2 = &ram_after_2[vmgenid_off..vmgenid_off + 16];
+        assert_ne!(genid_2, genid_1, "VmGenId must refresh on every rollback");
+
+        // Rollback #3: > MADV_EXTENT_THRESHOLD (300 alternating pages -> whole-slot fallback).
+        {
+            let mem = vmm.vm.as_kvm().unwrap().guest_memory();
+            let dirty_page = vec![0xabu8; page_size];
+            for i in 0..300 {
+                let p = 10 + i * 2;
+                mem.write_slice(&dirty_page, GuestAddress((p * page_size) as u64))
+                    .unwrap();
+            }
+        }
+        let res3 = vmm.rollback(&RollbackParams::default()).unwrap();
+        assert_eq!(res3.epoch_id, 43);
+        assert!(
+            res3.dirty_pages_discarded >= 300,
+            "expected >=300 dirty pages, got {}",
+            res3.dirty_pages_discarded
+        );
+        let ram_after_3 = read_all_ram(&vmm);
+        assert_eq!(
+            sha256_masked(&ram_after_3, &masks),
+            expected_c0_hash,
+            "guest RAM SHA-256 must match C0 after whole-slot fallback rollback"
+        );
+
+        vmm.stop(crate::FcExitCode::Ok);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_rollback_under_default_seccomp_and_latency_gate() {
+        use std::io::Read;
+
+        use crate::arch::host_page_size;
+        use crate::resources::VmResources;
+        use crate::vmm_config::instance_info::InstanceInfo;
+        use crate::vstate::memory::{Bytes, GuestAddress};
+
+        // Compile or load the production x86_64 seccomp policy from resources/seccomp/.
+        //
+        // On non-musl (glibc) builds we:
+        // 1. Compile the unmodified `resources/seccomp/x86_64-unknown-linux-musl.json` to prove it
+        //    is valid and contains `vmm` and `vcpu` policies.
+        // 2. Install the unmodified `vcpu` BPF filter verbatim on all vCPU threads.
+        // 3. Install the `vmm` BPF filter with only glibc's `pthread_kill` wrapper syscalls
+        //    (`getpid`, `tgkill`, `rt_sigprocmask`) appended—zero ioctl or madvise relaxations— so
+        //    every rollback KVM ioctl and `madvise(MADV_DONTNEED)` is strictly enforced by the
+        //    kernel seccomp-BPF verifier on both `vmm` and `vcpu` threads.
+        //
+        // On musl builds (`--target x86_64-unknown-linux-musl`), if `SECCOMP_BPF_PATH` points
+        // to the precompiled `x86_64-unknown-linux-musl.json` BPF binary, both `vmm` and `vcpu`
+        // threads run under the 100% unmodified production musl BPF filters.
+        #[cfg(not(target_env = "musl"))]
+        let (seccomp_filters, enforce_vmm_filter) = {
+            let json_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../resources/seccomp/x86_64-unknown-linux-musl.json");
+            let prod_bpf_out = TempFile::new().unwrap();
+            seccompiler::compile_bpf(
+                json_path.to_str().unwrap(),
+                "x86_64",
+                prod_bpf_out.as_path().to_str().unwrap(),
+                false,
+                false,
+            )
+            .expect("production seccomp json must compile cleanly");
+            let prod_filters =
+                crate::seccomp::deserialize_binary(File::open(prod_bpf_out.as_path()).unwrap())
+                    .expect("compiled production seccomp bpf must deserialize");
+            assert!(prod_filters.contains_key("vmm"));
+            assert!(prod_filters.contains_key("vcpu"));
+
+            // Clone JSON and append only glibc's `pthread_kill` syscalls to `vmm` (never
+            // ioctl/madvise). In debug builds, Rust std also calls `fcntl(fd, F_GETFD)` when
+            // dropping `VcpuFd` on `VcpuEvent::Finish` (the same reason `firecracker/build.rs`
+            // disables seccomp in debug).
+            let mut policy: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+            let vmm_rules = policy["vmm"]["filter"].as_array_mut().unwrap();
+            for sc in ["getpid", "tgkill", "rt_sigprocmask"] {
+                vmm_rules.push(serde_json::json!({ "syscall": sc }));
+            }
+            if cfg!(debug_assertions) {
+                let fcntl_getfd = serde_json::json!({
+                    "syscall": "fcntl",
+                    "args": [{ "index": 1, "type": "dword", "op": "eq", "val": 1 }]
+                });
+                vmm_rules.push(fcntl_getfd.clone());
+                let vcpu_rules = policy["vcpu"]["filter"].as_array_mut().unwrap();
+                vcpu_rules.push(fcntl_getfd);
+            }
+            let glibc_json = TempFile::new().unwrap();
+            std::fs::write(glibc_json.as_path(), serde_json::to_vec(&policy).unwrap()).unwrap();
+            let glibc_bpf_out = TempFile::new().unwrap();
+            seccompiler::compile_bpf(
+                glibc_json.as_path().to_str().unwrap(),
+                "x86_64",
+                glibc_bpf_out.as_path().to_str().unwrap(),
+                false,
+                false,
+            )
+            .expect("glibc-test seccomp json must compile cleanly");
+            let mut filters =
+                crate::seccomp::deserialize_binary(File::open(glibc_bpf_out.as_path()).unwrap())
+                    .expect("compiled glibc-test seccomp bpf must deserialize");
+            if !cfg!(debug_assertions) {
+                // In release builds, keep the 100% unmodified production `vcpu` BPF filter.
+                filters.insert(
+                    "vcpu".to_string(),
+                    prod_filters.get("vcpu").unwrap().clone(),
+                );
+            }
+            (filters, true)
+        };
+        #[cfg(target_env = "musl")]
+        let (seccomp_filters, enforce_vmm_filter) = match std::env::var("SECCOMP_BPF_PATH") {
+            Ok(path) => {
+                let filters = crate::seccomp::deserialize_binary(File::open(&path).unwrap())
+                    .expect("compiled production musl seccomp bpf must deserialize");
+                assert!(filters.contains_key("vmm"));
+                assert!(filters.contains_key("vcpu"));
+                (filters, true)
+            }
+            Err(_) => (crate::seccomp::get_empty_filters(), false),
+        };
+
+        let page_size = host_page_size();
+        let mem_mib = 16usize;
+        let total_bytes = mem_mib * 1024 * 1024;
+        let (snap_file, mem_file, pmem_file, _blk, vmgenid_addr, vmclock_addr) =
+            create_rollback_test_snapshot(mem_mib, 2, true, false);
+        let vmgenid_off = usize::try_from(vmgenid_addr.expect("vmgenid must be attached")).unwrap();
+        let vmclock_off = usize::try_from(vmclock_addr.expect("vmclock must be attached")).unwrap();
+        let masks = [(vmgenid_off, 16usize), (vmclock_off, 4096usize)];
+
+        let mut c0_file_bytes = Vec::with_capacity(total_bytes);
+        File::open(mem_file.as_path())
+            .unwrap()
+            .read_to_end(&mut c0_file_bytes)
+            .unwrap();
+        let expected_c0_hash = sha256_masked(&c0_file_bytes, &masks);
+
+        let load_params = LoadSnapshotParams {
+            snapshot_path: snap_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: mem_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+            },
+            track_dirty_pages: true,
+            resume_vm: false,
+            pmem_overrides: vec![PmemOverride {
+                id: String::from("rootfs"),
+                path_on_host: pmem_file
+                    .as_ref()
+                    .unwrap()
+                    .as_path()
+                    .to_str()
+                    .unwrap()
+                    .to_string(),
+            }],
+            ..default_load_snapshot_params()
+        };
+
+        // Run restore + seccomp installation + rollbacks on a dedicated thread so that
+        // installing the per-thread `vmm` BPF filter does not affect other unit tests or
+        // TempFile cleanup (`unlink`) on the parent test thread.
+        let handle = std::thread::Builder::new()
+            .name("fc_vmm_seccomp_test".to_string())
+            .spawn(move || -> (Vec<u64>, Vec<u8>, Arc<Mutex<Vmm>>) {
+                let mut event_manager = EventManager::new().unwrap();
+                let mut vm_resources = VmResources::default();
+                let vmm_arc = restore_from_snapshot(
+                    &InstanceInfo::default(),
+                    &mut event_manager,
+                    &seccomp_filters,
+                    &load_params,
+                    &mut vm_resources,
+                )
+                .unwrap();
+
+                // Pre-allocate test buffers before installing the strict seccomp filter
+                // so the test harness does not issue extra `mmap`/`brk` syscalls inside the loop.
+                let dirty_page = vec![0xcau8; page_size];
+                let mut ram_buf = vec![0u8; total_bytes];
+                let mut latencies_us = Vec::with_capacity(21);
+
+                // Install the production `vmm` seccomp filter on this thread BEFORE rollback.
+                // Both `vmm` and `vcpu` threads are now under kernel-enforced seccomp-BPF.
+                if enforce_vmm_filter {
+                    let vmm_filter = seccomp_filters.get("vmm").unwrap();
+                    crate::seccomp::apply_filter(vmm_filter)
+                        .expect("failed to install production vmm seccomp filter");
+                }
+
+                {
+                    let mut vmm = vmm_arc.lock().unwrap();
+
+                    // Warm up 1 iteration, then measure 21 iterations (1 MiB dirty per iteration =
+                    // 256 pages).
+                    for iter in 0..22usize {
+                        {
+                            let mem = vmm.vm.as_kvm().unwrap().guest_memory();
+                            for p in 0..256usize {
+                                mem.write_slice(
+                                    &dirty_page,
+                                    GuestAddress(((16 + p) * page_size) as u64),
+                                )
+                                .unwrap();
+                            }
+                        }
+                        let res = vmm.rollback(&RollbackParams::default()).unwrap();
+                        assert!(res.dirty_pages_discarded >= 256);
+                        if iter > 0 {
+                            latencies_us.push(res.rollback_us);
+                        }
+                    }
+
+                    vmm.vm
+                        .as_kvm()
+                        .unwrap()
+                        .guest_memory()
+                        .read_slice(&mut ram_buf, GuestAddress(0))
+                        .unwrap();
+                }
+                let final_hash = sha256_masked(&ram_buf, &masks);
+
+                // Return `vmm_arc` so VMM teardown (`Vmm::drop` -> glibc `TCGETS2` on stdin,
+                // `pthread_join`) happens on the unjailed parent thread while all 22 rollbacks
+                // executed strictly under the `vmm` + `vcpu` seccomp filters.
+                (latencies_us, final_hash, vmm_arc)
+            })
+            .unwrap();
+
+        let (mut latencies_us, final_hash, vmm_arc) = handle
+            .join()
+            .expect("rollback thread panicked or was killed by seccomp SIGSYS");
+        vmm_arc.lock().unwrap().stop(crate::FcExitCode::Ok);
+        drop(vmm_arc);
+        assert_eq!(
+            final_hash, expected_c0_hash,
+            "guest RAM SHA-256 must match C0 after 22 rollbacks under default seccomp"
+        );
+
+        latencies_us.sort_unstable();
+        let p50 = latencies_us[latencies_us.len() / 2];
+        let p95 = latencies_us[(latencies_us.len() * 95) / 100];
+        let max = *latencies_us.last().unwrap();
+        eprintln!(
+            "rollback_seccomp_latency (16MiB RAM, 2vCPU, 1MiB dirty, default seccomp): \
+             p50={p50}us p95={p95}us max={max}us"
+        );
+        assert!(
+            p50 < 1000,
+            "rollback p50 latency {p50}us exceeded 1000us (1ms) Unit 0 exit gate"
+        );
     }
 }

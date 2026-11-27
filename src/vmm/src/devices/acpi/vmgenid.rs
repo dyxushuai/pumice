@@ -120,6 +120,25 @@ impl VmGenId {
 
         Ok(())
     }
+
+    /// Refreshes the generation ID in place for an in-place rollback:
+    /// generates a fresh 128-bit ID, drains any stale notification, writes the new ID
+    /// through the dirty-tracked [`GuestMemoryMmap`] path, and raises the ACPI GED IRQ.
+    pub fn refresh_in_place(&mut self, mem: &GuestMemoryMmap) -> Result<(), VmGenIdError> {
+        let mut new_gen_id = Self::make_genid();
+        if new_gen_id == self.gen_id {
+            new_gen_id = Self::make_genid();
+        }
+        self.gen_id = new_gen_id;
+
+        // Drain any stale unconsumed eventfd count before raising the fresh IRQ.
+        while self.interrupt_evt.read().is_ok() {}
+
+        // Write via `GuestMemoryMmap::write_slice` so the page is marked dirty in the
+        // host dirty bitmap and will be discarded cleanly on subsequent rollbacks.
+        self.activate(mem)?;
+        self.do_post_restore()
+    }
 }
 
 /// Logic to save/restore the state of a VMGenID device
@@ -167,5 +186,50 @@ impl Aml for VmGenId {
             ],
         )
         .append_aml_bytes(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vm_memory::GuestMemoryBackend;
+
+    use super::*;
+    use crate::test_utils::single_region_mem_dirty_tracking;
+    use crate::vstate::memory::{Bitmap, Bytes};
+
+    #[test]
+    fn test_vmgenid_refresh_in_place_dirty_tracks_and_signals() {
+        let mem = single_region_mem_dirty_tracking(0x10000);
+        let addr = GuestAddress(0x2000);
+        let mut vmgenid = VmGenId::from_parts(addr, 5).unwrap();
+        vmgenid.activate(&mem).unwrap();
+
+        let mut initial_bytes = [0u8; 16];
+        mem.read_slice(&mut initial_bytes, addr).unwrap();
+        assert_eq!(u128::from_le_bytes(initial_bytes), vmgenid.gen_id);
+
+        // Clear dirty bitmap and plant a stale eventfd count (>1).
+        for region in mem.iter() {
+            if let Some(bm) = region.bitmap().as_ref() {
+                bm.reset();
+            }
+        }
+        vmgenid.interrupt_evt.write(5).unwrap();
+
+        let old_id = vmgenid.gen_id;
+        vmgenid.refresh_in_place(&mem).unwrap();
+        assert_ne!(vmgenid.gen_id, old_id);
+
+        let mut refreshed_bytes = [0u8; 16];
+        mem.read_slice(&mut refreshed_bytes, addr).unwrap();
+        assert_eq!(u128::from_le_bytes(refreshed_bytes), vmgenid.gen_id);
+        assert_ne!(refreshed_bytes, initial_bytes);
+
+        // Write must be dirty-tracked in host bitmap so subsequent rollbacks discard it.
+        let region = mem.iter().next().unwrap();
+        assert!(region.bitmap().dirty_at(0x2000));
+
+        // Stale count was drained and exactly one fresh IRQ was raised.
+        assert_eq!(vmgenid.interrupt_evt.read().unwrap(), 1);
     }
 }

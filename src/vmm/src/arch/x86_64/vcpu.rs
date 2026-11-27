@@ -16,10 +16,9 @@ use kvm_bindings::{
 };
 use kvm_ioctls::{VcpuExit, VcpuFd};
 use serde::{Deserialize, Serialize};
-use vmm_sys_util::errno;
 use vmm_sys_util::fam::{self, FamStruct};
 use vmm_sys_util::ioctl::ioctl_with_ref;
-use vmm_sys_util::ioctl_iow_nr;
+use vmm_sys_util::{errno, ioctl_iow_nr};
 
 use crate::arch::EntryPoint;
 use crate::arch::x86_64::generated::msr_index::{MSR_IA32_TSC, MSR_IA32_TSC_DEADLINE};
@@ -762,6 +761,14 @@ impl KvmVcpu {
         self.fd
             .set_cpuid2(&state.cpuid)
             .map_err(KvmVcpuError::VcpuSetCpuid)?;
+        self.restore_state_in_place(state)
+    }
+
+    /// Restores KVM internal vCPU state onto an already-initialized vCPU without calling
+    /// `KVM_SET_CPUID2` (which KVM rejects with `EINVAL` once `KVM_RUN` has executed).
+    ///
+    /// Must only be called while all vCPUs in the VM are paused.
+    pub fn restore_state_in_place(&self, state: &VcpuState) -> Result<(), KvmVcpuError> {
         self.fd
             .set_mp_state(state.mp_state)
             .map_err(KvmVcpuError::VcpuSetMpState)?;
@@ -803,6 +810,61 @@ impl KvmVcpu {
 
         self.kvmclock_ctrl();
         Ok(())
+    }
+}
+
+/// Aligns TSC offsets across a set of paused vCPU file descriptors to match vCPU 0.
+///
+/// Best-effort on kernels older than Linux 5.16 where `KVM_VCPU_TSC_OFFSET` is unavailable.
+pub(crate) fn synchronize_vcpu_tsc_offsets(fds: &[&VcpuFd]) {
+    let Some((first, rest)) = fds.split_first() else {
+        return;
+    };
+    if rest.is_empty() {
+        return;
+    }
+
+    let probe = kvm_device_attr {
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        ..Default::default()
+    };
+    // SAFETY: `first` is a valid vCPU fd and `KVM_HAS_DEVICE_ATTR` ignores `addr`.
+    if unsafe { ioctl_with_ref(*first, ioctls::KVM_HAS_DEVICE_ATTR(), &probe) } != 0 {
+        return;
+    }
+
+    let mut offset = 0_i64;
+    let get_attr = kvm_device_attr {
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: std::ptr::from_mut(&mut offset) as u64,
+        ..Default::default()
+    };
+    // SAFETY: `get_attr.addr` points to a writable `i64` that outlives the ioctl.
+    if unsafe { ioctl_with_ref(*first, ioctls::KVM_GET_DEVICE_ATTR(), &get_attr) } != 0 {
+        warn!(
+            "Failed to read vCPU 0 TSC offset during rollback: {}",
+            errno::Error::last()
+        );
+        return;
+    }
+
+    let set_attr = kvm_device_attr {
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: std::ptr::from_ref(&offset) as u64,
+        ..Default::default()
+    };
+    for (idx, fd) in rest.iter().enumerate() {
+        // SAFETY: `set_attr.addr` points to a readable `i64` that outlives the ioctl.
+        if unsafe { ioctl_with_ref(*fd, ioctls::KVM_SET_DEVICE_ATTR(), &set_attr) } != 0 {
+            warn!(
+                "Failed to synchronize vCPU {} TSC offset during rollback: {}",
+                idx + 1,
+                errno::Error::last()
+            );
+        }
     }
 }
 
@@ -909,10 +971,8 @@ pub(crate) mod tests {
     use crate::cpu_config::templates::{
         CpuTemplateType, CustomCpuTemplate, GetCpuTemplate, StaticCpuTemplate,
     };
-    use crate::cpu_config::x86_64::{
-        apply_template_to_cpuid, apply_template_to_msrs,
-        cpuid::{Cpuid, CpuidEntry, CpuidKey},
-    };
+    use crate::cpu_config::x86_64::cpuid::{Cpuid, CpuidEntry, CpuidKey};
+    use crate::cpu_config::x86_64::{apply_template_to_cpuid, apply_template_to_msrs};
     use crate::vstate::vm::tests::{setup_vm, setup_vm_with_memory};
 
     impl Default for VcpuState {

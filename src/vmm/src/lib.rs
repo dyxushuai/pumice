@@ -325,6 +325,13 @@ pub struct Vmm {
     device_manager: DeviceManager,
     // Cleared once a device writing guest memory without dirty tracking is hot-plugged
     can_create_diff_snapshots: bool,
+    // Immutable C0 snapshot baseline cached on LoadSnapshot when guest memory is
+    // MAP_PRIVATE file-backed with dirty page tracking enabled.
+    c0_baseline: Option<Arc<MicrovmState>>,
+    // Whether `clock_realtime` was requested when loading `c0_baseline`.
+    c0_clock_realtime: bool,
+    // Monotonic rollback epoch counter incremented on each successful rollback.
+    rollback_epoch: u64,
 }
 
 impl Vmm {
@@ -552,6 +559,143 @@ impl Vmm {
         kvm_vm.pause_vcpus()?;
         self.instance_info.state = VmState::Paused;
         Ok(())
+    }
+
+    /// Reverts this microVM in place back to its cached immutable `C0` snapshot baseline.
+    ///
+    /// Requires a snapshot-restored KVM microVM with `MAP_PRIVATE` file-backed guest memory
+    /// and dirty page tracking enabled.
+    pub fn rollback(
+        &mut self,
+        params: &crate::persist::RollbackParams,
+    ) -> Result<crate::persist::RollbackResult, crate::persist::RollbackError> {
+        use crate::device_manager::{VirtioDevices, VirtioDevicesState};
+        use crate::devices::virtio::transport::mmio::drain_eventfd;
+        use crate::persist::{RollbackError, RollbackResult};
+        use crate::vstate::memory::GuestMemoryExtension;
+
+        let start = std::time::Instant::now();
+
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = params;
+            return Err(RollbackError::UnsupportedArchitecture);
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let kvm_vm = self
+                .vm
+                .as_kvm()
+                .ok_or_else(|| RollbackError::NotSupportedOnVmType(self.vm.type_name()))?
+                .clone();
+
+            let c0 = self.c0_baseline.clone().ok_or(RollbackError::NoBaseline)?;
+
+            if !kvm_vm.is_rollback_eligible() {
+                return Err(RollbackError::MemoryNotEligible);
+            }
+
+            let live_vcpus = kvm_vm.vcpus_handles().len();
+            if live_vcpus != c0.vcpu_states.len() {
+                return Err(RollbackError::VcpuCountMismatch {
+                    live: live_vcpus,
+                    saved: c0.vcpu_states.len(),
+                });
+            }
+
+            let saved_mmio = match (
+                &self.device_manager.virtio_devices,
+                &c0.device_states.virtio_state,
+            ) {
+                (VirtioDevices::Mmio(mmio_devices), VirtioDevicesState::Mmio(saved)) => {
+                    mmio_devices.validate_rollback_devices(saved)?;
+                    saved
+                }
+                _ => return Err(RollbackError::UnsupportedTransport),
+            };
+
+            let was_running = self.instance_info.state == VmState::Running;
+            if was_running {
+                kvm_vm.pause_vcpus().map_err(RollbackError::PauseVcpus)?;
+                self.instance_info.state = VmState::Paused;
+            }
+
+            // Flush host-side dirty bits accumulated by VirtIO devices before taking the bitmap.
+            self.device_manager.commit_dirty();
+
+            // Query and clear KVM dirty log + Firecracker host dirty bitmap.
+            // Note: we intentionally use KVM_GET_DIRTY_LOG directly rather than enabling
+            // KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2, because local rollback immediately discards
+            // all dirty pages in one pass without needing deferred re-protection.
+            let dirty_bitmap = kvm_vm
+                .take_dirty_bitmap()
+                .map_err(RollbackError::DirtyBitmap)?;
+
+            // Discard private CoW pages via coalesced MADV_DONTNEED (or whole-slot fallback
+            // above MADV_EXTENT_THRESHOLD) so reads revert to the immutable backing file.
+            let dirty_pages_discarded = kvm_vm
+                .guest_memory()
+                .revert_dirty_pages(&dirty_bitmap)
+                .map_err(RollbackError::RevertMemory)?;
+
+            // Restore vCPU registers/MSRs/LAPIC/XSAVE/events in place (skipping KVM_SET_CPUID2)
+            // and align SMP TSC offsets BEFORE restoring KVM VM clock/irqchip state, matching
+            // `build_microvm_from_snapshot` ordering so KVM_SET_CLOCK preserves TSC offsets.
+            kvm_vm.restore_vcpu_states(&c0)?;
+
+            // Restore KVM VM state (PIT2, KVM clock, PIC master/slave, IOAPIC, allocator).
+            kvm_vm
+                .restore_state(&c0.vm_state, self.c0_clock_realtime)
+                .map_err(RollbackError::RestoreVmState)?;
+
+            // Reset MMIO VirtIO transports, queues, and eventfds in place.
+            if let VirtioDevices::Mmio(mmio_devices) = &mut self.device_manager.virtio_devices {
+                mmio_devices.reset_to_state(kvm_vm.guest_memory(), saved_mmio)?;
+            }
+
+            // Drain any stale legacy device IRQ eventfds (COM1 serial, i8042 keyboard).
+            if let Some(legacy) = &self.device_manager.legacy_devices {
+                drain_eventfd(
+                    legacy
+                        .stdio_serial
+                        .lock()
+                        .expect("Poisoned lock")
+                        .serial
+                        .interrupt_evt(),
+                );
+                drain_eventfd(
+                    &legacy
+                        .i8042
+                        .lock()
+                        .expect("Poisoned lock")
+                        .kbd_interrupt_evt,
+                );
+            }
+
+            // Refresh VmGenId (and VmClock if attached) AFTER MADV_DONTNEED and KVM VM restore
+            // so the fresh 128-bit generation ID write is dirty-tracked and its IRQ is delivered.
+            self.device_manager
+                .acpi_devices
+                .refresh_for_rollback(kvm_vm.guest_memory())?;
+
+            self.rollback_epoch = params
+                .epoch_id
+                .unwrap_or_else(|| self.rollback_epoch.saturating_add(1));
+
+            if was_running {
+                self.device_manager.kick_virtio_devices();
+                kvm_vm.resume_vcpus().map_err(RollbackError::ResumeVcpus)?;
+                self.instance_info.state = VmState::Running;
+            }
+
+            let rollback_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            Ok(RollbackResult {
+                epoch_id: self.rollback_epoch,
+                dirty_pages_discarded,
+                rollback_us,
+            })
+        }
     }
 
     /// Injects the external graceful-shutdown event into the guest.
