@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import os
-import queue
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import grpc
 
@@ -20,7 +20,7 @@ from pumice.archive import (
     pack_local_path,
     write_downloaded_payload,
 )
-from pumice.errors import PumiceError, raise_for_rpc_error
+from pumice.errors import PumiceError, SandboxNotFoundError, raise_for_rpc_error
 from pumice.paths import resolve_image_assets_dir, resolve_socket_path, socket_to_grpc_target
 from pumice.types import (
     Capabilities,
@@ -156,9 +156,14 @@ class Sandbox:
         )
 
     def remove(self, *, force: bool = True) -> None:
-        if not self._removed:
-            self._removed = True
+        if self._removed:
+            return
+        try:
             self._client.remove(self.id, force=force)
+        except SandboxNotFoundError:
+            self._removed = True
+            return
+        self._removed = True
 
     def __enter__(self) -> Sandbox:
         return self
@@ -194,10 +199,12 @@ class RolloutPool:
         self._labels = dict(labels) if labels else None
         self._prewarm_hot_pages = prewarm_hot_pages
         self._sandboxes: list[Sandbox] = []
-        self._pool: queue.Queue[Sandbox] = queue.Queue()
+        self._map_lock = threading.Lock()
         self._closed = False
 
     def start(self) -> RolloutPool:
+        if self._closed:
+            raise RuntimeError("RolloutPool is closed")
         if self._sandboxes:
             return self
         self._sandboxes = self._client.fork_batch(
@@ -207,8 +214,6 @@ class RolloutPool:
             labels=self._labels,
             prewarm_hot_pages=self._prewarm_hot_pages,
         )
-        for sb in self._sandboxes:
-            self._pool.put(sb)
         return self
 
     @property
@@ -223,29 +228,76 @@ class RolloutPool:
         rollback_between: bool = True,
     ) -> list[R]:
         """Execute `fn(sandbox, item)` across pooled siblings, preserving input order."""
-        if not self._sandboxes:
-            self.start()
+        if self._closed:
+            raise RuntimeError("RolloutPool is closed")
         item_list = list(items)
         if not item_list:
             return []
 
-        def _run_one(item: T) -> R:
-            sb = self._pool.get()
-            healthy = True
-            try:
-                return fn(sb, item)
-            finally:
-                if rollback_between and not self._closed:
-                    try:
-                        sb.rollback()
-                    except Exception:
-                        healthy = False
-                        raise
-                if healthy and not self._closed:
-                    self._pool.put(sb)
+        with self._map_lock:
+            if self._closed:
+                raise RuntimeError("RolloutPool is closed")
+            if not self._sandboxes:
+                self.start()
 
-        with ThreadPoolExecutor(max_workers=len(self._sandboxes)) as executor:
-            return list(executor.map(_run_one, item_list))
+            worker_count = min(len(self._sandboxes), len(item_list))
+            slots: list[Sandbox | None] = list(self._sandboxes)
+            results: list[R | None] = [None] * len(item_list)
+            cursor_lock = threading.Lock()
+            next_idx = 0
+            stop_event = threading.Event()
+            first_error: BaseException | None = None
+
+            def _record_error(err: BaseException) -> None:
+                nonlocal first_error
+                with cursor_lock:
+                    if first_error is None:
+                        first_error = err
+                stop_event.set()
+
+            def _worker(slot_idx: int) -> None:
+                nonlocal next_idx
+                sb = slots[slot_idx]
+                assert sb is not None
+                while not stop_event.is_set() and not self._closed:
+                    with cursor_lock:
+                        if stop_event.is_set() or next_idx >= len(item_list):
+                            return
+                        idx = next_idx
+                        next_idx += 1
+                    item = item_list[idx]
+                    fn_failed = False
+                    try:
+                        results[idx] = fn(sb, item)
+                    except BaseException as err:
+                        fn_failed = True
+                        _record_error(err)
+
+                    if rollback_between and not self._closed:
+                        try:
+                            sb.rollback()
+                        except BaseException as rb_err:
+                            # Discard broken sibling so it is never reused; never mask `fn`'s error.
+                            slots[slot_idx] = None
+                            try:
+                                sb.remove(force=True)
+                            except Exception:
+                                pass
+                            if not fn_failed:
+                                _record_error(rb_err)
+                            return
+                    if fn_failed:
+                        return
+
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                futs = [executor.submit(_worker, i) for i in range(worker_count)]
+                for fut in futs:
+                    fut.result()
+
+            self._sandboxes = [sb for sb in slots if sb is not None]
+            if first_error is not None:
+                raise first_error
+            return cast(list[R], results)
 
     def close(self) -> None:
         if self._closed:
@@ -699,11 +751,16 @@ class PumiceClient:
             header = None
             trailer = None
             buf = bytearray()
+            effective_max = max_bytes or DEFAULT_MAX_COPY_BYTES
             for msg in stream:
                 which = msg.WhichOneof("payload")
                 if which == "header":
                     header = msg.header
                 elif which == "chunk":
+                    if len(buf) + len(msg.chunk) > effective_max:
+                        raise ValueError(
+                            f"CopyFromSandbox payload exceeds max_bytes limit ({effective_max})"
+                        )
                     buf.extend(msg.chunk)
                 elif which == "trailer":
                     trailer = msg.trailer

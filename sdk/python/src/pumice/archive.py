@@ -21,7 +21,9 @@ def pack_local_path(local_path: str | os.PathLike[str]) -> tuple[int, int, bytes
     Returns `(copy_format, mode, payload_bytes)`.
     """
     src = Path(local_path)
-    st = src.lstat()
+    # Follow top-level symlinks (matching `pumice sandbox cp`), while preserving symlinks inside
+    # packed directories.
+    st = src.stat()
     if stat.S_ISREG(st.st_mode):
         return (
             pb.COPY_FORMAT_SINGLE_FILE,
@@ -31,14 +33,29 @@ def pack_local_path(local_path: str | os.PathLike[str]) -> tuple[int, int, bytes
     if stat.S_ISDIR(st.st_mode):
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
-            for root, dirs, files in os.walk(src):
+            for root, dirs, files in os.walk(src, followlinks=False):
                 rel_root = Path(root).relative_to(src)
                 dirs.sort()
                 files.sort()
                 if str(rel_root) != ".":
                     tf.add(root, arcname=rel_root.as_posix(), recursive=False)
+                # Pack symlinked directories as symlink entries rather than silently dropping them.
+                real_dirs: list[str] = []
+                for name in dirs:
+                    full = Path(root) / name
+                    if full.is_symlink():
+                        rel = (rel_root / name).as_posix()
+                        tf.add(full, arcname=rel, recursive=False)
+                    else:
+                        real_dirs.append(name)
+                dirs[:] = real_dirs
                 for name in files:
                     full = Path(root) / name
+                    entry_st = full.lstat()
+                    if not (stat.S_ISREG(entry_st.st_mode) or stat.S_ISLNK(entry_st.st_mode)):
+                        raise ValueError(
+                            f"unsupported entry in local directory (only regular files, dirs, and symlinks allowed): {full}"
+                        )
                     rel = (rel_root / name).as_posix()
                     tf.add(full, arcname=rel, recursive=False)
         return (pb.COPY_FORMAT_TAR_GZ, 0o755, buf.getvalue())
@@ -132,21 +149,39 @@ def extract_tar_safely(
                 out_path.mkdir(parents=True, exist_ok=True)
                 continue
 
-            if member.issym() or member.islnk():
+            if member.issym():
                 link_target = Path(member.linkname)
                 if link_target.is_absolute():
                     raise ValueError(
-                        f"archive symlink/hardlink {member.name!r} uses absolute target {member.linkname!r}"
+                        f"archive symlink {member.name!r} uses absolute target {member.linkname!r}"
                     )
                 resolved_target = (out_path.parent / link_target).resolve()
                 _ensure_within(dest_real, resolved_target)
                 out_path.parent.mkdir(parents=True, exist_ok=True)
+                if out_path.is_dir() and not out_path.is_symlink():
+                    raise ValueError(f"refusing to replace directory with symlink: {out_path}")
                 if out_path.exists() or out_path.is_symlink():
                     out_path.unlink()
-                if member.issym():
-                    os.symlink(member.linkname, out_path)
-                else:
-                    os.link(resolved_target, out_path)
+                os.symlink(member.linkname, out_path)
+                continue
+
+            if member.islnk():
+                # Tar hardlink targets are relative to the archive root, not `out_path.parent`.
+                target_rel = _sanitize_member_path(member.linkname)
+                if target_rel is None:
+                    raise ValueError(
+                        f"archive hardlink {member.name!r} has empty target {member.linkname!r}"
+                    )
+                resolved_target = (dest_dir / target_rel).resolve()
+                _ensure_within(dest_real, resolved_target)
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                if out_path.resolve() == resolved_target:
+                    continue
+                if out_path.is_dir() and not out_path.is_symlink():
+                    raise ValueError(f"refusing to replace directory with hardlink: {out_path}")
+                if out_path.exists() or out_path.is_symlink():
+                    out_path.unlink()
+                os.link(resolved_target, out_path)
                 continue
 
             if member.isfile():

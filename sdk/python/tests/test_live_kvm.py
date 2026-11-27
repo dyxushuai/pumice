@@ -45,13 +45,25 @@ def test_live_kvm_sync_oci_metadata_copy_and_rollout_pool(tmp_path: Path):
                 assert tool_res.ok, tool_res.stderr
                 assert "oci-tool-ok" in tool_res.stdout
 
-            # Copy bytes in & out, mutate guest FS, rollback in place, verify invariance!
+            # Copy bytes in & out, plus full directory tar.gz roundtrip, mutate guest FS,
+            # rollback in place, and verify invariance!
             sb.copy_in_bytes(b"hello-from-pumice-py\n", "/tmp/sdk-test.txt")
             assert sb.copy_out_bytes("/tmp/sdk-test.txt") == b"hello-from-pumice-py\n"
 
+            src_dir = tmp_path / "dir-in"
+            (src_dir / "nested").mkdir(parents=True)
+            (src_dir / "nested" / "note.txt").write_text("dir-roundtrip-ok\n", encoding="utf-8")
+            (src_dir / "link.txt").symlink_to("nested/note.txt")
+            sb.copy_in(src_dir, "/tmp/sdk-dir")
+
+            dst_dir = tmp_path / "dir-out"
+            sb.copy_out("/tmp/sdk-dir", dst_dir)
+            assert (dst_dir / "nested" / "note.txt").read_text(encoding="utf-8") == "dir-roundtrip-ok\n"
+            assert (dst_dir / "link.txt").is_symlink()
+
             rb = sb.rollback()
             assert rb.epoch_id >= 1
-            check = sb.run(["/bin/sh", "-c", "test ! -e /tmp/sdk-test.txt && echo clean"])
+            check = sb.run(["/bin/sh", "-c", "test ! -e /tmp/sdk-test.txt && test ! -e /tmp/sdk-dir && echo clean"])
             assert check.ok, check.stderr
             assert check.stdout.strip() == "clean"
 

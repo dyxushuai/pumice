@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 DEFAULT_SOCKET_NAME = "pumiced.sock"
+_VALID_IMAGE_NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$")
 
 
 def resolve_socket_path(explicit: str | os.PathLike[str] | None = None) -> Path:
@@ -78,13 +80,7 @@ def resolve_image_assets_dir(
     """Resolve an imported image name (`'default'` or `pumice image ls` name) to its asset dir."""
     if image == "default":
         return resolve_assets_dir(default_assets_dir)
-    if (
-        not image
-        or "/" in image
-        or "\\" in image
-        or image in {".", ".."}
-        or image.startswith(".")
-    ):
+    if not _VALID_IMAGE_NAME_RE.match(image):
         raise ValueError(f"invalid image name: {image!r}")
     base = resolve_images_dir(images_dir)
     candidate = base / image

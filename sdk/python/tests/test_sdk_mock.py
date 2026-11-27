@@ -452,5 +452,192 @@ def test_path_resolution_precedence(monkeypatch, tmp_path: Path):
 
     with pytest.raises(ValueError):
         resolve_image_assets_dir("../escape", images_dir=images_dir)
+    with pytest.raises(ValueError):
+        resolve_image_assets_dir("-leading-dash", images_dir=images_dir)
     with pytest.raises(FileNotFoundError):
         resolve_image_assets_dir("missing", images_dir=images_dir)
+
+
+def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
+    import time
+
+    from pumice.client import RolloutPool
+
+    class FaultySB:
+        def __init__(self, idx: int, *, fail_rb: bool = True) -> None:
+            self.id = f"sb-{idx}"
+            self.fail_rb = fail_rb
+            self.removed = False
+
+        def rollback(self) -> None:
+            if self.fail_rb:
+                raise RuntimeError(f"vmm crashed on {self.id}")
+
+        def remove(self, *, force: bool = True) -> None:
+            self.removed = True
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.created: list[FaultySB] = []
+
+        def fork_batch(self, cp: str, count: int, **kwargs):
+            sbs = [FaultySB(i) for i in range(count)]
+            self.created.extend(sbs)
+            return sbs
+
+    # 1. All siblings failing rollback must fail fast without deadlocking and clean up broken VMs.
+    fake = FakeClient()
+    pool = RolloutPool(fake, "cp-1", size=2)  # type: ignore[arg-type]
+    pool.start()
+    with pytest.raises(RuntimeError, match="vmm crashed"):
+        pool.map(lambda sb, x: time.sleep(0.01) or x, [1, 2, 3, 4], rollback_between=True)
+    assert pool.sandboxes == []
+    assert all(sb.removed for sb in fake.created)
+
+    # 2. If both `fn` and `rollback` raise, `fn`'s original exception must not be masked.
+    fake2 = FakeClient()
+    pool2 = RolloutPool(fake2, "cp-1", size=1)  # type: ignore[arg-type]
+    pool2.start()
+
+    def failing_fn(sb, item):
+        raise ValueError(f"bad task {item}")
+
+    with pytest.raises(ValueError, match="bad task"):
+        pool2.map(failing_fn, [1, 2], rollback_between=True)
+    assert all(sb.removed for sb in fake2.created)
+
+    # 3. Closed pool rejects `start()` and `map()` instead of leaking new sandboxes.
+    pool2.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        pool2.start()
+    with pytest.raises(RuntimeError, match="closed"):
+        pool2.map(lambda sb, x: x, [1])
+
+
+@pytest.mark.asyncio
+async def test_async_rollout_pool_fault_handling_no_leaked_tasks():
+    import asyncio
+
+    from pumice.aio import AsyncRolloutPool
+
+    class FaultyAsyncSB:
+        def __init__(self, idx: int) -> None:
+            self.id = f"asb-{idx}"
+            self.removed = False
+
+        async def rollback(self) -> None:
+            raise RuntimeError(f"async vmm crashed on {self.id}")
+
+        async def remove(self, *, force: bool = True) -> None:
+            self.removed = True
+
+    class FakeAsyncClient:
+        def __init__(self) -> None:
+            self.created: list[FaultyAsyncSB] = []
+
+        async def fork_batch(self, cp: str, count: int, **kwargs):
+            sbs = [FaultyAsyncSB(i) for i in range(count)]
+            self.created.extend(sbs)
+            return sbs
+
+    fake = FakeAsyncClient()
+    pool = AsyncRolloutPool(fake, "cp-1", size=2)  # type: ignore[arg-type]
+    await pool.start()
+    with pytest.raises(RuntimeError, match="async vmm crashed"):
+        await pool.map(
+            lambda sb, x: asyncio.sleep(0.01),
+            [1, 2, 3, 4],
+            rollback_between=True,
+        )
+    # Zero background tasks leaked awaiting an empty queue.
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert pending == []
+    assert pool.sandboxes == []
+    assert all(sb.removed for sb in fake.created)
+
+    # Closed async pool rejects reuse.
+    await pool.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        await pool.map(lambda sb, x: asyncio.sleep(0), [1])
+
+
+def test_sandbox_remove_retries_after_failed_remove(mock_uds_server):
+    sock_path, _servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        sb = client.create(name="retry-rm")
+        orig_remove = client.remove
+        calls: list[bool] = []
+
+        def flaky_remove(sandbox_id: str, *, force: bool = False) -> None:
+            calls.append(force)
+            if not force:
+                raise PreconditionError("busy")
+            orig_remove(sandbox_id, force=True)
+
+        client.remove = flaky_remove  # type: ignore[method-assign]
+        with pytest.raises(PreconditionError):
+            sb.remove(force=False)
+        # Subsequent forced remove (e.g. context manager exit) must still execute!
+        sb.remove(force=True)
+        assert calls == [False, True]
+        assert client.list() == []
+
+
+def test_archive_nested_hardlink_and_symlink_dir_packing(tmp_path: Path):
+    from pumice.archive import pack_local_path
+
+    # 1. Nested hardlink (`sub/b.txt` -> `sub/a.txt` relative to archive root) + self-hardlink.
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+        ti = tarfile.TarInfo("sub/a.txt")
+        data = b"hardlink-body"
+        ti.size = len(data)
+        tf.addfile(ti, io.BytesIO(data))
+
+        hl = tarfile.TarInfo("sub/b.txt")
+        hl.type = tarfile.LNKTYPE
+        hl.linkname = "sub/a.txt"
+        tf.addfile(hl)
+
+        self_hl = tarfile.TarInfo("sub/a.txt")
+        self_hl.type = tarfile.LNKTYPE
+        self_hl.linkname = "sub/a.txt"
+        tf.addfile(self_hl)
+
+    out_dir = tmp_path / "hardlink-out"
+    extract_tar_safely(
+        buf.getvalue(),
+        out_dir,
+        tar_mode="r:gz",
+        max_bytes=1024 * 1024,
+        max_files=100,
+    )
+    assert (out_dir / "sub/a.txt").read_bytes() == b"hardlink-body"
+    assert (out_dir / "sub/b.txt").read_bytes() == b"hardlink-body"
+    assert (out_dir / "sub/a.txt").stat().st_ino == (out_dir / "sub/b.txt").stat().st_ino
+
+    # 2. Packing a top-level symlink to a file follows it; packing a dir preserves symlinked subdirs.
+    real_file = tmp_path / "real.txt"
+    real_file.write_bytes(b"followed")
+    top_link = tmp_path / "link.txt"
+    top_link.symlink_to(real_file)
+    fmt, _mode, payload = pack_local_path(top_link)
+    assert fmt == pb.COPY_FORMAT_SINGLE_FILE
+    assert payload == b"followed"
+
+    src_dir = tmp_path / "pkg"
+    (src_dir / "real_sub").mkdir(parents=True)
+    (src_dir / "real_sub" / "x.txt").write_text("hi", encoding="utf-8")
+    (src_dir / "alias_sub").symlink_to("real_sub")
+    fmt_d, _mode_d, tar_bytes = pack_local_path(src_dir)
+    assert fmt_d == pb.COPY_FORMAT_TAR_GZ
+    re_out = tmp_path / "pkg-out"
+    extract_tar_safely(
+        tar_bytes,
+        re_out,
+        tar_mode="r:gz",
+        max_bytes=1024 * 1024,
+        max_files=100,
+    )
+    assert (re_out / "alias_sub").is_symlink()
+    assert (re_out / "alias_sub" / "x.txt").read_text(encoding="utf-8") == "hi"

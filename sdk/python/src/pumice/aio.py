@@ -6,7 +6,7 @@ import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import TypeVar
+from typing import TypeVar, cast
 
 import grpc
 import grpc.aio
@@ -20,7 +20,7 @@ from pumice.archive import (
     pack_local_path,
     write_downloaded_payload,
 )
-from pumice.errors import PumiceError, raise_for_rpc_error
+from pumice.errors import PumiceError, SandboxNotFoundError, raise_for_rpc_error
 from pumice.paths import resolve_image_assets_dir, resolve_socket_path, socket_to_grpc_target
 from pumice.types import (
     Capabilities,
@@ -146,9 +146,14 @@ class AsyncSandbox:
         )
 
     async def remove(self, *, force: bool = True) -> None:
-        if not self._removed:
-            self._removed = True
+        if self._removed:
+            return
+        try:
             await self._client.remove(self.id, force=force)
+        except SandboxNotFoundError:
+            self._removed = True
+            return
+        self._removed = True
 
     async def __aenter__(self) -> AsyncSandbox:
         return self
@@ -184,10 +189,12 @@ class AsyncRolloutPool:
         self._labels = dict(labels) if labels else None
         self._prewarm_hot_pages = prewarm_hot_pages
         self._sandboxes: list[AsyncSandbox] = []
-        self._pool: asyncio.Queue[AsyncSandbox] = asyncio.Queue()
+        self._map_lock = asyncio.Lock()
         self._closed = False
 
     async def start(self) -> AsyncRolloutPool:
+        if self._closed:
+            raise RuntimeError("AsyncRolloutPool is closed")
         if self._sandboxes:
             return self
         self._sandboxes = await self._client.fork_batch(
@@ -197,8 +204,6 @@ class AsyncRolloutPool:
             labels=self._labels,
             prewarm_hot_pages=self._prewarm_hot_pages,
         )
-        for sb in self._sandboxes:
-            await self._pool.put(sb)
         return self
 
     @property
@@ -213,28 +218,78 @@ class AsyncRolloutPool:
         rollback_between: bool = True,
     ) -> list[R]:
         """Run `await fn(sandbox, item)` across pooled siblings, preserving input order."""
-        if not self._sandboxes:
-            await self.start()
+        if self._closed:
+            raise RuntimeError("AsyncRolloutPool is closed")
         item_list = list(items)
         if not item_list:
             return []
 
-        async def _run_one(item: T) -> R:
-            sb = await self._pool.get()
-            healthy = True
-            try:
-                return await fn(sb, item)
-            finally:
-                if rollback_between and not self._closed:
-                    try:
-                        await sb.rollback()
-                    except Exception:
-                        healthy = False
-                        raise
-                if healthy and not self._closed:
-                    await self._pool.put(sb)
+        async with self._map_lock:
+            if self._closed:
+                raise RuntimeError("AsyncRolloutPool is closed")
+            if not self._sandboxes:
+                await self.start()
 
-        return list(await asyncio.gather(*(_run_one(item) for item in item_list)))
+            worker_count = min(len(self._sandboxes), len(item_list))
+            slots: list[AsyncSandbox | None] = list(self._sandboxes)
+            results: list[R | None] = [None] * len(item_list)
+            next_idx = 0
+            stop = False
+            first_error: BaseException | None = None
+
+            def _record_error(err: BaseException) -> None:
+                nonlocal first_error, stop
+                if first_error is None:
+                    first_error = err
+                stop = True
+
+            async def _worker(slot_idx: int) -> None:
+                nonlocal next_idx
+                sb = slots[slot_idx]
+                assert sb is not None
+                while not stop and not self._closed:
+                    if next_idx >= len(item_list):
+                        return
+                    idx = next_idx
+                    next_idx += 1
+                    item = item_list[idx]
+                    fn_failed = False
+                    try:
+                        results[idx] = await fn(sb, item)
+                    except BaseException as err:
+                        fn_failed = True
+                        _record_error(err)
+
+                    if rollback_between and not self._closed:
+                        try:
+                            await sb.rollback()
+                        except BaseException as rb_err:
+                            slots[slot_idx] = None
+                            try:
+                                await sb.remove(force=True)
+                            except Exception:
+                                pass
+                            if not fn_failed:
+                                _record_error(rb_err)
+                            return
+                    if fn_failed:
+                        return
+
+            workers = [asyncio.create_task(_worker(i)) for i in range(worker_count)]
+            try:
+                await asyncio.gather(*workers)
+            except BaseException:
+                for task in workers:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*workers, return_exceptions=True)
+                raise
+            finally:
+                self._sandboxes = [sb for sb in slots if sb is not None]
+
+            if first_error is not None:
+                raise first_error
+            return cast(list[R], results)
 
     async def close(self) -> None:
         if self._closed:
@@ -694,11 +749,16 @@ class AsyncPumiceClient:
             header = None
             trailer = None
             buf = bytearray()
+            effective_max = max_bytes or DEFAULT_MAX_COPY_BYTES
             async for msg in call:
                 which = msg.WhichOneof("payload")
                 if which == "header":
                     header = msg.header
                 elif which == "chunk":
+                    if len(buf) + len(msg.chunk) > effective_max:
+                        raise ValueError(
+                            f"CopyFromSandbox payload exceeds max_bytes limit ({effective_max})"
+                        )
                     buf.extend(msg.chunk)
                 elif which == "trailer":
                     trailer = msg.trailer
