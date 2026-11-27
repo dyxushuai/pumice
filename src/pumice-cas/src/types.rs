@@ -140,9 +140,21 @@ impl<'de> Deserialize<'de> for Digest {
 /// Sanitized POSIX file or directory permission bits (`0o000..=0o777`).
 ///
 /// Always masks off setuid, setgid, and sticky bits (`0o7000`) to prevent privilege escalation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(transparent)]
 pub struct EntryMode(u32);
+
+impl<'de> Deserialize<'de> for EntryMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let raw = u32::deserialize(deserializer)?;
+        if (raw & !0o777) != 0 {
+            return Err(serde::de::Error::custom(format!(
+                "invalid entry mode 0o{raw:o}: special bits outside 0o777 are forbidden"
+            )));
+        }
+        Ok(Self(raw))
+    }
+}
 
 impl EntryMode {
     /// Mask any raw Unix mode to safe `rwxrwxrwx` bits (`0o777`).

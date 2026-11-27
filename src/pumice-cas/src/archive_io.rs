@@ -85,6 +85,11 @@ fn ingest_tar_reader<R: Read>(
         }
 
         validator.check_entry_placement(&rel_path)?;
+        if entries.contains_key(&rel_path) {
+            return Err(CasError::UnsafePath(format!(
+                "duplicate tar entry path rejected: {rel_path}"
+            )));
+        }
 
         match entry_type {
             EntryType::Directory => {
@@ -103,7 +108,7 @@ fn ingest_tar_reader<R: Read>(
                 let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
                 stats.total_bytes = stats.total_bytes.saturating_add(size);
 
-                let (digest, write_status) = objects.put_blob_with_status(&bytes)?;
+                let (digest, write_status) = objects.put_blob_with_status_unlocked(&bytes)?;
                 match write_status {
                     WriteStatus::Created => stats.new_blobs = stats.new_blobs.saturating_add(1),
                     WriteStatus::Existing => {

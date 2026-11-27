@@ -268,6 +268,10 @@ pub(crate) fn create_symlink_nofollow(
 }
 
 /// Validate a symlink target against the on-disk directory hierarchy under `canonical_root`.
+///
+/// Uses iterative `read_link` component resolution instead of `fs::canonicalize` so valid chained
+/// or dangling relative symlinks staying within `canonical_root` are accepted regardless of
+/// materialization order, while escapes, cycles, and `.git` traversals are rejected.
 pub(crate) fn validate_symlink_target_on_disk(
     canonical_root: &Path,
     canonical_parent: &Path,
@@ -290,56 +294,15 @@ pub(crate) fn validate_symlink_target_on_disk(
 
     let mut normalized = canonical_parent.to_path_buf();
     let mut hops = 0usize;
-
-    for comp in link_target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::Normal(p) => {
-                if git_policy == GitDirPolicy::Protect
-                    && p.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git"))
-                {
-                    return Err(CasError::ProtectedPath(format!(
-                        "symlink {rel_link} -> {target} references protected .git component"
-                    )));
-                }
-                normalized.push(p);
-                if let Ok(meta) = fs::symlink_metadata(&normalized)
-                    && meta.file_type().is_symlink()
-                {
-                    hops += 1;
-                    if hops > max_depth {
-                        return Err(CasError::UnsafePath(format!(
-                            "symlink depth exceeded on disk for {rel_link}"
-                        )));
-                    }
-                    let resolved = fs::canonicalize(&normalized).map_err(|_| {
-                        CasError::UnsafePath(format!(
-                            "{rel_link} traverses unresolvable symlink {}",
-                            normalized.display()
-                        ))
-                    })?;
-                    if !resolved.starts_with(canonical_root) {
-                        return Err(CasError::UnsafePath(format!(
-                            "symlink {rel_link} -> {target} escapes root"
-                        )));
-                    }
-                    normalized = resolved;
-                }
-            }
-            Component::ParentDir => {
-                if !normalized.pop() || !normalized.starts_with(canonical_root) {
-                    return Err(CasError::UnsafePath(format!(
-                        "symlink {rel_link} -> {target} escapes root"
-                    )));
-                }
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(CasError::UnsafePath(format!(
-                    "absolute symlink component rejected: {rel_link} -> {target}"
-                )));
-            }
-        }
-    }
+    resolve_on_disk_components(
+        canonical_root,
+        &mut normalized,
+        rel_link,
+        link_target,
+        &mut hops,
+        max_depth,
+        git_policy,
+    )?;
 
     if !normalized.starts_with(canonical_root) {
         return Err(CasError::UnsafePath(format!(
@@ -358,6 +321,126 @@ pub(crate) fn validate_symlink_target_on_disk(
     }
 
     Ok(())
+}
+
+fn resolve_on_disk_components(
+    canonical_root: &Path,
+    normalized: &mut PathBuf,
+    rel_link: &RelPath,
+    target: &Path,
+    hops: &mut usize,
+    max_depth: usize,
+    git_policy: GitDirPolicy,
+) -> Result<()> {
+    for comp in target.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(p) => {
+                if git_policy == GitDirPolicy::Protect
+                    && p.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+                {
+                    return Err(CasError::ProtectedPath(format!(
+                        "symlink {rel_link} -> {} references protected .git component",
+                        target.display()
+                    )));
+                }
+                normalized.push(p);
+                if let Ok(meta) = fs::symlink_metadata(&*normalized)
+                    && meta.file_type().is_symlink()
+                {
+                    *hops += 1;
+                    if *hops > max_depth {
+                        return Err(CasError::UnsafePath(format!(
+                            "symlink depth exceeded on disk for {rel_link}"
+                        )));
+                    }
+                    let next_target = fs::read_link(&*normalized).map_err(|e| {
+                        CasError::io(format!("read_link {}", normalized.display()), e)
+                    })?;
+                    if next_target.is_absolute() {
+                        return Err(CasError::UnsafePath(format!(
+                            "symlink {rel_link} traverses absolute symlink {}",
+                            normalized.display()
+                        )));
+                    }
+                    normalized.pop();
+                    resolve_on_disk_components(
+                        canonical_root,
+                        normalized,
+                        rel_link,
+                        &next_target,
+                        hops,
+                        max_depth,
+                        git_policy,
+                    )?;
+                }
+            }
+            Component::ParentDir => {
+                if *normalized == canonical_root
+                    || !normalized.pop()
+                    || !normalized.starts_with(canonical_root)
+                {
+                    return Err(CasError::UnsafePath(format!(
+                        "symlink {rel_link} -> {} escapes root",
+                        target.display()
+                    )));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(CasError::UnsafePath(format!(
+                    "absolute symlink component rejected: {rel_link} -> {}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Safely set permission bits on an existing non-symlink directory under `canonical_root`.
+pub(crate) fn set_dir_mode_nofollow(
+    canonical_root: &Path,
+    rel: &RelPath,
+    mode: EntryMode,
+) -> Result<()> {
+    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Reject)?;
+    let full = canonical_root.join(rel.to_path_buf());
+    let meta = fs::symlink_metadata(&full)
+        .map_err(|e| CasError::io(format!("stat dir {}", full.display()), e))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(CasError::UnsafePath(format!(
+            "refusing to chmod non-directory {}",
+            full.display()
+        )));
+    }
+    fs::set_permissions(&full, fs::Permissions::from_mode(mode.bits()))
+        .map_err(|e| CasError::io(format!("chmod dir {}", full.display()), e))
+}
+
+/// If an existing non-symlink directory at `rel` lacks owner `rwx` (`0o700`), temporarily add
+/// `0o700` and return its original masked [`EntryMode`] so the caller can restore it afterward.
+pub(crate) fn ensure_dir_owner_writable(
+    canonical_root: &Path,
+    rel: &RelPath,
+) -> Result<Option<EntryMode>> {
+    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Allow)?;
+    let full = canonical_root.join(rel.to_path_buf());
+    let meta = match fs::symlink_metadata(&full) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(CasError::io(format!("stat dir {}", full.display()), e)),
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Ok(None);
+    }
+    let orig = EntryMode::from_raw(meta.permissions().mode());
+    if (orig.bits() & 0o700) == 0o700 {
+        return Ok(None);
+    }
+    let writable = EntryMode::from_raw(orig.bits() | 0o700);
+    fs::set_permissions(&full, fs::Permissions::from_mode(writable.bits()))
+        .map_err(|e| CasError::io(format!("temporarily chmod dir {}", full.display()), e))?;
+    Ok(Some(orig))
 }
 
 /// Remove a file, symlink, or empty directory under `canonical_root` without following symlinks.
@@ -400,6 +483,12 @@ pub(crate) fn remove_dir_tree_nofollow(canonical_root: &Path, rel: &RelPath) -> 
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return fs::remove_file(&full)
             .map_err(|e| CasError::io(format!("remove {}", full.display()), e));
+    }
+
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o700) != 0o700 {
+        fs::set_permissions(&full, fs::Permissions::from_mode(mode | 0o700))
+            .map_err(|e| CasError::io(format!("chmod dir for removal {}", full.display()), e))?;
     }
 
     let entries =

@@ -1,15 +1,18 @@
 //! Safe, atomic host Git repository snapshotting and reviewable merge-back.
 
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::diff::TreeDiff;
 use crate::error::{CasError, Result};
 use crate::merge::MergeBackOptions;
 use crate::store::{CommitOptions, CommitResult, IngestOptions, WorkspaceStore};
-use crate::types::{BranchName, Digest, DriftPolicy, GitDirPolicy};
+use crate::types::{BranchName, Digest, GitDirPolicy};
 
 static WT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -117,9 +120,18 @@ pub fn inspect_git_repo(repo_dir: impl AsRef<Path>) -> Result<GitRepoStatus> {
 
     let porcelain = run_git_raw(&repo_root, &["status", "--porcelain=v1", "-z"])?;
     let mut dirty_paths = Vec::new();
-    for entry in porcelain.split(|&b| b == 0) {
-        if entry.len() > 3 {
-            dirty_paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+    let mut entries = porcelain.split(|&b| b == 0);
+    while let Some(entry) = entries.next() {
+        if entry.len() <= 3 {
+            continue;
+        }
+        let is_rename_or_copy = matches!(entry[0], b'R' | b'C') || matches!(entry[1], b'R' | b'C');
+        dirty_paths.push(String::from_utf8_lossy(&entry[3..]).into_owned());
+        if is_rename_or_copy
+            && let Some(orig_path) = entries.next()
+            && !orig_path.is_empty()
+        {
+            dirty_paths.push(String::from_utf8_lossy(orig_path).into_owned());
         }
     }
 
@@ -236,6 +248,11 @@ impl WorkspaceStore {
                 author_name,
                 author_email,
             } => {
+                if branch_name.as_str() == "HEAD" {
+                    return Err(CasError::InvalidBranchName(
+                        "refusing ambiguous Git branch name 'HEAD'".to_owned(),
+                    ));
+                }
                 let rev = base_rev.as_deref().unwrap_or("HEAD");
                 validate_git_revision(rev)?;
 
@@ -256,12 +273,20 @@ impl WorkspaceStore {
                     });
                 }
 
-                let seq = WT_COUNTER.fetch_add(1, Ordering::Relaxed);
-                let wt_dir = std::env::temp_dir()
-                    .join(format!("pumice-cas-wt-{}-{seq}", std::process::id()));
+                let parent_tmp = create_private_worktree_parent()?;
+                let wt_dir = parent_tmp.join("wt");
                 let wt_str = wt_dir.to_str().ok_or_else(|| {
                     CasError::InvalidPath(format!("non-UTF-8 temp path {}", wt_dir.display()))
                 })?;
+
+                let mut guard = WorktreeGuard {
+                    repo_root: status.repo_root.clone(),
+                    parent_tmp: parent_tmp.clone(),
+                    wt_dir: wt_dir.clone(),
+                    branch_name: branch_name.as_str().to_owned(),
+                    worktree_created: false,
+                    committed: false,
+                };
 
                 run_git(
                     &status.repo_root,
@@ -275,20 +300,8 @@ impl WorkspaceStore {
                         rev,
                     ],
                 )?;
+                guard.worktree_created = true;
 
-                let mut guard = WorktreeGuard {
-                    repo_root: status.repo_root.clone(),
-                    wt_dir: wt_dir.clone(),
-                    branch_name: branch_name.as_str().to_owned(),
-                    committed: false,
-                };
-
-                // Enforce conflict detection against the base revision checked out in the worktree.
-                enforced.drift_policy = match enforced.drift_policy {
-                    DriftPolicy::Overwrite => DriftPolicy::Overwrite,
-                    DriftPolicy::FailOnAnyDrift => DriftPolicy::FailOnAnyDrift,
-                    DriftPolicy::FailOnConflict => DriftPolicy::FailOnConflict,
-                };
                 let _ = self.merge_back_to_directory(base_tree, target_tree, &wt_dir, &enforced)?;
 
                 run_git(&wt_dir, &["add", "-A", "--", "."])?;
@@ -316,8 +329,11 @@ impl WorkspaceStore {
                         &user_email_arg,
                         "-c",
                         "core.hooksPath=/dev/null",
+                        "-c",
+                        "commit.gpgsign=false",
                         "commit",
                         "--no-verify",
+                        "--no-gpg-sign",
                         "-m",
                         &commit_message,
                     ],
@@ -344,29 +360,65 @@ impl WorkspaceStore {
 /// cleaned up on error or early return.
 struct WorktreeGuard {
     repo_root: PathBuf,
+    parent_tmp: PathBuf,
     wt_dir: PathBuf,
     branch_name: String,
+    worktree_created: bool,
     committed: bool,
 }
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        if let Some(wt_str) = self.wt_dir.to_str() {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["worktree", "remove", "--force", "--", wt_str])
-                .output();
+        if self.worktree_created {
+            if let Some(wt_str) = self.wt_dir.to_str() {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.repo_root)
+                    .args(["worktree", "remove", "--force", "--", wt_str])
+                    .output();
+            }
+            if !self.committed {
+                let _ = Command::new("git")
+                    .arg("-C")
+                    .arg(&self.repo_root)
+                    .args(["branch", "-D", "--", &self.branch_name])
+                    .output();
+            }
         }
-        let _ = fs::remove_dir_all(&self.wt_dir);
-        if !self.committed {
-            let _ = Command::new("git")
-                .arg("-C")
-                .arg(&self.repo_root)
-                .args(["branch", "-D", "--", &self.branch_name])
-                .output();
+        let _ = fs::remove_dir_all(&self.parent_tmp);
+    }
+}
+
+/// Create a private `0o700` parent directory for a disposable `git worktree` without colliding on
+/// predictable names in shared temp directories.
+fn create_private_worktree_parent() -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = WT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let candidate = base.join(format!("pumice-cas-wt-{pid}-{nanos:x}-{seq}"));
+        match DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CasError::io(
+                    format!("create private temp dir {}", candidate.display()),
+                    e,
+                ));
+            }
         }
     }
+    Err(CasError::io(
+        "create private temp dir for git worktree",
+        io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique worktree temp directory attempts",
+        ),
+    ))
 }
 
 fn validate_git_revision(rev: &str) -> Result<()> {

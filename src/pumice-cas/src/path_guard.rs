@@ -226,7 +226,15 @@ pub(crate) fn validate_virtual_symlink(
         .map(|p| p.segments().map(str::to_owned).collect())
         .unwrap_or_default();
 
-    resolve_virtual_components(&mut stack, link_path, target_path, symlinks, 0, max_depth)?;
+    resolve_virtual_components(
+        &mut stack,
+        link_path,
+        target_path,
+        symlinks,
+        0,
+        max_depth,
+        git_policy,
+    )?;
 
     if git_policy == GitDirPolicy::Protect
         && stack.iter().any(|seg| seg.eq_ignore_ascii_case(".git"))
@@ -246,6 +254,7 @@ fn resolve_virtual_components(
     symlinks: &BTreeMap<RelPath, String>,
     depth: usize,
     max_depth: usize,
+    git_policy: GitDirPolicy,
 ) -> Result<()> {
     if depth > max_depth {
         return Err(CasError::UnsafePath(format!(
@@ -260,6 +269,12 @@ fn resolve_virtual_components(
                 let seg = part.to_str().ok_or_else(|| {
                     CasError::UnsafePath(format!("non-UTF-8 symlink target for {link_path}"))
                 })?;
+                if git_policy == GitDirPolicy::Protect && seg.eq_ignore_ascii_case(".git") {
+                    return Err(CasError::ProtectedPath(format!(
+                        "symlink {link_path} -> {} traverses protected .git component",
+                        target.display()
+                    )));
+                }
                 stack.push(seg.to_owned());
                 let cur_str = stack.join("/");
                 if let Ok(cur_rel) = RelPath::parse(&cur_str)
@@ -273,6 +288,7 @@ fn resolve_virtual_components(
                         symlinks,
                         depth + 1,
                         max_depth,
+                        git_policy,
                     )?;
                 }
             }

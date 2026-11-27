@@ -1,8 +1,8 @@
 //! Sharded SHA-256 content-addressed object store (`blobs`, `trees`, `commits`) and GC.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,6 +13,15 @@ use crate::error::{CasError, Result};
 use crate::types::{Digest, EntryMode, RelPath, validate_segment};
 
 static OBJ_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Advisory `flock` guard synchronizing concurrent CAS writers (`LOCK_SH`) against GC (`LOCK_EX`).
+///
+/// Each acquisition opens a fresh file description on `<store_root>/.store.lock` so locking
+/// works across both threads within a process and independent host processes without `unsafe`.
+#[derive(Debug)]
+pub(crate) struct StoreLockGuard {
+    _file: File,
+}
 
 /// Result of writing an object into [`ObjectStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,18 +191,52 @@ impl ObjectStore {
         &self.root
     }
 
+    /// Acquire a shared advisory store lock (allows concurrent writers, blocks [`Self::gc`]).
+    pub(crate) fn lock_shared(&self) -> Result<StoreLockGuard> {
+        let file = self.open_lock_file()?;
+        file.lock_shared()
+            .map_err(|e| CasError::io("acquire shared CAS store lock", e))?;
+        Ok(StoreLockGuard { _file: file })
+    }
+
+    /// Acquire an exclusive advisory store lock (used by [`Self::gc`] to prevent racing writers).
+    pub(crate) fn lock_exclusive(&self) -> Result<StoreLockGuard> {
+        let file = self.open_lock_file()?;
+        file.lock()
+            .map_err(|e| CasError::io("acquire exclusive CAS store lock", e))?;
+        Ok(StoreLockGuard { _file: file })
+    }
+
+    fn open_lock_file(&self) -> Result<File> {
+        let lock_path = self.root.join(".store.lock");
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&lock_path)
+            .map_err(|e| CasError::io(format!("open CAS lockfile {}", lock_path.display()), e))
+    }
+
     /// Store raw blob bytes, returning its SHA-256 [`Digest`].
     ///
     /// # Errors
     ///
     /// Returns [`CasError::Io`] if persisting the object fails.
     pub fn put_blob(&self, data: &[u8]) -> Result<Digest> {
-        let (digest, _) = self.put_blob_with_status(data)?;
+        let _lock = self.lock_shared()?;
+        let (digest, _) = self.put_blob_with_status_unlocked(data)?;
         Ok(digest)
     }
 
     /// Store raw blob bytes and report whether it was newly created or deduplicated.
-    pub(crate) fn put_blob_with_status(&self, data: &[u8]) -> Result<(Digest, WriteStatus)> {
+    ///
+    /// Caller must hold at least a shared store lock.
+    pub(crate) fn put_blob_with_status_unlocked(
+        &self,
+        data: &[u8],
+    ) -> Result<(Digest, WriteStatus)> {
         let digest = Digest::from_bytes(data);
         let status = self.write_object("blobs", digest, data)?;
         Ok((digest, status))
@@ -220,6 +263,12 @@ impl ObjectStore {
     ///
     /// Returns [`CasError::Serialization`] or [`CasError::Io`] on failure.
     pub fn put_tree(&self, node: &TreeNode) -> Result<Digest> {
+        let _lock = self.lock_shared()?;
+        self.put_tree_unlocked(node)
+    }
+
+    /// Persist a [`TreeNode`] while the caller already holds a store lock.
+    pub(crate) fn put_tree_unlocked(&self, node: &TreeNode) -> Result<Digest> {
         let encoded = serde_json::to_vec(node)?;
         let digest = Digest::from_bytes(&encoded);
         let _ = self.write_object("trees", digest, &encoded)?;
@@ -232,7 +281,13 @@ impl ObjectStore {
     ///
     /// Returns [`CasError::Io`] on failure.
     pub fn empty_tree(&self) -> Result<Digest> {
-        self.put_tree(&TreeNode::default())
+        let _lock = self.lock_shared()?;
+        self.empty_tree_unlocked()
+    }
+
+    /// Persist and return the empty tree digest while the caller already holds a store lock.
+    pub(crate) fn empty_tree_unlocked(&self) -> Result<Digest> {
+        self.put_tree_unlocked(&TreeNode::default())
     }
 
     /// Read and SHA-256 verify a [`TreeNode`] from disk.
@@ -256,6 +311,12 @@ impl ObjectStore {
     ///
     /// Returns [`CasError::Serialization`] or [`CasError::Io`] on failure.
     pub fn put_commit(&self, commit: &Commit) -> Result<Digest> {
+        let _lock = self.lock_shared()?;
+        self.put_commit_unlocked(commit)
+    }
+
+    /// Persist a [`Commit`] while the caller already holds a store lock.
+    pub(crate) fn put_commit_unlocked(&self, commit: &Commit) -> Result<Digest> {
         let encoded = serde_json::to_vec(commit)?;
         let digest = Digest::from_bytes(&encoded);
         let _ = self.write_object("commits", digest, &encoded)?;
@@ -281,6 +342,15 @@ impl ObjectStore {
     /// Returns [`CasError::UnsafePath`] if a path nests under a non-directory entry, or
     /// [`CasError::Io`] on storage failure.
     pub fn write_tree_from_flat(&self, flat: &BTreeMap<RelPath, FlatEntry>) -> Result<Digest> {
+        let _lock = self.lock_shared()?;
+        self.write_tree_from_flat_unlocked(flat)
+    }
+
+    /// Build and persist a hierarchical Merkle tree while the caller already holds a store lock.
+    pub(crate) fn write_tree_from_flat_unlocked(
+        &self,
+        flat: &BTreeMap<RelPath, FlatEntry>,
+    ) -> Result<Digest> {
         let mut root = DirBuilder::new(EntryMode::dir_default());
         for (path, entry) in flat {
             let segments: Vec<&str> = path.segments().collect();
@@ -331,14 +401,24 @@ impl ObjectStore {
 
     /// Mark-and-sweep garbage collection over `objects/{blobs,trees,commits}`.
     ///
-    /// Retains every object reachable from `commit_roots` (including full parent ancestry) and
-    /// `tree_roots`, removing all unreferenced objects from disk.
+    /// Acquires an exclusive advisory store lock so concurrent writers cannot have in-flight
+    /// objects pruned before advancing branch references.
     ///
     /// # Errors
     ///
     /// Returns [`CasError::ObjectNotFound`] if a root references a missing object, or
     /// [`CasError::Io`] on filesystem errors.
     pub fn gc(&self, commit_roots: &[Digest], tree_roots: &[Digest]) -> Result<GcStats> {
+        let _lock = self.lock_exclusive()?;
+        self.gc_unlocked(commit_roots, tree_roots)
+    }
+
+    /// Run mark-and-sweep GC while the caller already holds the exclusive store lock.
+    pub(crate) fn gc_unlocked(
+        &self,
+        commit_roots: &[Digest],
+        tree_roots: &[Digest],
+    ) -> Result<GcStats> {
         let mut live_commits: BTreeSet<Digest> = BTreeSet::new();
         let mut live_trees: BTreeSet<Digest> = BTreeSet::new();
         let mut live_blobs: BTreeSet<Digest> = BTreeSet::new();
@@ -438,15 +518,30 @@ impl ObjectStore {
                     continue;
                 };
                 if !live.contains(&digest) {
-                    let meta = fs::symlink_metadata(&item_path).map_err(|e| {
-                        CasError::io(format!("stat object {}", item_path.display()), e)
-                    })?;
+                    let meta = match fs::symlink_metadata(&item_path) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(CasError::io(
+                                format!("stat object {}", item_path.display()),
+                                e,
+                            ));
+                        }
+                    };
                     let size = meta.len();
-                    fs::remove_file(&item_path).map_err(|e| {
-                        CasError::io(format!("prune object {}", item_path.display()), e)
-                    })?;
-                    pruned = pruned.saturating_add(1);
-                    reclaimed = reclaimed.saturating_add(size);
+                    match fs::remove_file(&item_path) {
+                        Ok(()) => {
+                            pruned = pruned.saturating_add(1);
+                            reclaimed = reclaimed.saturating_add(size);
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(CasError::io(
+                                format!("prune object {}", item_path.display()),
+                                e,
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -516,8 +611,12 @@ impl ObjectStore {
         digest: Digest,
     ) -> Result<Vec<u8>> {
         let path = self.object_path(subdir, digest);
-        let data = match fs::read(&path) {
-            Ok(bytes) => bytes,
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+        {
+            Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Err(CasError::ObjectNotFound {
                     kind,
@@ -526,11 +625,14 @@ impl ObjectStore {
             }
             Err(e) => {
                 return Err(CasError::io(
-                    format!("read {kind} object {}", path.display()),
+                    format!("open {kind} object {}", path.display()),
                     e,
                 ));
             }
         };
+        let mut data = Vec::new();
+        file.read_to_end(&mut data)
+            .map_err(|e| CasError::io(format!("read {kind} object {}", path.display()), e))?;
         let actual = Digest::from_bytes(&data);
         if actual != digest {
             return Err(CasError::CorruptObject {
@@ -637,6 +739,6 @@ impl DirBuilder {
             };
             entries.insert(name, node_entry);
         }
-        store.put_tree(&TreeNode { entries })
+        store.put_tree_unlocked(&TreeNode { entries })
     }
 }

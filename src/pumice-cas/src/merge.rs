@@ -168,6 +168,16 @@ impl WorkspaceStore {
     /// Returns [`CasError::ObjectNotFound`], [`CasError::CorruptObject`], or security validation
     /// errors if the merged tree violates Invariant I7.
     pub fn merge_trees(&self, base: Digest, ours: Digest, theirs: Digest) -> Result<MergeOutcome> {
+        let _lock = self.objects().lock_shared()?;
+        self.merge_trees_unlocked(base, ours, theirs)
+    }
+
+    fn merge_trees_unlocked(
+        &self,
+        base: Digest,
+        ours: Digest,
+        theirs: Digest,
+    ) -> Result<MergeOutcome> {
         let base_map = self.objects().flatten_tree(base)?;
         let ours_map = self.objects().flatten_tree(ours)?;
         let theirs_map = self.objects().flatten_tree(theirs)?;
@@ -245,8 +255,37 @@ impl WorkspaceStore {
             return Ok(MergeOutcome::Conflict { conflicts });
         }
 
+        // Preserve explicit ancestor directory entries (and their custom modes, e.g. 0o700) when
+        // one side deleted an ancestor directory while the other side added a descendant inside it.
+        let mut missing_ancestors: BTreeMap<RelPath, FlatEntry> = BTreeMap::new();
+        for path in merged.keys() {
+            let mut cur = path.parent();
+            while let Some(anc) = cur {
+                if !merged.contains_key(&anc) && !missing_ancestors.contains_key(&anc) {
+                    let preserved = ours_map
+                        .get(&anc)
+                        .filter(|e| matches!(e, FlatEntry::Dir { .. }))
+                        .or_else(|| {
+                            theirs_map
+                                .get(&anc)
+                                .filter(|e| matches!(e, FlatEntry::Dir { .. }))
+                        })
+                        .or_else(|| {
+                            base_map
+                                .get(&anc)
+                                .filter(|e| matches!(e, FlatEntry::Dir { .. }))
+                        });
+                    if let Some(dir_entry) = preserved {
+                        missing_ancestors.insert(anc.clone(), dir_entry.clone());
+                    }
+                }
+                cur = anc.parent();
+            }
+        }
+        merged.extend(missing_ancestors);
+
         validate_complete_tree(&merged, &CasLimits::default(), GitDirPolicy::Protect)?;
-        let tree = self.objects().write_tree_from_flat(&merged)?;
+        let tree = self.objects().write_tree_from_flat_unlocked(&merged)?;
         let diff_from_ours = self.diff_trees(ours, tree)?;
         Ok(MergeOutcome::Clean {
             tree,
@@ -267,6 +306,7 @@ impl WorkspaceStore {
         strategy: MergeStrategy,
         commit_options: CommitOptions,
     ) -> Result<BranchMergeOutcome> {
+        let _lock = self.objects().lock_shared()?;
         let target_head = self.branch_head(target)?;
         let source_head = self.branch_head(source)?;
         let lca = self.common_ancestor(target_head, source_head)?;
@@ -277,7 +317,7 @@ impl WorkspaceStore {
             });
         }
         if lca == Some(target_head) && strategy == MergeStrategy::FastForwardOrMerge {
-            self.update_branch(target, source_head)?;
+            self.update_branch_unlocked(target, source_head)?;
             return Ok(BranchMergeOutcome::FastForwarded {
                 commit: source_head,
             });
@@ -285,20 +325,23 @@ impl WorkspaceStore {
 
         let base_tree = match lca {
             Some(cid) => self.get_commit(cid)?.tree,
-            None => self.objects().empty_tree()?,
+            None => self.objects().empty_tree_unlocked()?,
         };
         let target_tree = self.get_commit(target_head)?.tree;
         let source_tree = self.get_commit(source_head)?.tree;
 
-        match self.merge_trees(base_tree, target_tree, source_tree)? {
+        match self.merge_trees_unlocked(base_tree, target_tree, source_tree)? {
             MergeOutcome::Conflict { conflicts } => Ok(BranchMergeOutcome::Conflict { conflicts }),
             MergeOutcome::Clean {
                 tree,
                 diff_from_ours,
             } => {
-                let commit =
-                    self.create_commit(tree, vec![target_head, source_head], commit_options)?;
-                self.update_branch(target, commit)?;
+                let commit = self.create_commit_unlocked(
+                    tree,
+                    vec![target_head, source_head],
+                    commit_options,
+                )?;
+                self.update_branch_unlocked(target, commit)?;
                 Ok(BranchMergeOutcome::Merged {
                     commit,
                     tree,
@@ -323,10 +366,26 @@ impl WorkspaceStore {
         host_dir: impl AsRef<Path>,
         options: &MergeBackOptions,
     ) -> Result<MergeBackPlan> {
+        let (plan, _, _) =
+            self.plan_merge_back_with_host(base_tree, target_tree, host_dir.as_ref(), options)?;
+        Ok(plan)
+    }
+
+    fn plan_merge_back_with_host(
+        &self,
+        base_tree: Digest,
+        target_tree: Digest,
+        host_dir: &Path,
+        options: &MergeBackOptions,
+    ) -> Result<(
+        MergeBackPlan,
+        std::path::PathBuf,
+        BTreeMap<RelPath, FlatEntry>,
+    )> {
         let target_entries = self.objects().flatten_tree(target_tree)?;
         validate_complete_tree(&target_entries, &options.limits, options.git_dir_policy)?;
 
-        let canonical_host = canonicalize_root(host_dir.as_ref())?;
+        let canonical_host = canonicalize_root(host_dir)?;
         let host_entries = scan_host_dir_readonly(&canonical_host, options)?;
         let base_entries = self.objects().flatten_tree(base_tree)?;
 
@@ -368,14 +427,15 @@ impl WorkspaceStore {
             }
         }
 
-        Ok(MergeBackPlan {
+        let plan = MergeBackPlan {
             base_tree,
             target_tree,
             diff,
             patch,
             drift_conflicts,
             non_conflicting_drift,
-        })
+        };
+        Ok((plan, canonical_host, host_entries))
     }
 
     /// Safely apply changes from `base_tree -> target_tree` back into `host_dir`.
@@ -395,7 +455,8 @@ impl WorkspaceStore {
         host_dir: impl AsRef<Path>,
         options: &MergeBackOptions,
     ) -> Result<MergeBackResult> {
-        let plan = self.plan_merge_back(base_tree, target_tree, host_dir.as_ref(), options)?;
+        let (plan, canonical_host, host_entries) =
+            self.plan_merge_back_with_host(base_tree, target_tree, host_dir.as_ref(), options)?;
 
         match options.drift_policy {
             DriftPolicy::FailOnConflict => {
@@ -416,13 +477,15 @@ impl WorkspaceStore {
             DriftPolicy::Overwrite => {}
         }
 
-        let canonical_host = canonicalize_root(host_dir.as_ref())?;
         let delta_plan = self.plan_delta(base_tree, target_tree)?;
         let sync_opts = SyncOptions {
             limits: options.limits,
             git_dir_policy: options.git_dir_policy,
         };
-        let sync = self.apply_delta_plan_to_dir(&canonical_host, &delta_plan, &sync_opts)?;
+        let host_overrides =
+            (options.drift_policy == DriftPolicy::Overwrite).then_some(&host_entries);
+        let sync =
+            self.apply_delta_plan_to_dir(&canonical_host, &delta_plan, &sync_opts, host_overrides)?;
 
         Ok(MergeBackResult { plan, sync })
     }

@@ -3,20 +3,21 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::archive_io;
+use crate::delta::sort_deepest_first;
 use crate::error::{CasError, Result};
 use crate::host_fs::{
-    canonicalize_root, create_dir_chain_no_symlinks, create_symlink_nofollow, walk_host_dir_safe,
-    write_file_atomic_nofollow,
+    canonicalize_root, create_dir_chain_no_symlinks, create_symlink_nofollow,
+    set_dir_mode_nofollow, walk_host_dir_safe, write_file_atomic_nofollow,
 };
 use crate::object::{Commit, FlatEntry, GcStats, ObjectStore, WriteStatus};
 use crate::path_guard::validate_complete_tree;
-use crate::types::{BranchName, CasLimits, Compression, Digest, GitDirPolicy};
+use crate::types::{BranchName, CasLimits, Compression, Digest, EntryMode, GitDirPolicy, RelPath};
 
 static REF_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -193,12 +194,17 @@ impl WorkspaceStore {
     /// Returns [`CasError::BranchExists`] if the branch already exists, or
     /// [`CasError::ObjectNotFound`] if `commit_id` does not exist.
     pub fn create_branch(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
+        let _lock = self.objects.lock_shared()?;
+        self.create_branch_unlocked(name, commit_id)
+    }
+
+    pub(crate) fn create_branch_unlocked(
+        &self,
+        name: &BranchName,
+        commit_id: Digest,
+    ) -> Result<()> {
         let _ = self.objects.get_commit(commit_id)?;
-        let path = self.branch_path(name);
-        if path.exists() {
-            return Err(CasError::BranchExists(name.as_str().to_owned()));
-        }
-        self.write_branch_ref(name, commit_id)
+        self.create_branch_ref_exclusive(name, commit_id)
     }
 
     /// Zero-copy fork of `source` branch to `new_branch` (`O(1)` ref write, zero file copies).
@@ -208,8 +214,9 @@ impl WorkspaceStore {
     /// Returns [`CasError::BranchNotFound`] if `source` is missing, or [`CasError::BranchExists`]
     /// if `new_branch` already exists.
     pub fn fork_branch(&self, source: &BranchName, new_branch: &BranchName) -> Result<Digest> {
+        let _lock = self.objects.lock_shared()?;
         let head = self.branch_head(source)?;
-        self.create_branch(new_branch, head)?;
+        self.create_branch_unlocked(new_branch, head)?;
         Ok(head)
     }
 
@@ -220,6 +227,15 @@ impl WorkspaceStore {
     /// Returns [`CasError::ObjectNotFound`] if `commit_id` is missing, or [`CasError::Io`] on
     /// write failure.
     pub fn update_branch(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
+        let _lock = self.objects.lock_shared()?;
+        self.update_branch_unlocked(name, commit_id)
+    }
+
+    pub(crate) fn update_branch_unlocked(
+        &self,
+        name: &BranchName,
+        commit_id: Digest,
+    ) -> Result<()> {
         let _ = self.objects.get_commit(commit_id)?;
         self.write_branch_ref(name, commit_id)
     }
@@ -279,6 +295,7 @@ impl WorkspaceStore {
     ///
     /// Returns [`CasError::BranchNotFound`] if the branch does not exist.
     pub fn delete_branch(&self, name: &BranchName) -> Result<()> {
+        let _lock = self.objects.lock_shared()?;
         let path = self.branch_path(name);
         match fs::remove_file(&path) {
             Ok(()) => Ok(()),
@@ -303,6 +320,16 @@ impl WorkspaceStore {
         parents: Vec<Digest>,
         options: CommitOptions,
     ) -> Result<Digest> {
+        let _lock = self.objects.lock_shared()?;
+        self.create_commit_unlocked(tree, parents, options)
+    }
+
+    pub(crate) fn create_commit_unlocked(
+        &self,
+        tree: Digest,
+        parents: Vec<Digest>,
+        options: CommitOptions,
+    ) -> Result<Digest> {
         let _ = self.objects.get_tree(tree)?;
         for &parent in &parents {
             let _ = self.objects.get_commit(parent)?;
@@ -316,7 +343,7 @@ impl WorkspaceStore {
             created_at_unix_ms,
             metadata: options.metadata,
         };
-        self.objects.put_commit(&commit)
+        self.objects.put_commit_unlocked(&commit)
     }
 
     /// Load and verify a [`Commit`] by digest.
@@ -360,7 +387,10 @@ impl WorkspaceStore {
         Ok(out)
     }
 
-    /// Find the lowest common ancestor (LCA) of two commits in the DAG, if any exists.
+    /// Find the lowest common ancestor (merge-base) of two commits in the DAG, if any exists.
+    ///
+    /// Computes the set of maximal common ancestors (common ancestors that are not proper
+    /// ancestors of any other common ancestor) and selects deterministically among them.
     ///
     /// # Errors
     ///
@@ -371,36 +401,68 @@ impl WorkspaceStore {
             return Ok(Some(a));
         }
 
-        let dist_a = self.ancestor_distances(a)?;
-        let mut dist_b: HashMap<Digest, usize> = HashMap::new();
-        let mut queue: VecDeque<(Digest, usize)> = VecDeque::new();
-        queue.push_back((b, 0));
-        let mut best: Option<(usize, Digest)> = None;
+        let graph_a = self.ancestor_graph(a)?;
+        let graph_b = self.ancestor_graph(b)?;
 
-        while let Some((cid, d)) = queue.pop_front() {
-            if dist_b.contains_key(&cid) {
+        let common: BTreeSet<Digest> = graph_a
+            .dist
+            .keys()
+            .filter(|cid| graph_b.dist.contains_key(*cid))
+            .copied()
+            .collect();
+        if common.is_empty() {
+            return Ok(None);
+        }
+
+        // Any common ancestor reachable from another common ancestor is dominated (not an LCA).
+        let mut dominated: BTreeSet<Digest> = BTreeSet::new();
+        for &cid in &common {
+            if dominated.contains(&cid) {
                 continue;
             }
-            dist_b.insert(cid, d);
-            if let Some(&da) = dist_a.get(&cid) {
-                let total = da.saturating_add(d);
-                if best.is_none_or(|(best_d, best_id)| (total, cid) < (best_d, best_id)) {
-                    best = Some((total, cid));
+            let mut queue: VecDeque<Digest> = VecDeque::new();
+            if let Some(parents) = graph_a
+                .parents
+                .get(&cid)
+                .or_else(|| graph_b.parents.get(&cid))
+            {
+                queue.extend(parents.iter().copied());
+            }
+            while let Some(anc) = queue.pop_front() {
+                if !dominated.insert(anc) {
+                    continue;
+                }
+                if let Some(parents) = graph_a
+                    .parents
+                    .get(&anc)
+                    .or_else(|| graph_b.parents.get(&anc))
+                {
+                    for &p in parents {
+                        if !dominated.contains(&p) {
+                            queue.push_back(p);
+                        }
+                    }
                 }
             }
-            let commit = self.objects.get_commit(cid)?;
-            for parent in commit.parents {
-                if !dist_b.contains_key(&parent) {
-                    queue.push_back((parent, d.saturating_add(1)));
-                }
+        }
+
+        let mut best: Option<(usize, Digest)> = None;
+        for cid in common {
+            if dominated.contains(&cid) {
+                continue;
+            }
+            let total = graph_a.dist[&cid].saturating_add(graph_b.dist[&cid]);
+            if best.is_none_or(|(best_d, best_id)| (total, cid) < (best_d, best_id)) {
+                best = Some((total, cid));
             }
         }
 
         Ok(best.map(|(_, cid)| cid))
     }
 
-    fn ancestor_distances(&self, start: Digest) -> Result<HashMap<Digest, usize>> {
+    fn ancestor_graph(&self, start: Digest) -> Result<AncestorGraph> {
         let mut dist: HashMap<Digest, usize> = HashMap::new();
+        let mut parents: HashMap<Digest, Vec<Digest>> = HashMap::new();
         let mut queue: VecDeque<(Digest, usize)> = VecDeque::new();
         queue.push_back((start, 0));
 
@@ -410,13 +472,14 @@ impl WorkspaceStore {
             }
             dist.insert(cid, d);
             let commit = self.objects.get_commit(cid)?;
-            for parent in commit.parents {
+            for &parent in &commit.parents {
                 if !dist.contains_key(&parent) {
                     queue.push_back((parent, d.saturating_add(1)));
                 }
             }
+            parents.insert(cid, commit.parents);
         }
-        Ok(dist)
+        Ok(AncestorGraph { dist, parents })
     }
 
     /// Snapshot a host directory into CAS without following symlinks outside the directory.
@@ -433,7 +496,16 @@ impl WorkspaceStore {
         dir: impl AsRef<Path>,
         options: &IngestOptions,
     ) -> Result<SnapshotResult> {
-        let canonical_root = canonicalize_root(dir.as_ref())?;
+        let _lock = self.objects.lock_shared()?;
+        self.snapshot_directory_unlocked(dir.as_ref(), options)
+    }
+
+    fn snapshot_directory_unlocked(
+        &self,
+        dir: &Path,
+        options: &IngestOptions,
+    ) -> Result<SnapshotResult> {
+        let canonical_root = canonicalize_root(dir)?;
         let mut new_blobs: u64 = 0;
         let mut deduplicated_blobs: u64 = 0;
 
@@ -443,7 +515,7 @@ impl WorkspaceStore {
             options.git_dir_policy,
             &options.ignore_names,
             &mut |bytes| {
-                let (digest, status) = self.objects.put_blob_with_status(bytes)?;
+                let (digest, status) = self.objects.put_blob_with_status_unlocked(bytes)?;
                 match status {
                     WriteStatus::Created => new_blobs = new_blobs.saturating_add(1),
                     WriteStatus::Existing => {
@@ -455,7 +527,7 @@ impl WorkspaceStore {
         )?;
 
         validate_complete_tree(&entries, &options.limits, options.git_dir_policy)?;
-        let tree = self.objects.write_tree_from_flat(&entries)?;
+        let tree = self.objects.write_tree_from_flat_unlocked(&entries)?;
 
         Ok(SnapshotResult {
             tree,
@@ -480,9 +552,10 @@ impl WorkspaceStore {
         ingest: &IngestOptions,
         commit_options: CommitOptions,
     ) -> Result<CommitResult> {
-        let snapshot = self.snapshot_directory(dir, ingest)?;
+        let _lock = self.objects.lock_shared()?;
+        let snapshot = self.snapshot_directory_unlocked(dir.as_ref(), ingest)?;
         let parents = self.optional_branch_parent(branch)?;
-        let commit = self.create_commit(snapshot.tree, parents, commit_options)?;
+        let commit = self.create_commit_unlocked(snapshot.tree, parents, commit_options)?;
         self.write_branch_ref(branch, commit)?;
         Ok(CommitResult { commit, snapshot })
     }
@@ -499,10 +572,20 @@ impl WorkspaceStore {
         compression: Compression,
         options: &IngestOptions,
     ) -> Result<SnapshotResult> {
+        let _lock = self.objects.lock_shared()?;
+        self.ingest_tar_unlocked(data, compression, options)
+    }
+
+    fn ingest_tar_unlocked(
+        &self,
+        data: &[u8],
+        compression: Compression,
+        options: &IngestOptions,
+    ) -> Result<SnapshotResult> {
         let (entries, stats) =
             archive_io::ingest_tar_entries(&self.objects, data, compression, options)?;
         validate_complete_tree(&entries, &options.limits, options.git_dir_policy)?;
-        let tree = self.objects.write_tree_from_flat(&entries)?;
+        let tree = self.objects.write_tree_from_flat_unlocked(&entries)?;
         Ok(SnapshotResult {
             tree,
             files: stats.files,
@@ -527,9 +610,10 @@ impl WorkspaceStore {
         ingest: &IngestOptions,
         commit_options: CommitOptions,
     ) -> Result<CommitResult> {
-        let snapshot = self.ingest_tar(data, compression, ingest)?;
+        let _lock = self.objects.lock_shared()?;
+        let snapshot = self.ingest_tar_unlocked(data, compression, ingest)?;
         let parents = self.optional_branch_parent(branch)?;
-        let commit = self.create_commit(snapshot.tree, parents, commit_options)?;
+        let commit = self.create_commit_unlocked(snapshot.tree, parents, commit_options)?;
         self.write_branch_ref(branch, commit)?;
         Ok(CommitResult { commit, snapshot })
     }
@@ -566,16 +650,19 @@ impl WorkspaceStore {
         }
 
         let mut stats = CheckoutStats::default();
+        let mut dir_modes: Vec<(RelPath, EntryMode)> = Vec::new();
 
+        // Phase 1: create directories with default writable permissions so children can be
+        // materialized even inside read-only (e.g. 0o555) directories.
         for (path, entry) in &entries {
             if let FlatEntry::Dir { mode } = entry {
-                let dir_path = create_dir_chain_no_symlinks(&canonical_root, path)?;
-                fs::set_permissions(&dir_path, fs::Permissions::from_mode(mode.bits()))
-                    .map_err(|e| CasError::io(format!("chmod dir {}", dir_path.display()), e))?;
+                let _ = create_dir_chain_no_symlinks(&canonical_root, path)?;
+                dir_modes.push((path.clone(), *mode));
                 stats.dirs_created = stats.dirs_created.saturating_add(1);
             }
         }
 
+        // Phase 2: write regular files with O_NOFOLLOW atomic staging.
         for (path, entry) in &entries {
             if let FlatEntry::File { digest, mode, .. } = entry {
                 let bytes = self.objects.get_blob(*digest)?;
@@ -587,6 +674,7 @@ impl WorkspaceStore {
             }
         }
 
+        // Phase 3: create validated relative symlinks.
         for (path, entry) in &entries {
             if let FlatEntry::Symlink { target } = entry {
                 create_symlink_nofollow(
@@ -597,6 +685,16 @@ impl WorkspaceStore {
                     options.git_dir_policy,
                 )?;
                 stats.symlinks_created = stats.symlinks_created.saturating_add(1);
+            }
+        }
+
+        // Phase 4: apply exact directory permissions deepest-first (children before parents).
+        let mut dir_paths: Vec<RelPath> = dir_modes.iter().map(|(p, _)| p.clone()).collect();
+        sort_deepest_first(&mut dir_paths);
+        let mode_lookup: BTreeMap<RelPath, EntryMode> = dir_modes.into_iter().collect();
+        for dir_path in &dir_paths {
+            if let Some(&mode) = mode_lookup.get(dir_path) {
+                set_dir_mode_nofollow(&canonical_root, dir_path, mode)?;
             }
         }
 
@@ -616,14 +714,17 @@ impl WorkspaceStore {
 
     /// Run mark-and-sweep garbage collection retaining all live branches plus optional extra roots.
     ///
+    /// Acquires an exclusive advisory store lock so concurrent commits cannot be pruned mid-flight.
+    ///
     /// # Errors
     ///
     /// Returns [`CasError::ObjectNotFound`] or [`CasError::Io`] on failure.
     pub fn gc(&self, extra_commits: &[Digest], extra_trees: &[Digest]) -> Result<GcStats> {
+        let _lock = self.objects.lock_exclusive()?;
         let branches = self.list_branches()?;
         let mut commit_roots: Vec<Digest> = branches.into_iter().map(|b| b.head).collect();
         commit_roots.extend_from_slice(extra_commits);
-        self.objects.gc(&commit_roots, extra_trees)
+        self.objects.gc_unlocked(&commit_roots, extra_trees)
     }
 
     fn optional_branch_parent(&self, branch: &BranchName) -> Result<Vec<Digest>> {
@@ -639,6 +740,42 @@ impl WorkspaceStore {
             .root()
             .join("refs/branches")
             .join(name.encode_ref_filename())
+    }
+
+    fn create_branch_ref_exclusive(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
+        let dest = self.branch_path(name);
+        let seq = REF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .objects
+            .root()
+            .join("tmp")
+            .join(format!("ref-{}-{seq}", std::process::id()));
+
+        let res = (|| -> Result<()> {
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&tmp)
+                .map_err(|e| CasError::io(format!("create temp ref {}", tmp.display()), e))?;
+            writeln!(file, "{commit_id}")
+                .map_err(|e| CasError::io(format!("write temp ref {}", tmp.display()), e))?;
+            drop(file);
+
+            match fs::hard_link(&tmp, &dest) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(CasError::BranchExists(name.as_str().to_owned()))
+                }
+                Err(e) => Err(CasError::io(
+                    format!("create branch ref {} -> {}", tmp.display(), dest.display()),
+                    e,
+                )),
+            }
+        })();
+
+        let _ = fs::remove_file(&tmp);
+        res
     }
 
     fn write_branch_ref(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
@@ -679,6 +816,11 @@ impl WorkspaceStore {
         }
         res
     }
+}
+
+struct AncestorGraph {
+    dist: HashMap<Digest, usize>,
+    parents: HashMap<Digest, Vec<Digest>>,
 }
 
 fn now_unix_ms() -> u64 {
