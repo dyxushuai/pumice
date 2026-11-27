@@ -273,4 +273,126 @@ mod tests {
         assert!(rm_out.status.success());
         assert!(!images_dir.join("demo-swe").exists());
     }
+
+    #[test]
+    fn imports_high_inode_density_and_zero_mode_oci_layout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = tmp.path().join("oci-dense");
+        let blobs = layout.join("blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+
+        // Build a layer with 5,500 tiny files (> default 4,096 inodes on a 64 MiB ext4), plus a
+        // `0000` `/etc/shadow` regular file and `0000` `/var/empty` directory.
+        let mut raw_tar = Vec::new();
+        {
+            let mut builder = Builder::new(&mut raw_tar);
+            let mut dir_hdr = Header::new_gnu();
+            dir_hdr.set_entry_type(EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o000);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "var/empty", &b""[..])
+                .unwrap();
+
+            let mut shadow_hdr = Header::new_gnu();
+            shadow_hdr.set_entry_type(EntryType::Regular);
+            shadow_hdr.set_size(6);
+            shadow_hdr.set_mode(0o000);
+            shadow_hdr.set_cksum();
+            builder
+                .append_data(&mut shadow_hdr, "etc/shadow", &b"root::"[..])
+                .unwrap();
+
+            for i in 0..5500u32 {
+                let mut hdr = Header::new_gnu();
+                hdr.set_entry_type(EntryType::Regular);
+                hdr.set_size(2);
+                hdr.set_mode(0o644);
+                hdr.set_cksum();
+                let path = format!("opt/pkg/d{:02}/f{:04}.py", i / 100, i);
+                builder.append_data(&mut hdr, path, &b"#\n"[..]).unwrap();
+            }
+            builder.finish().unwrap();
+        }
+
+        let sha = |b: &[u8]| -> String {
+            use sha2::{Digest, Sha256};
+            let d = Sha256::digest(b);
+            d.iter().map(|x| format!("{x:02x}")).collect()
+        };
+        let layer_sha = sha(&raw_tar);
+        fs::write(blobs.join(&layer_sha), &raw_tar).unwrap();
+
+        let cfg_bytes = serde_json::json!({
+            "architecture": pumice_cli::oci::host_oci_arch(),
+            "os": "linux",
+            "config": { "WorkingDir": "/opt/pkg" }
+        })
+        .to_string()
+        .into_bytes();
+        let cfg_sha = sha(&cfg_bytes);
+        fs::write(blobs.join(&cfg_sha), &cfg_bytes).unwrap();
+
+        let man_bytes = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "digest": format!("sha256:{cfg_sha}") },
+            "layers": [{ "digest": format!("sha256:{layer_sha}") }]
+        })
+        .to_string()
+        .into_bytes();
+        let man_sha = sha(&man_bytes);
+        fs::write(blobs.join(&man_sha), &man_bytes).unwrap();
+
+        let idx_bytes = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": format!("sha256:{man_sha}"),
+                "platform": { "architecture": pumice_cli::oci::host_oci_arch(), "os": "linux" }
+            }]
+        });
+        fs::write(layout.join("index.json"), idx_bytes.to_string()).unwrap();
+
+        let fake_agent = tmp.path().join("pumice-agent");
+        fs::write(&fake_agent, b"\x7fELF-fake-agent").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_kernel = tmp.path().join("vmlinux");
+        fs::write(&fake_kernel, b"fake-vmlinux").unwrap();
+
+        let images_dir = tmp.path().join("images");
+        let pumice_bin = env!("CARGO_BIN_EXE_pumice");
+        let out = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "import",
+                layout.to_str().unwrap(),
+                "--name",
+                "dense-py",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+                "--agent-bin",
+                fake_agent.to_str().unwrap(),
+                "--kernel",
+                fake_kernel.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run dense image import");
+        assert!(
+            out.status.success(),
+            "dense image import failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let summary: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(summary["layers"]["files_extracted"], 5501);
+        assert!(
+            summary["rootfs_size_bytes"]
+                .as_u64()
+                .unwrap()
+                .is_multiple_of(2 * 1024 * 1024)
+        );
+    }
 }

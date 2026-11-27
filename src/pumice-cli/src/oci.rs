@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 
 use anyhow::{Context, Result, anyhow, bail};
 use flate2::read::GzDecoder;
@@ -69,6 +69,8 @@ struct OciDescriptor {
     digest: String,
     #[serde(default)]
     platform: Option<OciPlatform>,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -217,14 +219,24 @@ pub fn resolve_in_rootfs(rootfs: &Path, rel_path: &Path, create_missing: bool) -
                 resolved.push(seg);
             }
             Ok(_) => {
-                if idx < queue.len() {
-                    bail!(
-                        "cannot traverse through non-directory '{}' while resolving '{}'",
-                        candidate.display(),
-                        rel_path.display()
-                    );
+                if create_missing {
+                    // Upper OCI layer is creating a directory (or child under a directory) where a
+                    // lower layer had a regular file or special entry: replace it with a directory.
+                    remove_path_if_exists(&candidate)?;
+                    fs::create_dir(&candidate).with_context(|| {
+                        format!("failed to create directory {}", candidate.display())
+                    })?;
+                    resolved.push(seg);
+                } else {
+                    if idx < queue.len() {
+                        bail!(
+                            "cannot traverse through non-directory '{}' while resolving '{}'",
+                            candidate.display(),
+                            rel_path.display()
+                        );
+                    }
+                    resolved.push(seg);
                 }
-                resolved.push(seg);
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
                 if create_missing {
@@ -251,6 +263,92 @@ pub fn resolve_in_rootfs(rootfs: &Path, rel_path: &Path, create_missing: bool) -
     }
 
     Ok(build_rootfs_path(rootfs, &resolved, None))
+}
+
+/// Resolve an existing directory path strictly inside `rootfs` (following symlinks confined to
+/// `rootfs`). Returns `Ok(None)` if any path component does not exist or resolves to a
+/// non-directory (e.g., a lower-layer regular file being replaced by an upper-layer directory).
+fn resolve_existing_dir_in_rootfs(rootfs: &Path, rel_path: &Path) -> Result<Option<PathBuf>> {
+    let mut queue: Vec<String> = Vec::new();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(s) => queue.push(s.to_string_lossy().into_owned()),
+            Component::CurDir | Component::RootDir => {}
+            Component::ParentDir | Component::Prefix(_) => {
+                bail!(
+                    "unsafe path traversal component in '{}'",
+                    rel_path.display()
+                );
+            }
+        }
+    }
+
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops = 0usize;
+    let mut idx = 0usize;
+    while idx < queue.len() {
+        let seg = queue[idx].clone();
+        idx += 1;
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            resolved.pop();
+            continue;
+        }
+
+        let candidate = build_rootfs_path(rootfs, &resolved, Some(&seg));
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                hops += 1;
+                if hops > MAX_SYMLINK_HOPS {
+                    bail!(
+                        "symlink loop detected while resolving '{}' in rootfs",
+                        rel_path.display()
+                    );
+                }
+                let target = fs::read_link(&candidate)
+                    .with_context(|| format!("failed to read symlink {}", candidate.display()))?;
+                let mut expanded: Vec<String> = Vec::new();
+                if target.is_absolute() {
+                    resolved.clear();
+                }
+                for comp in target.components() {
+                    match comp {
+                        Component::Normal(s) => expanded.push(s.to_string_lossy().into_owned()),
+                        Component::ParentDir => expanded.push("..".to_string()),
+                        Component::CurDir | Component::RootDir => {}
+                        Component::Prefix(_) => {
+                            bail!("unsupported symlink target '{}'", target.display());
+                        }
+                    }
+                }
+                expanded.extend_from_slice(&queue[idx..]);
+                queue = expanded;
+                idx = 0;
+            }
+            Ok(meta) if meta.is_dir() => {
+                ensure_owner_rwx(&candidate)?;
+                resolved.push(seg);
+            }
+            Ok(_) => return Ok(None),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to stat {}", candidate.display()));
+            }
+        }
+    }
+
+    let final_path = build_rootfs_path(rootfs, &resolved, None);
+    match fs::symlink_metadata(&final_path) {
+        Ok(meta) if meta.is_dir() => {
+            ensure_owner_rwx(&final_path)?;
+            Ok(Some(final_path))
+        }
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("failed to stat {}", final_path.display())),
+    }
 }
 
 /// Recursively add owner `rwx` permissions across `root` so cleanup and `mke2fs` never fail on
@@ -290,7 +388,10 @@ pub fn apply_deferred_dir_modes(rootfs: &Path, dir_modes: &BTreeMap<PathBuf, u32
         if let Ok(meta) = fs::symlink_metadata(&resolved)
             && meta.is_dir()
         {
-            let _ = fs::set_permissions(&resolved, fs::Permissions::from_mode(mode & 0o7777));
+            let _ = fs::set_permissions(
+                &resolved,
+                fs::Permissions::from_mode(effective_dir_mode(mode)),
+            );
         }
     }
 }
@@ -385,7 +486,7 @@ fn flatten_archive_tar(
 }
 
 fn unpack_outer_archive(tar_path: &Path, dest: &Path) -> Result<()> {
-    let reader = open_maybe_gzip(tar_path)?;
+    let reader = open_maybe_compressed(tar_path)?;
     let mut archive = Archive::new(reader);
     for entry_res in archive
         .entries()
@@ -398,14 +499,21 @@ fn unpack_outer_archive(tar_path: &Path, dest: &Path) -> Result<()> {
             continue;
         }
         let out_path = dest.join(&rel);
+        ensure_no_symlink_ancestors(dest, &rel)?;
         match entry.header().entry_type() {
             EntryType::Directory => {
+                if let Ok(meta) = fs::symlink_metadata(&out_path)
+                    && !meta.is_dir()
+                {
+                    remove_path_if_exists(&out_path)?;
+                }
                 fs::create_dir_all(&out_path)?;
             }
             EntryType::Regular | EntryType::Continuous => {
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
+                let _ = remove_path_if_exists(&out_path)?;
                 let mut file = File::create(&out_path)
                     .with_context(|| format!("failed to create {}", out_path.display()))?;
                 io::copy(&mut entry, &mut file)?;
@@ -441,13 +549,39 @@ fn unpack_outer_archive(tar_path: &Path, dest: &Path) -> Result<()> {
                     .link_name()?
                     .ok_or_else(|| anyhow!("hardlink entry '{}' missing target", rel.display()))?;
                 let target_rel = sanitize_tar_rel_path(&target_raw)?;
+                ensure_no_symlink_ancestors(dest, &target_rel)?;
+                let target_path = dest.join(&target_rel);
+                if paths_refer_to_same_entry(&out_path, &target_path) {
+                    continue;
+                }
                 if let Some(parent) = out_path.parent() {
                     fs::create_dir_all(parent)?;
                 }
                 let _ = remove_path_if_exists(&out_path);
-                fs::hard_link(dest.join(target_rel), &out_path)?;
+                fs::hard_link(&target_path, &out_path)?;
             }
             _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn ensure_no_symlink_ancestors(base: &Path, rel: &Path) -> Result<()> {
+    let mut cur = base.to_path_buf();
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    for comp in parent.components() {
+        if let Component::Normal(seg) = comp {
+            cur.push(seg);
+            if let Ok(meta) = fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                bail!(
+                    "outer OCI archive traverses through symlink '{}'",
+                    cur.display()
+                );
+            }
         }
     }
     Ok(())
@@ -517,6 +651,7 @@ fn flatten_oci_layout_dir(
     }
 
     let config = build_oci_image_config(source_ref, manifest_digest, config_blob);
+    validate_target_platform(&config)?;
     flatten_layer_list(&layer_paths, dest_rootfs, config)
 }
 
@@ -528,8 +663,13 @@ fn resolve_oci_manifest(
     if depth > MAX_INDEX_DEPTH {
         bail!("OCI image index nesting exceeded limit ({MAX_INDEX_DEPTH})");
     }
-    let chosen = select_platform_descriptor(descriptors)
-        .ok_or_else(|| anyhow!("OCI index contains no selectable manifest descriptor"))?;
+    let chosen = select_platform_descriptor(descriptors).ok_or_else(|| {
+        anyhow!(
+            "OCI index contains no linux/{} manifest descriptor (skipping attestation/foreign \
+             platform manifests)",
+            host_oci_arch()
+        )
+    })?;
     let blob_path = blob_path_for_digest(layout_dir, &chosen.digest)?;
     let raw = fs::read(&blob_path)
         .with_context(|| format!("failed to read OCI manifest blob {}", blob_path.display()))?;
@@ -555,29 +695,85 @@ fn resolve_oci_manifest(
     );
 }
 
-fn select_platform_descriptor(descriptors: &[OciDescriptor]) -> Option<&OciDescriptor> {
-    let target_arch = host_oci_arch();
-    descriptors
-        .iter()
-        .find(|d| {
-            d.platform.as_ref().is_some_and(|p| {
-                (p.os.is_empty() || p.os == "linux") && p.architecture == target_arch
-            })
-        })
-        .or_else(|| {
-            descriptors
-                .iter()
-                .find(|d| d.platform.as_ref().is_some_and(|p| p.os == "linux"))
-        })
-        .or_else(|| descriptors.first())
+fn is_attestation_or_unknown_descriptor(d: &OciDescriptor) -> bool {
+    if d.annotations
+        .get("vnd.docker.reference.type")
+        .is_some_and(|v| v == "attestation-manifest")
+    {
+        return true;
+    }
+    if let Some(ref p) = d.platform
+        && (p.architecture == "unknown" || p.os == "unknown")
+    {
+        return true;
+    }
+    false
 }
 
-fn host_oci_arch() -> &'static str {
-    match std::env::consts::ARCH {
+fn normalize_oci_arch(arch: &str) -> &str {
+    match arch {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         other => other,
     }
+}
+
+fn select_platform_descriptor(descriptors: &[OciDescriptor]) -> Option<&OciDescriptor> {
+    let target_arch = host_oci_arch();
+    let candidates: Vec<&OciDescriptor> = descriptors
+        .iter()
+        .filter(|d| !is_attestation_or_unknown_descriptor(d))
+        .collect();
+
+    // 1. Exact host platform match (`linux/<host_oci_arch>`).
+    if let Some(found) = candidates.iter().copied().find(|d| {
+        d.platform.as_ref().is_some_and(|p| {
+            (p.os.is_empty() || p.os == "linux")
+                && normalize_oci_arch(&p.architecture) == target_arch
+        })
+    }) {
+        return Some(found);
+    }
+
+    // 2. Nested multi-arch index without an outer platform tag (common in BuildKit/Docker 25+).
+    if let Some(found) = candidates.iter().copied().find(|d| {
+        d.platform.is_none()
+            && (d.media_type.contains("image.index") || d.media_type.contains("manifest.list"))
+    }) {
+        return Some(found);
+    }
+
+    // 3. Single-arch manifest without an explicit platform block (verified later via config JSON).
+    candidates.into_iter().find(|d| d.platform.is_none())
+}
+
+/// Host CPU architecture in OCI naming (`amd64`, `arm64`, ...).
+#[must_use]
+pub fn host_oci_arch() -> &'static str {
+    normalize_oci_arch(std::env::consts::ARCH)
+}
+
+fn validate_target_platform(config: &OciImageConfig) -> Result<()> {
+    if let Some(ref os) = config.os {
+        let trimmed = os.trim();
+        if !trimmed.is_empty() && trimmed != "linux" && trimmed != "unknown" {
+            bail!(
+                "unsupported OCI image OS '{trimmed}' (Pumice KVM microVMs require linux/{})",
+                host_oci_arch()
+            );
+        }
+    }
+    if let Some(ref arch) = config.architecture {
+        let trimmed = arch.trim();
+        let norm = normalize_oci_arch(trimmed);
+        if !norm.is_empty() && norm != "unknown" && norm != host_oci_arch() {
+            bail!(
+                "OCI image architecture '{trimmed}' does not match host architecture '{}'",
+                host_oci_arch()
+            );
+        }
+    }
+    Ok(())
 }
 
 fn blob_path_for_digest(layout_dir: &Path, digest: &str) -> Result<PathBuf> {
@@ -637,6 +833,7 @@ fn flatten_docker_save_dir(
     }
 
     let config = build_oci_image_config(source_ref, oci_digest, config_blob);
+    validate_target_platform(&config)?;
     flatten_layer_list(&layer_paths, dest_rootfs, config)
 }
 
@@ -712,7 +909,7 @@ fn apply_layer_tar(
 ) -> Result<()> {
     // Pass 1: apply whiteouts against lower layers before extracting this layer's entries.
     {
-        let reader = open_maybe_gzip(layer_path)?;
+        let reader = open_maybe_compressed(layer_path)?;
         let mut archive = Archive::new(reader);
         for entry_res in archive.entries()? {
             let entry = entry_res?;
@@ -722,15 +919,14 @@ fn apply_layer_tar(
             };
             let parent_rel = rel.parent().unwrap_or_else(|| Path::new(""));
             if name == OPAQUE_WHITEOUT {
-                let resolved_parent = resolve_in_rootfs(rootfs, parent_rel, false)?;
-                if resolved_parent.is_dir() {
+                if let Some(resolved_parent) = resolve_existing_dir_in_rootfs(rootfs, parent_rel)? {
                     clear_dir_contents(&resolved_parent)?;
                     stats.whiteouts_applied += 1;
                 }
             } else if let Some(target_name) = name.strip_prefix(WHITEOUT_PREFIX)
                 && !target_name.is_empty()
+                && let Some(resolved_parent) = resolve_existing_dir_in_rootfs(rootfs, parent_rel)?
             {
-                let resolved_parent = resolve_in_rootfs(rootfs, parent_rel, false)?;
                 let target_path = resolved_parent.join(target_name);
                 if remove_path_if_exists(&target_path)? {
                     stats.whiteouts_applied += 1;
@@ -740,7 +936,7 @@ fn apply_layer_tar(
     }
 
     // Pass 2: extract non-whiteout entries.
-    let reader = open_maybe_gzip(layer_path)?;
+    let reader = open_maybe_compressed(layer_path)?;
     let mut archive = Archive::new(reader);
     for entry_res in archive.entries()? {
         let mut entry = entry_res?;
@@ -777,7 +973,10 @@ fn apply_layer_tar(
                     .open(&dest)
                     .with_context(|| format!("failed to create file {}", dest.display()))?;
                 io::copy(&mut entry, &mut out)?;
-                let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(mode));
+                let _ = fs::set_permissions(
+                    &dest,
+                    fs::Permissions::from_mode(effective_file_mode(mode)),
+                );
                 stats.files_extracted += 1;
             }
             EntryType::Symlink => {
@@ -794,7 +993,22 @@ fn apply_layer_tar(
                     .link_name()?
                     .ok_or_else(|| anyhow!("hardlink '{}' missing link target", rel.display()))?;
                 let target_rel = sanitize_tar_rel_path(&target_raw)?;
-                let resolved_target = resolve_in_rootfs(rootfs, &target_rel, false)?;
+                let target_name = target_rel.file_name().ok_or_else(|| {
+                    anyhow!(
+                        "hardlink '{}' has empty target '{}'",
+                        rel.display(),
+                        target_raw.display()
+                    )
+                })?;
+                let target_parent_rel = target_rel.parent().unwrap_or_else(|| Path::new(""));
+                // Resolve only parent directories so a hardlink to a symlink links the symlink
+                // itself rather than dereferencing its (possibly dangling) target.
+                let resolved_target =
+                    resolve_in_rootfs(rootfs, target_parent_rel, false)?.join(target_name);
+                if paths_refer_to_same_entry(&dest, &resolved_target) {
+                    stats.files_extracted += 1;
+                    continue;
+                }
                 let _ = remove_path_if_exists(&dest)?;
                 fs::hard_link(&resolved_target, &dest).with_context(|| {
                     format!(
@@ -860,7 +1074,8 @@ fn clear_dir_contents(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_path_if_exists(path: &Path) -> Result<bool> {
+/// Remove a file, symlink, or directory tree at `path` without following a symlink at `path`.
+pub fn remove_path_if_exists(path: &Path) -> Result<bool> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -875,6 +1090,41 @@ fn remove_path_if_exists(path: &Path) -> Result<bool> {
             .with_context(|| format!("failed to remove file {}", path.display()))?;
     }
     Ok(true)
+}
+
+fn paths_refer_to_same_entry(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (Ok(ma), Ok(mb)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    ma.dev() == mb.dev() && ma.ino() == mb.ino()
+}
+
+fn is_unprivileged() -> bool {
+    // SAFETY: `geteuid` is always safe to call and has no preconditions.
+    unsafe { libc::geteuid() != 0 }
+}
+
+fn effective_file_mode(mode: u32) -> u32 {
+    let clean = mode & 0o7777;
+    // Unprivileged `mke2fs -d` must be able to read every regular file (e.g. `0000` `/etc/shadow`).
+    if is_unprivileged() {
+        clean | 0o400
+    } else {
+        clean
+    }
+}
+
+fn effective_dir_mode(mode: u32) -> u32 {
+    let clean = mode & 0o7777;
+    // Unprivileged `mke2fs -d` must be able to traverse and list every directory.
+    if is_unprivileged() {
+        clean | 0o500
+    } else {
+        clean
+    }
 }
 
 fn ensure_owner_rwx(dir: &Path) -> Result<()> {
@@ -902,18 +1152,64 @@ fn sanitize_tar_rel_path(raw: &Path) -> Result<PathBuf> {
     Ok(out)
 }
 
-fn open_maybe_gzip(path: &Path) -> Result<Box<dyn Read>> {
+struct ChildStdoutReader {
+    child: Child,
+    stdout: ChildStdout,
+}
+
+impl Read for ChildStdoutReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stdout.read(buf)
+    }
+}
+
+impl Drop for ChildStdoutReader {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn open_maybe_compressed(path: &Path) -> Result<Box<dyn Read>> {
     let mut peek =
         File::open(path).with_context(|| format!("failed to open archive {}", path.display()))?;
-    let mut magic = [0u8; 2];
+    let mut magic = [0u8; 6];
     let n = peek.read(&mut magic)?;
+    if n >= 2 && magic[..2] == [0x1f, 0x8b] {
+        let file = File::open(path)
+            .with_context(|| format!("failed to reopen archive {}", path.display()))?;
+        return Ok(Box::new(GzDecoder::new(file)));
+    }
+    if n >= 4 && magic[..4] == [0x28, 0xb5, 0x2f, 0xfd] {
+        if !command_exists("zstd") {
+            bail!(
+                "OCI archive '{}' is zstd-compressed, which requires `zstd` in PATH",
+                path.display()
+            );
+        }
+        let mut child = Command::new("zstd")
+            .args(["-dc", "--"])
+            .arg(path)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .with_context(|| format!("failed to spawn `zstd -dc` for {}", path.display()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| anyhow!("missing stdout pipe from `zstd -dc`"))?;
+        return Ok(Box::new(ChildStdoutReader { child, stdout }));
+    }
+    if n >= 6 && magic == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+        bail!(
+            "OCI archive '{}' uses unsupported xz compression (expected uncompressed, gzip, or \
+             zstd)",
+            path.display()
+        );
+    }
     let file =
         File::open(path).with_context(|| format!("failed to reopen archive {}", path.display()))?;
-    if n == 2 && magic == [0x1f, 0x8b] {
-        Ok(Box::new(GzDecoder::new(file)))
-    } else {
-        Ok(Box::new(file))
-    }
+    Ok(Box::new(file))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1131,5 +1427,269 @@ mod tests {
         let mut dir_modes = BTreeMap::new();
         let err = apply_layer_tar(&bad_layer, &rootfs, &mut stats, &mut dir_modes).unwrap_err();
         assert!(err.to_string().contains("unsafe path"), "err={err}");
+    }
+
+    #[test]
+    fn handles_self_hardlink_and_hardlink_to_dangling_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer1 = make_tar_bytes(
+            &[
+                ("usr/sbin", EntryType::Directory, b"", None),
+                ("sbin", EntryType::Symlink, b"", Some("/usr/sbin")),
+                ("usr/sbin/busybox", EntryType::Regular, b"elf-busybox", None),
+                (
+                    "usr/bin/a",
+                    EntryType::Symlink,
+                    b"",
+                    Some("/does/not/exist"),
+                ),
+            ],
+            false,
+        );
+        let layer2 = make_tar_bytes(
+            &[
+                // Self-hardlink via usr-merge symlink: must not delete usr/sbin/busybox!
+                (
+                    "sbin/busybox",
+                    EntryType::Link,
+                    b"",
+                    Some("usr/sbin/busybox"),
+                ),
+                // Hardlink to a dangling symlink: must link the symlink inode itself!
+                ("usr/bin/b", EntryType::Link, b"", Some("usr/bin/a")),
+            ],
+            false,
+        );
+        let l1 = tmp.path().join("l1.tar");
+        let l2 = tmp.path().join("l2.tar");
+        fs::write(&l1, layer1).unwrap();
+        fs::write(&l2, layer2).unwrap();
+
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let mut stats = FlattenStats::default();
+        let mut dir_modes = BTreeMap::new();
+        apply_layer_tar(&l1, &rootfs, &mut stats, &mut dir_modes).unwrap();
+        apply_layer_tar(&l2, &rootfs, &mut stats, &mut dir_modes).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(rootfs.join("usr/sbin/busybox")).unwrap(),
+            "elf-busybox"
+        );
+        assert!(
+            fs::symlink_metadata(rootfs.join("usr/bin/b"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(rootfs.join("usr/bin/b")).unwrap(),
+            PathBuf::from("/does/not/exist")
+        );
+    }
+
+    #[test]
+    fn handles_whiteout_and_dir_replacing_lower_regular_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layer1 = make_tar_bytes(
+            &[
+                ("etc/foo", EntryType::Regular, b"was-file", None),
+                ("etc/bar", EntryType::Regular, b"also-file", None),
+            ],
+            false,
+        );
+        let layer2 = make_tar_bytes(
+            &[
+                ("etc/foo/.wh.stale", EntryType::Regular, b"", None),
+                ("etc/foo/.wh..wh..opq", EntryType::Regular, b"", None),
+                ("etc/foo", EntryType::Directory, b"", None),
+                ("etc/foo/inside.txt", EntryType::Regular, b"now-dir", None),
+                // Direct child without explicit parent directory header in tar.
+                ("etc/bar/direct.txt", EntryType::Regular, b"replaced", None),
+            ],
+            false,
+        );
+        let l1 = tmp.path().join("l1.tar");
+        let l2 = tmp.path().join("l2.tar");
+        fs::write(&l1, layer1).unwrap();
+        fs::write(&l2, layer2).unwrap();
+
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let mut stats = FlattenStats::default();
+        let mut dir_modes = BTreeMap::new();
+        apply_layer_tar(&l1, &rootfs, &mut stats, &mut dir_modes).unwrap();
+        apply_layer_tar(&l2, &rootfs, &mut stats, &mut dir_modes).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/foo/inside.txt")).unwrap(),
+            "now-dir"
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/bar/direct.txt")).unwrap(),
+            "replaced"
+        );
+    }
+
+    #[test]
+    fn nested_oci_index_skips_attestation_and_rejects_foreign_arch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = tmp.path().join("layout");
+        let blobs = layout.join("blobs/sha256");
+        fs::create_dir_all(&blobs).unwrap();
+
+        let layer = make_tar_bytes(&[("hello.txt", EntryType::Regular, b"ok", None)], false);
+        let l_sha = sha256_hex(&layer);
+        fs::write(blobs.join(&l_sha), &layer).unwrap();
+
+        let host_arch = host_oci_arch();
+        let foreign_arch = if host_arch == "amd64" {
+            "arm64"
+        } else {
+            "amd64"
+        };
+
+        let good_cfg = serde_json::json!({
+            "architecture": host_arch,
+            "os": "linux",
+            "config": { "WorkingDir": "/work" }
+        })
+        .to_string()
+        .into_bytes();
+        let good_cfg_sha = sha256_hex(&good_cfg);
+        fs::write(blobs.join(&good_cfg_sha), &good_cfg).unwrap();
+
+        let good_man = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "digest": format!("sha256:{good_cfg_sha}") },
+            "layers": [{ "digest": format!("sha256:{l_sha}") }]
+        })
+        .to_string()
+        .into_bytes();
+        let good_man_sha = sha256_hex(&good_man);
+        fs::write(blobs.join(&good_man_sha), &good_man).unwrap();
+
+        let nested_idx = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": format!("sha256:{good_man_sha}"),
+                    "platform": { "architecture": "unknown", "os": "unknown" },
+                    "annotations": { "vnd.docker.reference.type": "attestation-manifest" }
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "platform": { "architecture": foreign_arch, "os": "linux" }
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": format!("sha256:{good_man_sha}"),
+                    "platform": { "architecture": host_arch, "os": "linux" }
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let nested_sha = sha256_hex(&nested_idx);
+        fs::write(blobs.join(&nested_sha), &nested_idx).unwrap();
+
+        let top_idx = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.index.v1+json",
+                "digest": format!("sha256:{nested_sha}")
+            }]
+        });
+        fs::write(layout.join("index.json"), top_idx.to_string()).unwrap();
+
+        let out = flatten_oci_source(
+            layout.to_str().unwrap(),
+            &tmp.path().join("rootfs-ok"),
+            &tmp.path().join("work-ok"),
+        )
+        .unwrap();
+        assert_eq!(out.config.oci_digest, format!("sha256:{good_man_sha}"));
+        assert_eq!(out.config.working_dir.as_deref(), Some("/work"));
+
+        // Index with ONLY foreign architecture must be rejected instead of silently building an
+        // unbootable image.
+        let foreign_idx = serde_json::json!({
+            "schemaVersion": 2,
+            "manifests": [{
+                "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "digest": format!("sha256:{good_man_sha}"),
+                "platform": { "architecture": foreign_arch, "os": "linux" }
+            }]
+        });
+        fs::write(layout.join("index.json"), foreign_idx.to_string()).unwrap();
+        let err = flatten_oci_source(
+            layout.to_str().unwrap(),
+            &tmp.path().join("rootfs-bad"),
+            &tmp.path().join("work-bad"),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(host_arch),
+            "expected arch mismatch error mentioning {host_arch}, got: {err}"
+        );
+    }
+
+    #[test]
+    fn flattens_zstd_layer_and_zero_mode_entries() {
+        if !command_exists("zstd") {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let mut raw = Vec::new();
+        {
+            let mut builder = Builder::new(&mut raw);
+            let mut dir_hdr = Header::new_gnu();
+            dir_hdr.set_entry_type(EntryType::Directory);
+            dir_hdr.set_size(0);
+            dir_hdr.set_mode(0o000);
+            dir_hdr.set_cksum();
+            builder
+                .append_data(&mut dir_hdr, "var/empty", &b""[..])
+                .unwrap();
+
+            let mut file_hdr = Header::new_gnu();
+            file_hdr.set_entry_type(EntryType::Regular);
+            file_hdr.set_size(6);
+            file_hdr.set_mode(0o000);
+            file_hdr.set_cksum();
+            builder
+                .append_data(&mut file_hdr, "etc/shadow", &b"root::"[..])
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let tar_path = tmp.path().join("layer.tar");
+        let zst_path = tmp.path().join("layer.tar.zst");
+        fs::write(&tar_path, &raw).unwrap();
+        let status = Command::new("zstd")
+            .args(["-q", "-f", "-o"])
+            .arg(&zst_path)
+            .arg(&tar_path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let mut stats = FlattenStats::default();
+        let mut dir_modes = BTreeMap::new();
+        apply_layer_tar(&zst_path, &rootfs, &mut stats, &mut dir_modes).unwrap();
+        apply_deferred_dir_modes(&rootfs, &dir_modes);
+
+        // Both the 0000 file and 0000 dir must remain readable by unprivileged `mke2fs -d`.
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/shadow")).unwrap(),
+            "root::"
+        );
+        let _ = fs::read_dir(rootfs.join("var/empty")).unwrap();
+        make_tree_owner_writable(&rootfs);
     }
 }

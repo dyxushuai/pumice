@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use crate::client::resolve_assets_dir;
 use crate::oci::{
     FlattenStats, OciImageConfig, apply_deferred_dir_modes, flatten_oci_source,
-    make_tree_owner_writable, resolve_in_rootfs,
+    make_tree_owner_writable, remove_path_if_exists, resolve_in_rootfs,
 };
 
 /// Mandatory 2 MiB alignment for `virtio-pmem` RO DAX rootfs images.
@@ -265,9 +265,12 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
     let e2fsck_bin =
         find_ext4_tool("e2fsck").ok_or_else(|| anyhow!("missing `e2fsck` (install e2fsprogs)"))?;
 
-    let staging_parent =
-        opts.images_dir
-            .join(format!(".importing-{}-{}", opts.name, now_unix_millis()));
+    let staging_parent = opts.images_dir.join(format!(
+        ".importing-{}-{}-{}",
+        opts.name,
+        std::process::id(),
+        now_unix_millis()
+    ));
     fs::create_dir_all(&staging_parent)?;
     let _cleanup = StagingGuard::new(staging_parent.clone());
 
@@ -358,21 +361,30 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
         serde_json::to_vec_pretty(&manifest_json)?,
     )?;
 
-    if final_dir.exists() {
-        fs::remove_dir_all(&final_dir).with_context(|| {
+    let backup_dir = if final_dir.exists() {
+        let backup = staging_parent.join("backup");
+        fs::rename(&final_dir, &backup).with_context(|| {
             format!(
-                "failed to replace existing image directory {}",
+                "failed to stage existing image directory {} for replacement",
                 final_dir.display()
             )
         })?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(&out_dir, &final_dir) {
+        if let Some(backup) = backup_dir {
+            let _ = fs::rename(&backup, &final_dir);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to install image directory {} -> {}",
+                out_dir.display(),
+                final_dir.display()
+            )
+        });
     }
-    fs::rename(&out_dir, &final_dir).with_context(|| {
-        format!(
-            "failed to install image directory {} -> {}",
-            out_dir.display(),
-            final_dir.display()
-        )
-    })?;
 
     let canonical_dir = fs::canonicalize(&final_dir).unwrap_or(final_dir);
     Ok(ImportedImageSummary {
@@ -534,11 +546,13 @@ fn inject_pumice_runtime(
 
     let etc_dir = resolve_in_rootfs(rootfs, Path::new("etc"), true)?;
     let hostname_path = etc_dir.join("hostname");
-    if !hostname_path.exists() {
+    // Use `symlink_metadata` (not `.exists()`) so a dangling symlink inside the OCI image cannot
+    // redirect writes onto the host filesystem.
+    if fs::symlink_metadata(&hostname_path).is_err() {
         fs::write(&hostname_path, b"pumice\n")?;
     }
     let hosts_path = etc_dir.join("hosts");
-    if !hosts_path.exists() {
+    if fs::symlink_metadata(&hosts_path).is_err() {
         fs::write(
             &hosts_path,
             b"127.0.0.1 localhost pumice\n::1 localhost pumice\n",
@@ -547,9 +561,7 @@ fn inject_pumice_runtime(
 
     let sbin_dir = resolve_in_rootfs(rootfs, Path::new("sbin"), true)?;
     let agent_dst = sbin_dir.join("pumice-agent");
-    if agent_dst.exists() || fs::symlink_metadata(&agent_dst).is_ok() {
-        let _ = fs::remove_file(&agent_dst);
-    }
+    remove_path_if_exists(&agent_dst)?;
     fs::copy(agent_bin, &agent_dst).with_context(|| {
         format!(
             "failed to install pumice-agent from {} to {}",
@@ -573,10 +585,14 @@ fn inject_pumice_runtime(
         env_bytes.extend_from_slice(v.as_bytes());
         env_bytes.push(0);
     }
-    fs::write(pumice_etc.join("env"), &env_bytes)?;
+    let env_path = pumice_etc.join("env");
+    remove_path_if_exists(&env_path)?;
+    fs::write(&env_path, &env_bytes)?;
 
     if let Some(ref wd) = config.working_dir {
-        fs::write(pumice_etc.join("workdir"), format!("{wd}\n"))?;
+        let wd_file = pumice_etc.join("workdir");
+        remove_path_if_exists(&wd_file)?;
+        fs::write(&wd_file, format!("{wd}\n"))?;
     }
 
     let cfg_manifest = ImageConfigManifest {
@@ -588,10 +604,9 @@ fn inject_pumice_runtime(
         entrypoint: config.entrypoint.clone(),
         cmd: config.cmd.clone(),
     };
-    fs::write(
-        pumice_etc.join("image-config.json"),
-        serde_json::to_vec_pretty(&cfg_manifest)?,
-    )?;
+    let cfg_path = pumice_etc.join("image-config.json");
+    remove_path_if_exists(&cfg_path)?;
+    fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_manifest)?)?;
 
     Ok(())
 }
@@ -603,9 +618,14 @@ fn build_aligned_ext4(
     mke2fs_bin: &Path,
     e2fsck_bin: &Path,
 ) -> Result<u64> {
-    let content_bytes = compute_dir_bytes(rootfs_dir)?;
+    let (content_bytes, entry_count) = compute_dir_stats(rootfs_dir)?;
+    let required_inodes = entry_count
+        .saturating_add(entry_count / 4)
+        .saturating_add(1024);
+    let inode_table_bytes = required_inodes.saturating_mul(512);
     let auto_bytes = content_bytes
         .saturating_add(content_bytes / 3)
+        .saturating_add(inode_table_bytes)
         .saturating_add(32 * 1024 * 1024)
         .max(MIN_ROOTFS_BYTES);
 
@@ -642,18 +662,24 @@ fn build_aligned_ext4(
     {
         cmd.args(["-t", "ext4"]);
     }
+    cmd.args([
+        "-q",
+        "-F",
+        "-b",
+        &EXT4_BLOCK_SIZE.to_string(),
+        "-L",
+        "pumice-rootfs",
+        "-O",
+        "^has_journal",
+    ]);
+    // Default `mke2fs` allocates ~1 inode per 16 KiB, which exhausts inodes on small-file-dense
+    // Python/Node/SWE-bench images unless `-N` is explicitly raised.
+    let default_inodes = aligned_bytes / 16_384;
+    if required_inodes > default_inodes {
+        cmd.args(["-N", &required_inodes.to_string()]);
+    }
     let output = cmd
-        .args([
-            "-q",
-            "-F",
-            "-b",
-            &EXT4_BLOCK_SIZE.to_string(),
-            "-L",
-            "pumice-rootfs",
-            "-O",
-            "^has_journal",
-            "-d",
-        ])
+        .arg("-d")
         .arg(rootfs_dir)
         .arg(out_img)
         .output()
@@ -689,24 +715,26 @@ fn build_aligned_ext4(
     Ok(actual_len)
 }
 
-fn compute_dir_bytes(root: &Path) -> Result<u64> {
-    let mut total = 0u64;
+fn compute_dir_stats(root: &Path) -> Result<(u64, u64)> {
+    let mut total_bytes = 0u64;
+    let mut entry_count = 1u64;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        total = total.saturating_add(4096);
+        total_bytes = total_bytes.saturating_add(4096);
         for entry_res in fs::read_dir(&dir)? {
             let entry = entry_res?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
+            entry_count = entry_count.saturating_add(1);
             if meta.is_dir() {
                 stack.push(path);
             } else {
-                // Account for 4 KiB block rounding + inode overhead.
-                total = total.saturating_add(align_up(meta.len().max(1), 4096) + 512);
+                // Account for 4 KiB block rounding + inode/extent overhead.
+                total_bytes = total_bytes.saturating_add(align_up(meta.len().max(1), 4096) + 512);
             }
         }
     }
-    Ok(total)
+    Ok((total_bytes, entry_count))
 }
 
 const fn align_up(value: u64, alignment: u64) -> u64 {
@@ -730,42 +758,90 @@ pub fn resolve_agent_bin(explicit: Option<&Path>) -> Result<PathBuf> {
         }
     }
 
+    let musl_triple = format!("{}-unknown-linux-musl", env::consts::ARCH);
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        candidates.push(exe_dir.join("pumice-agent"));
+        // Prefer static musl target builds over a sibling host glibc binary (e.g.
+        // `target/debug/pumice-agent` built by `cargo test`), which would panic in Alpine/scratch.
         if let Some(target_root) = exe_dir.parent() {
             candidates.push(
                 target_root
-                    .join("x86_64-unknown-linux-musl")
+                    .join(&musl_triple)
                     .join("release")
                     .join("pumice-agent"),
             );
             candidates.push(
                 target_root
-                    .join("x86_64-unknown-linux-musl")
+                    .join(&musl_triple)
                     .join("debug")
                     .join("pumice-agent"),
             );
         }
+        candidates.push(exe_dir.join("pumice-agent"));
     }
-    candidates.push(PathBuf::from(
-        "build/cargo_target/x86_64-unknown-linux-musl/release/pumice-agent",
-    ));
-    candidates.push(PathBuf::from(
-        "target/x86_64-unknown-linux-musl/release/pumice-agent",
-    ));
+    candidates.push(
+        PathBuf::from("build/cargo_target")
+            .join(&musl_triple)
+            .join("release/pumice-agent"),
+    );
+    candidates.push(
+        PathBuf::from("target")
+            .join(&musl_triple)
+            .join("release/pumice-agent"),
+    );
 
     for cand in candidates {
-        if is_executable_file(&cand) {
+        if is_executable_file(&cand) && is_static_elf(&cand) {
             return Ok(cand);
         }
     }
     bail!(
-        "could not locate static `pumice-agent` binary; pass --agent-bin or build it via `cargo \
-         build -p pumice-agent --release --target x86_64-unknown-linux-musl`"
+        "could not locate static musl `pumice-agent` binary (dynamically linked host binaries are \
+         rejected); pass --agent-bin or build it via `cargo build -p pumice-agent --release \
+         --target {musl_triple}`"
     );
+}
+
+/// Returns `true` when `path` is a 64-bit ELF executable with no `PT_INTERP` dynamic linker
+/// segment (covers both fully static and static-PIE musl binaries).
+fn is_static_elf(path: &Path) -> bool {
+    const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+    const ELFCLASS64: u8 = 2;
+    const ELFDATA2LSB: u8 = 1;
+    const PT_INTERP: u32 = 3;
+
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let mut hdr = [0u8; 64];
+    if file.read_exact(&mut hdr).is_err() {
+        return false;
+    }
+    if hdr[0..4] != ELF_MAGIC || hdr[4] != ELFCLASS64 || hdr[5] != ELFDATA2LSB {
+        return false;
+    }
+    let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap_or([0; 8]));
+    let e_phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap_or([0; 2]));
+    let e_phnum = u16::from_le_bytes(hdr[56..58].try_into().unwrap_or([0; 2]));
+    if e_phoff == 0 || e_phentsize < 4 || e_phnum == 0 || e_phnum > 1024 {
+        return false;
+    }
+    for i in 0..u64::from(e_phnum) {
+        let off = e_phoff.saturating_add(i.saturating_mul(u64::from(e_phentsize)));
+        if file.seek(SeekFrom::Start(off)).is_err() {
+            return false;
+        }
+        let mut p_type_bytes = [0u8; 4];
+        if file.read_exact(&mut p_type_bytes).is_err() {
+            return false;
+        }
+        if u32::from_le_bytes(p_type_bytes) == PT_INTERP {
+            return false;
+        }
+    }
+    true
 }
 
 fn resolve_kernel_path(explicit: Option<&Path>, default_assets_dir: &Path) -> Result<PathBuf> {
@@ -889,5 +965,94 @@ mod tests {
             align_up(PMEM_ALIGNMENT_BYTES + 1, PMEM_ALIGNMENT_BYTES),
             2 * PMEM_ALIGNMENT_BYTES
         );
+    }
+
+    #[test]
+    fn inject_pumice_runtime_never_writes_through_dangling_symlinks_to_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_dir = tmp.path().join("host-secret");
+        fs::create_dir_all(&host_dir).unwrap();
+        let canary_hostname = host_dir.join("hostname");
+        let canary_hosts = host_dir.join("hosts");
+        let canary_env = host_dir.join("env");
+        let canary_wd = host_dir.join("workdir");
+        let canary_cfg = host_dir.join("cfg.json");
+
+        let rootfs = tmp.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("etc/pumice")).unwrap();
+        symlink(&canary_hostname, rootfs.join("etc/hostname")).unwrap();
+        symlink(&canary_hosts, rootfs.join("etc/hosts")).unwrap();
+        symlink(&canary_env, rootfs.join("etc/pumice/env")).unwrap();
+        symlink(&canary_wd, rootfs.join("etc/pumice/workdir")).unwrap();
+        symlink(&canary_cfg, rootfs.join("etc/pumice/image-config.json")).unwrap();
+
+        let fake_agent = tmp.path().join("fake-agent");
+        fs::write(&fake_agent, b"agent-bytes").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut env_map = BTreeMap::new();
+        env_map.insert("FOO".to_string(), "bar".to_string());
+        let cfg = OciImageConfig {
+            source_ref: "evil:latest".to_string(),
+            oci_digest: "sha256:0000".to_string(),
+            env: env_map,
+            working_dir: Some("/app".to_string()),
+            ..OciImageConfig::default()
+        };
+
+        inject_pumice_runtime(&rootfs, &fake_agent, &cfg, "evil").unwrap();
+
+        // None of the host canary targets may be created or modified!
+        for canary in [
+            &canary_hostname,
+            &canary_hosts,
+            &canary_env,
+            &canary_wd,
+            &canary_cfg,
+        ] {
+            assert!(
+                !canary.exists(),
+                "host escape! symlink target was created: {}",
+                canary.display()
+            );
+        }
+        // Baked pumice metadata files inside rootfs must be real regular files, not symlinks.
+        assert!(
+            fs::symlink_metadata(rootfs.join("etc/pumice/env"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            fs::read_to_string(rootfs.join("etc/pumice/workdir")).unwrap(),
+            "/app\n"
+        );
+    }
+
+    #[test]
+    fn is_static_elf_distinguishes_static_from_dynamic_interp() {
+        let tmp = tempfile::tempdir().unwrap();
+        let make_elf = |p_type: u32| -> Vec<u8> {
+            let mut bytes = vec![0u8; 64 + 56];
+            bytes[0..4].copy_from_slice(b"\x7fELF");
+            bytes[4] = 2; // ELFCLASS64
+            bytes[5] = 1; // ELFDATA2LSB
+            bytes[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+            bytes[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+            bytes[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+            bytes[64..68].copy_from_slice(&p_type.to_le_bytes());
+            bytes
+        };
+
+        let static_bin = tmp.path().join("static-agent");
+        fs::write(&static_bin, make_elf(1)).unwrap(); // PT_LOAD only
+        assert!(is_static_elf(&static_bin));
+
+        let dynamic_bin = tmp.path().join("dynamic-agent");
+        fs::write(&dynamic_bin, make_elf(3)).unwrap(); // PT_INTERP
+        assert!(!is_static_elf(&dynamic_bin));
+
+        let script = tmp.path().join("script");
+        fs::write(&script, b"#!/bin/sh\n").unwrap();
+        assert!(!is_static_elf(&script));
     }
 }
