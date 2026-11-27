@@ -645,14 +645,14 @@ impl Vmm {
             // Discard private CoW pages via `MADV_DONTNEED` so dirty EPT SPTEs are zapped
             // BEFORE `KVM_CLEAR_DIRTY_LOG`.
             let t_rev0 = std::time::Instant::now();
-            let dirty_pages_discarded = match kvm_vm.guest_memory().revert_dirty_pages(&dirty_bitmap)
-            {
-                Ok(n) => n,
-                Err(err) => {
-                    let _ = kvm_vm.finish_restore_vcpu_states();
-                    return Err(RollbackError::RevertMemory(err));
-                }
-            };
+            let dirty_pages_discarded =
+                match kvm_vm.guest_memory().revert_dirty_pages(&dirty_bitmap) {
+                    Ok(n) => n,
+                    Err(err) => {
+                        let _ = kvm_vm.finish_restore_vcpu_states();
+                        return Err(RollbackError::RevertMemory(err));
+                    }
+                };
             let madv_us = t_rev0.elapsed().as_micros();
             let t_clr0 = std::time::Instant::now();
             if let Err(err) = kvm_vm.clear_dirty_log(&dirty_bitmap) {
@@ -720,7 +720,7 @@ impl Vmm {
             let t_res0 = std::time::Instant::now();
             if was_running {
                 self.device_manager.kick_virtio_devices();
-                kvm_vm.resume_vcpus().map_err(RollbackError::ResumeVcpus)?;
+                kvm_vm.resume_vcpus_async();
                 self.instance_info.state = VmState::Running;
             }
             let res_us = t_res0.elapsed().as_micros();
@@ -728,8 +728,9 @@ impl Vmm {
             let rollback_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
             debug!(
                 "rollback breakdown: total={rollback_us}us pages={dirty_pages_discarded} \
-                 pause={pause_us}us bitmap={bmp_us}us revert={rev_us}us(madv={madv_us}us,clear={clear_us}us) \
-                 vcpu={vcpu_us}us vm={vm_us}us dev={dev_us}us resume={res_us}us"
+                 pause={pause_us}us bitmap={bmp_us}us \
+                 revert={rev_us}us(madv={madv_us}us,clear={clear_us}us) vcpu={vcpu_us}us \
+                 vm={vm_us}us dev={dev_us}us resume={res_us}us"
             );
             Ok(RollbackResult {
                 epoch_id: self.rollback_epoch,

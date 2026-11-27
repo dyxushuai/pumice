@@ -117,7 +117,10 @@ fn madvise_dontneed_batch(iovecs: &[libc::iovec]) -> Result<bool, MemoryError> {
             } else {
                 let err = io::Error::last_os_error();
                 let raw = err.raw_os_error();
-                if !matches!(raw, Some(libc::ENOSYS | libc::EBADF | libc::EINVAL | libc::EPERM)) {
+                if !matches!(
+                    raw,
+                    Some(libc::ENOSYS | libc::EBADF | libc::EINVAL | libc::EPERM)
+                ) {
                     return Err(MemoryError::Madvise(err));
                 }
             }
@@ -549,6 +552,10 @@ pub struct GuestRegionMmap {
     /// `memcpy` rollback of small file-backed dirty sets (keeps hot EPT entries warm and avoids
     /// per-extent `MADV_DONTNEED` + KVM `mmu_notifier` TLB shootdowns).
     ro_backing_view: Option<ReadOnlyBackingView>,
+    /// Per-host-page bitmap of 4 KiB pages strictly inside `SEEK_HOLE` intervals of the snapshot
+    /// backing file (guaranteed `0x00` in `C0`), enabling zero-read `memset(0)` restores instead
+    /// of faulting `ro_backing_view`.
+    file_zero_pages: Vec<u64>,
 }
 
 impl Deref for GuestRegionMmap {
@@ -613,6 +620,7 @@ impl GuestRegionMmap {
                 .ok_or(MemoryError::VmMemoryError)?,
             anon_thp_chunks: Vec::new(),
             ro_backing_view: None,
+            file_zero_pages: Vec::new(),
         })
     }
 
@@ -643,6 +651,11 @@ impl GuestRegionMmap {
             )
         };
         if ptr != libc::MAP_FAILED {
+            // Disable sequential fault-around / readahead on scattered 4 KiB rollback reads.
+            // SAFETY: `ptr`..`ptr + len` is a valid mapping just created by `mmap`.
+            unsafe {
+                let _ = libc::madvise(ptr, len, libc::MADV_RANDOM);
+            }
             self.ro_backing_view = Some(ReadOnlyBackingView {
                 ptr: ptr.cast::<u8>(),
                 len,
@@ -676,6 +689,10 @@ impl GuestRegionMmap {
             return;
         };
 
+        let page_size = host_page_size();
+        let total_pages = region_size / page_size;
+        let mut zero_pages = vec![0u64; total_pages.div_ceil(64)];
+        let mut has_zero_pages = false;
         let mut hole_ranges: Vec<(usize, usize)> = Vec::new();
         let mut cursor = file_start;
         while cursor < region_end {
@@ -704,6 +721,30 @@ impl GuestRegionMmap {
             if hole_end > hole_start {
                 let rel_start = u64_to_usize(hole_start - file_start);
                 let rel_end = u64_to_usize(hole_end - file_start);
+                // Record exact host-page-aligned holes strictly inside `[rel_start, rel_end)`.
+                let page_start = align_up!(rel_start, page_size) / page_size;
+                let page_end = align_down!(rel_end, page_size) / page_size;
+                if page_end > page_start {
+                    has_zero_pages = true;
+                    let mut p = page_start;
+                    while p < page_end {
+                        let word = p / 64;
+                        let bit = p % 64;
+                        if bit == 0 && page_end - p >= 64 {
+                            zero_pages[word] = u64::MAX;
+                            p += 64;
+                        } else {
+                            let take = (64 - bit).min(page_end - p);
+                            let mask = if take == 64 {
+                                u64::MAX
+                            } else {
+                                ((1u64 << take) - 1) << bit
+                            };
+                            zero_pages[word] |= mask;
+                            p += take;
+                        }
+                    }
+                }
                 let aligned_start = align_up!(rel_start, thp_chunk);
                 let aligned_end = align_down!(rel_end, thp_chunk);
                 if aligned_end > aligned_start {
@@ -719,6 +760,10 @@ impl GuestRegionMmap {
         // SAFETY: `fd` is valid.
         unsafe {
             let _ = libc::lseek(fd, 0, libc::SEEK_SET);
+        }
+
+        if has_zero_pages {
+            self.file_zero_pages = zero_pages;
         }
 
         if hole_ranges.is_empty() {
@@ -979,7 +1024,9 @@ impl GuestRegionMmapExt {
     /// Computes maximal contiguous 2 MiB-aligned `(byte_offset, byte_len, is_anon_thp)` runs for
     /// a restored `GuestRegionMmap` that has anonymous THP hole overlays. Returns empty when the
     /// region has no THP overlays or cannot be evenly divided into 2 MiB chunks.
-    pub(crate) fn compute_thp_subslot_layout(region: &GuestRegionMmap) -> Vec<(usize, usize, bool)> {
+    pub(crate) fn compute_thp_subslot_layout(
+        region: &GuestRegionMmap,
+    ) -> Vec<(usize, usize, bool)> {
         let mask = &region.anon_thp_chunks;
         if mask.is_empty() {
             return Vec::new();
@@ -1820,10 +1867,12 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                     .subslice(off, step)
                     .map_err(|e| MemoryError::WriteMemory(GuestMemoryError::from(e)))?;
                 sub.copy_to(&mut page_buf[..step]);
-                let is_zero = page_buf[..step]
-                    .chunks_exact(8)
-                    .all(|w| w == [0u8; 8])
-                    && page_buf[..step].chunks_exact(8).remainder().iter().all(|&b| b == 0);
+                let is_zero = page_buf[..step].chunks_exact(8).all(|w| w == [0u8; 8])
+                    && page_buf[..step]
+                        .chunks_exact(8)
+                        .remainder()
+                        .iter()
+                        .all(|&b| b == 0);
 
                 if is_zero {
                     if write_size > 0 {
@@ -1986,22 +2035,20 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                                 .chunks_exact(pages_per_thp)
                                 .enumerate()
                             {
-                                // 8-byte-at-a-time SWAR check for untouched 2 MiB sparse hole.
-                                let any_set = chunk_bytes.chunks_exact(8).any(|c| {
-                                    (u64::from_ne_bytes(c.try_into().unwrap())
-                                        & 0x0101_0101_0101_0101)
-                                        != 0
-                                });
-                                if !any_set {
+                                // Single-pass 8-byte-at-a-time SWAR check for untouched or fully
+                                // populated 2 MiB anonymous THP chunk.
+                                let mut any_bits = 0u64;
+                                let mut all_bits = 0x0101_0101_0101_0101u64;
+                                for &c in chunk_bytes.as_chunks::<8>().0 {
+                                    let v = u64::from_ne_bytes(c) & 0x0101_0101_0101_0101;
+                                    any_bits |= v;
+                                    all_bits &= v;
+                                }
+                                if any_bits == 0 {
                                     continue;
                                 }
                                 let w_base = chunk_idx * words_per_thp;
-                                let all_set = chunk_bytes.chunks_exact(8).all(|c| {
-                                    (u64::from_ne_bytes(c.try_into().unwrap())
-                                        & 0x0101_0101_0101_0101)
-                                        == 0x0101_0101_0101_0101
-                                });
-                                if all_set {
+                                if all_bits == 0x0101_0101_0101_0101 {
                                     for w in &mut words[w_base..w_base + words_per_thp] {
                                         *w = u64::MAX;
                                     }
@@ -2132,17 +2179,64 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                 let slot_base = ptr_guard.as_ptr();
                 let anon_thp = &region.inner.anon_thp_chunks;
                 let ro_view = region.inner.ro_backing_view.as_ref();
+                let zero_pages = &region.inner.file_zero_pages;
                 // Hybrid file-backed revert thresholds:
-                // - Tiny scattered file extents (`<= SMALL_FILE_EXTENT_MAX_PAGES` = 64 KiB, up to
-                //   `MEMCPY_BUDGET_PAGES` = 2 MiB total) are restored in place via `memcpy` from
-                //   `ro_backing_view`, eliminating ~95% of `MADV_DONTNEED` / KVM `mmu_notifier`
-                //   invalidations while keeping hot kernel/agent EPT entries warm.
-                // - Larger contiguous file extents (`> 64 KiB`, e.g. buffers/folios) and all
+                // - Tiny scattered file extents (`<= SMALL_FILE_EXTENT_MAX_PAGES` = 32 KiB, up to
+                //   `MEMCPY_BUDGET_PAGES` = 3 MiB total, prioritized smallest-first if the budget
+                //   would otherwise be exceeded) are restored in place: known `SEEK_HOLE` zero
+                //   pages use zero-read `memset(0)` (`write_bytes`) while data pages `memcpy` from
+                //   `ro_backing_view`. This eliminates ~95% of per-extent `MADV_DONTNEED` / KVM
+                //   `mmu_notifier` EPT TLB shootdowns while keeping hot kernel/agent EPT entries
+                //   warm and never starving 1-page extents behind larger ones.
+                // - Larger contiguous file extents (`> 32 KiB`, e.g. buffers/folios) and all dirty
                 //   2 MiB `anon_thp` sparse holes are discarded via `MADV_DONTNEED` in a single
-                //   small batch (typically 2-8 iovecs), avoiding DRAM copy bandwidth and returning
-                //   multi-MiB private pages to the OS immediately.
+                //   small `process_madvise` batch, returning multi-MiB private pages to the OS
+                //   immediately without zapping surrounding clean PTEs.
                 const SMALL_FILE_EXTENT_MAX_PAGES: usize = 8;
                 const MEMCPY_BUDGET_PAGES: usize = 768;
+                const MAX_FILE_GAP_PAGES: usize = 8;
+
+                let restore_file_extent_in_place =
+                    |ro: &ReadOnlyBackingView, start_page: usize, end_page: usize| -> usize {
+                        let is_zero = |p: usize| -> bool {
+                            zero_pages
+                                .get(p / 64)
+                                .is_some_and(|&w| (w & (1u64 << (p % 64))) != 0)
+                        };
+                        let mut z_pages = 0usize;
+                        let mut cur = start_page;
+                        while cur < end_page {
+                            let zero_run = is_zero(cur);
+                            let run_start = cur;
+                            cur += 1;
+                            while cur < end_page && is_zero(cur) == zero_run {
+                                cur += 1;
+                            }
+                            let byte_offset = run_start * page_size;
+                            let byte_len = (cur - run_start) * page_size;
+                            if zero_run {
+                                // SAFETY: vCPUs are paused; `slot_base` covers `slot_len` bytes,
+                                // `byte_offset + byte_len <= slot_len`, and `zero_pages` only marks
+                                // pages strictly inside `SEEK_HOLE` intervals of `C0`.
+                                unsafe {
+                                    std::ptr::write_bytes(slot_base.add(byte_offset), 0, byte_len);
+                                }
+                                z_pages += cur - run_start;
+                            } else {
+                                // SAFETY: vCPUs are paused; `ro.ptr` and `slot_base` are disjoint
+                                // mappings of at least `slot_len` bytes, and
+                                // `byte_offset + byte_len <= slot_len`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        ro.ptr.add(byte_offset),
+                                        slot_base.add(byte_offset),
+                                        byte_len,
+                                    );
+                                }
+                            }
+                        }
+                        z_pages
+                    };
 
                 if !anon_thp.is_empty() && region.slot_size == region.size() {
                     let pages_per_thp = GUEST_MEMORY_ALIGNMENT / page_size;
@@ -2196,39 +2290,86 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                     }
                     let thp_iov_count = iovecs.len();
 
-                    // 2. Hybrid file-backed revert: `memcpy` small scattered extents (within
-                    // `MEMCPY_BUDGET_PAGES`) and batch large contiguous extents into `MADV_DONTNEED`.
+                    // 2. Hybrid file-backed revert: restore tiny scattered extents in place
+                    // (prioritizing smallest extents first when over budget so 1-page extents are
+                    // never evicted into per-page `MADV_DONTNEED` iovecs) and batch larger
+                    // contiguous extents into `MADV_DONTNEED` alongside the dirty `anon_thp`
+                    // chunks.
                     let mut memcpy_pages = 0usize;
-                    let mut large_file_extents: Vec<(usize, usize)> = Vec::new();
+                    let mut zeroed_pages = 0usize;
+                    let mut large_file_extents: Vec<(usize, usize)> = Vec::with_capacity(16);
                     let can_memcpy = ro_view.is_some_and(|ro| ro.len >= slot_len);
-                    for (start_page, end_page) in exact_file_extents {
-                        let cnt = end_page - start_page;
-                        if can_memcpy
-                            && cnt <= SMALL_FILE_EXTENT_MAX_PAGES
-                            && memcpy_pages + cnt <= MEMCPY_BUDGET_PAGES
-                        {
-                            let ro = ro_view.unwrap();
-                            let byte_offset = start_page * page_size;
-                            let byte_len = cnt * page_size;
-                            // SAFETY: vCPUs are paused; `ro.ptr` and `slot_base` are disjoint
-                            // mappings of at least `slot_len` bytes, and
-                            // `byte_offset + byte_len <= slot_len`.
-                            unsafe {
-                                std::ptr::copy_nonoverlapping(
-                                    ro.ptr.add(byte_offset),
-                                    slot_base.add(byte_offset),
-                                    byte_len,
-                                );
+                    let small_candidates_total: usize = if can_memcpy {
+                        exact_file_extents
+                            .iter()
+                            .map(|&(s, e)| e - s)
+                            .filter(|&cnt| cnt <= SMALL_FILE_EXTENT_MAX_PAGES)
+                            .sum()
+                    } else {
+                        0
+                    };
+                    if can_memcpy && small_candidates_total <= MEMCPY_BUDGET_PAGES {
+                        let ro = ro_view.unwrap();
+                        for (start_page, end_page) in exact_file_extents {
+                            let cnt = end_page - start_page;
+                            if cnt <= SMALL_FILE_EXTENT_MAX_PAGES {
+                                zeroed_pages +=
+                                    restore_file_extent_in_place(ro, start_page, end_page);
+                                memcpy_pages += cnt;
+                            } else {
+                                large_file_extents.push((start_page, end_page));
                             }
-                            memcpy_pages += cnt;
-                        } else {
-                            large_file_extents.push((start_page, end_page));
                         }
+                    } else if can_memcpy {
+                        let ro = ro_view.unwrap();
+                        // Pick the largest per-extent size cutoff `max_cnt` whose cumulative small
+                        // extents fit in `MEMCPY_BUDGET_PAGES` (preserving address order for
+                        // `large_file_extents` coalescing).
+                        let mut hist = [0usize; SMALL_FILE_EXTENT_MAX_PAGES + 1];
+                        for &(s, e) in &exact_file_extents {
+                            let cnt = e - s;
+                            if cnt <= SMALL_FILE_EXTENT_MAX_PAGES {
+                                hist[cnt] += cnt;
+                            }
+                        }
+                        let mut acc = 0usize;
+                        let mut full_tier = 0usize;
+                        for (sz, &pages) in hist
+                            .iter()
+                            .enumerate()
+                            .take(SMALL_FILE_EXTENT_MAX_PAGES + 1)
+                            .skip(1)
+                        {
+                            if acc + pages <= MEMCPY_BUDGET_PAGES {
+                                acc += pages;
+                                full_tier = sz;
+                            } else {
+                                break;
+                            }
+                        }
+                        let mut partial_budget = MEMCPY_BUDGET_PAGES - acc;
+                        for (start_page, end_page) in exact_file_extents {
+                            let cnt = end_page - start_page;
+                            if cnt <= full_tier {
+                                zeroed_pages +=
+                                    restore_file_extent_in_place(ro, start_page, end_page);
+                                memcpy_pages += cnt;
+                            } else if cnt == full_tier + 1 && cnt <= partial_budget {
+                                zeroed_pages +=
+                                    restore_file_extent_in_place(ro, start_page, end_page);
+                                memcpy_pages += cnt;
+                                partial_budget -= cnt;
+                            } else {
+                                large_file_extents.push((start_page, end_page));
+                            }
+                        }
+                    } else {
+                        large_file_extents = exact_file_extents;
                     }
 
-                    // Coalesce remaining `MADV_DONTNEED` file extents across tiny gaps (<= 8 pages).
-                    const MAX_FILE_GAP_PAGES: usize = 8;
-                    let mut coalesced: Vec<(usize, usize)> = Vec::new();
+                    // Coalesce remaining large `MADV_DONTNEED` file extents across tiny gaps
+                    // (`<= MAX_FILE_GAP_PAGES`) without crossing into `anon_thp` chunks.
+                    let mut coalesced: Vec<(usize, usize)> = Vec::with_capacity(8);
                     for (start_page, end_page) in large_file_extents {
                         let chunk = start_page / pages_per_thp;
                         if let Some(last) = coalesced.last_mut()
@@ -2261,7 +2402,8 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                     crate::logger::debug!(
                         "revert_dirty_pages: thp_iovs={thp_iov_count} file_iovs={file_iov_count} \
                          file_dirty_pages={file_dirty_pages} memcpy_pages={memcpy_pages} \
-                         total_dirty_pages={total_dirty_pages} pm={pmadv}"
+                         zeroed_pages={zeroed_pages} total_dirty_pages={total_dirty_pages} \
+                         pm={pmadv}"
                     );
                 } else if let Some(ro) = ro_view
                     && region.slot_size == region.size()
@@ -2269,17 +2411,7 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                     && extents.iter().map(|&(_, cnt)| cnt).sum::<usize>() <= MEMCPY_BUDGET_PAGES
                 {
                     for (start_page, page_cnt) in extents {
-                        let byte_offset = start_page * page_size;
-                        let byte_len = page_cnt * page_size;
-                        // SAFETY: vCPUs are paused; `ro.ptr` and `slot_base` are disjoint mappings
-                        // of at least `slot_len` bytes, and `byte_offset + byte_len <= slot_len`.
-                        unsafe {
-                            std::ptr::copy_nonoverlapping(
-                                ro.ptr.add(byte_offset),
-                                slot_base.add(byte_offset),
-                                byte_len,
-                            );
-                        }
+                        let _ = restore_file_extent_in_place(ro, start_page, start_page + page_cnt);
                     }
                 } else if extents.len() > MADV_EXTENT_THRESHOLD {
                     // SAFETY: `slot_base` and `slot_len` cover an existing page-aligned
@@ -4167,6 +4299,136 @@ mod tests {
             mem.read_slice(&mut page_buf, GuestAddress((p * page_size) as u64))
                 .unwrap();
             assert!(page_buf.iter().all(|&b| b == 0x5a));
+        }
+    }
+
+    #[test]
+    fn test_revert_dirty_pages_sparse_zero_hole_fast_path_and_budget() {
+        use std::io::{Seek, SeekFrom};
+
+        let page_size = host_page_size();
+        let pages_per_thp = GUEST_MEMORY_ALIGNMENT / page_size;
+        // 8 MiB sparse snapshot:
+        // - Chunk 0 (0..2 MiB): mixed non-zero data pages + sparse 4 KiB zero holes.
+        // - Chunk 1 (2..4 MiB): pure 2 MiB sparse hole (becomes `anon_thp`).
+        // - Chunk 2..4 (4..8 MiB): mixed data pages so we can also exceed MEMCPY_BUDGET_PAGES with
+        //   small extents and exercise the smallest-first priority budget path.
+        let total_size = 4 * GUEST_MEMORY_ALIGNMENT;
+        let num_pages = total_size / page_size;
+        let mut file = TempFile::new().unwrap().into_file();
+        file.set_len(total_size as u64).unwrap();
+
+        let data_pattern = vec![0x3cu8; page_size];
+        // Write non-zero pages at page 0 and page 128 in chunk 0, leaving pages 1..128 and
+        // 129..512 as sparse filesystem holes.
+        for p in [0usize, 128] {
+            file.seek(SeekFrom::Start((p * page_size) as u64)).unwrap();
+            file.write_all(&data_pattern).unwrap();
+        }
+        // Write non-zero pages across chunks 2 and 3 (pages 1024..2048).
+        file.seek(SeekFrom::Start((2 * pages_per_thp * page_size) as u64))
+            .unwrap();
+        file.write_all(&vec![0x7eu8; 2 * GUEST_MEMORY_ALIGNMENT])
+            .unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let regions = vec![(GuestAddress(0), total_size)];
+        let mem =
+            into_region_ext(snapshot_file(file, &regions, true, HugePageConfig::None).unwrap());
+        assert!(mem.is_rollback_eligible());
+
+        let region0 = mem.iter().next().unwrap();
+        assert_eq!(region0.inner.anon_thp_chunks.len(), 4);
+        assert!(!region0.inner.anon_thp_chunks[0]);
+        assert!(region0.inner.anon_thp_chunks[1]);
+        assert!(!region0.inner.anon_thp_chunks[2]);
+        assert!(!region0.inner.anon_thp_chunks[3]);
+
+        // Case 1: Mutate non-zero data pages, 4 KiB sparse hole pages inside chunk 0, and pages
+        // inside the `anon_thp` chunk 1; verify exact byte-for-byte revert.
+        let dirty_pages = [
+            0usize,
+            1,
+            2,
+            127,
+            128,
+            129,
+            pages_per_thp,
+            pages_per_thp + 5,
+        ];
+        let mut bitmap = vec![vec![0u64; num_pages.div_ceil(64)]];
+        for p in dirty_pages {
+            mem.write_slice(
+                &vec![0xddu8; page_size],
+                GuestAddress((p * page_size) as u64),
+            )
+            .unwrap();
+            bitmap[0][p / 64] |= 1u64 << (p % 64);
+        }
+        let discarded = mem.revert_dirty_pages(&bitmap).unwrap();
+        assert_eq!(discarded, dirty_pages.len() as u64);
+
+        let mut page_buf = vec![0u8; page_size];
+        for p in dirty_pages {
+            mem.read_slice(&mut page_buf, GuestAddress((p * page_size) as u64))
+                .unwrap();
+            let expected = if p == 0 || p == 128 { 0x3cu8 } else { 0x00u8 };
+            assert!(
+                page_buf.iter().all(|&b| b == expected),
+                "page {p} did not revert to {expected:#x}"
+            );
+        }
+
+        // Case 2: Over-budget small extents (> 768 pages of <= 8-page extents across chunks 0, 2,
+        // 3) — verify smallest-first budget prioritization and MADV_DONTNEED spillover both revert
+        // every page cleanly to C0.
+        let mut bitmap2 = vec![vec![0u64; num_pages.div_ceil(64)]];
+        let mut expected_count = 0u64;
+        // 1-page extents in chunk 0 (alternating sparse hole pages)
+        for i in 0..60 {
+            let p = 130 + i * 2;
+            mem.write_slice(
+                &vec![0xeeu8; page_size],
+                GuestAddress((p * page_size) as u64),
+            )
+            .unwrap();
+            bitmap2[0][p / 64] |= 1u64 << (p % 64);
+            expected_count += 1;
+        }
+        // 8-page extents across chunks 2..4 (100 * 8 = 800 pages > 768 budget)
+        for i in 0..100 {
+            let base = 2 * pages_per_thp + i * 10;
+            for off in 0..8 {
+                let p = base + off;
+                mem.write_slice(
+                    &vec![0xbbu8; page_size],
+                    GuestAddress((p * page_size) as u64),
+                )
+                .unwrap();
+                bitmap2[0][p / 64] |= 1u64 << (p % 64);
+                expected_count += 1;
+            }
+        }
+        let discarded2 = mem.revert_dirty_pages(&bitmap2).unwrap();
+        assert_eq!(discarded2, expected_count);
+
+        for i in [0usize, 29, 59] {
+            let p = 130 + i * 2;
+            mem.read_slice(&mut page_buf, GuestAddress((p * page_size) as u64))
+                .unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == 0x00),
+                "hole page {p} not zero"
+            );
+        }
+        for i in [0usize, 49, 99] {
+            let p = 2 * pages_per_thp + i * 10 + 3;
+            mem.read_slice(&mut page_buf, GuestAddress((p * page_size) as u64))
+                .unwrap();
+            assert!(
+                page_buf.iter().all(|&b| b == 0x7e),
+                "data page {p} not 0x7e"
+            );
         }
     }
 }

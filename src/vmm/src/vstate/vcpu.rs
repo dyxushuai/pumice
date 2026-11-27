@@ -271,7 +271,10 @@ impl Vcpu {
         match self.event_receiver.try_recv() {
             // Running ---- Pause ----> Paused
             Ok(VcpuEvent::Pause) => {
-                // Nothing special to do.
+                // Ensure `immediate_exit` is cleared before acknowledging Pause so a subsequent
+                // paused-state command (e.g. `RestoreState` / `ResumeAsync`) never observes a
+                // stale `immediate_exit == 1` left over from a non-EINTR exit race.
+                self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
                 self.response_sender
                     .send(VcpuResponse::Paused)
                     .expect("vcpu channel unexpectedly closed");
@@ -287,6 +290,7 @@ impl Vcpu {
                     .send(VcpuResponse::Resumed)
                     .expect("vcpu channel unexpectedly closed");
             }
+            Ok(VcpuEvent::ResumeAsync) => (),
             // SaveState cannot be performed on a running Vcpu.
             Ok(VcpuEvent::SaveState) => {
                 self.response_sender
@@ -342,7 +346,11 @@ impl Vcpu {
                 // Move to 'running' state.
                 VcpuRunState::Running
             }
+            // Paused ---- ResumeAsync ----> Running (no response ack; preserves any racing Pause's
+            // `immediate_exit` flag set after the caller queued `ResumeAsync`).
+            Ok(VcpuEvent::ResumeAsync) => VcpuRunState::Running,
             Ok(VcpuEvent::Pause) => {
+                self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
                 self.response_sender
                     .send(VcpuResponse::Paused)
                     .expect("vcpu channel unexpectedly closed");
@@ -382,6 +390,10 @@ impl Vcpu {
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::RestoreState(microvm_state, idx)) => {
+                // Guarantee `immediate_exit == 0` while the caller is blocked at the
+                // `finish_restore_vcpu_states` barrier so a subsequent `ResumeAsync` starts
+                // cleanly without clearing any later racing `Pause`.
+                self.kvm_vcpu.fd.set_kvm_immediate_exit(0);
                 #[cfg(target_arch = "x86_64")]
                 {
                     match microvm_state.vcpu_states.get(idx) {
@@ -581,6 +593,12 @@ pub enum VcpuEvent {
     Pause,
     /// Event to resume the Vcpu.
     Resume,
+    /// Event to resume an already-paused Vcpu without sending a `Resumed` acknowledgement.
+    ///
+    /// Used on the in-place rollback hot path after `finish_restore_vcpu_states` has confirmed
+    /// every vCPU is paused with `immediate_exit == 0`, preventing the main thread from blocking
+    /// behind resumed guest execution on a contended CPU core.
+    ResumeAsync,
     /// Event to save the state of a paused Vcpu.
     SaveState,
     /// Event to dump CPU configuration of a paused Vcpu.
@@ -682,6 +700,17 @@ impl VcpuHandle {
             .unwrap()
             .kill(sigrtmin() + VCPU_RTSIG_OFFSET)?;
         Ok(())
+    }
+
+    /// Sends an event to a vCPU that is already known to be paused (`Vcpu::paused()`).
+    ///
+    /// Skips `set_kvm_immediate_exit(1)` and `tgkill(SIGRTMIN)` because the vCPU thread is
+    /// blocked on `event_receiver.recv()`, avoiding spurious signal delivery during KVM state
+    /// restoration and preventing `immediate_exit == 1` warnings on resume.
+    pub fn send_event_paused(&self, event: VcpuEvent) {
+        self.event_sender
+            .send(event)
+            .expect("event sender channel closed on vcpu end.");
     }
 
     /// Returns a reference to the [`Received`] from which the vcpu's responses can be read.
@@ -1227,6 +1256,39 @@ pub(crate) mod tests {
             VcpuEvent::DumpCpuConfig,
             VcpuResponse::NotAllowed(String::new()),
         );
+
+        vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
+    }
+
+    #[test]
+    fn test_vcpu_resume_async_and_racing_pause() {
+        let (_vm, mut vcpu_handle, vcpu_exit_evt) = vcpu_configured_for_boot();
+
+        // Confirm vCPU starts paused and `send_event_paused` keeps `immediate_exit == 0`.
+        vcpu_handle.send_event_paused(VcpuEvent::Pause);
+        assert_eq!(
+            vcpu_handle
+                .response_receiver()
+                .recv_timeout(RECV_TIMEOUT_SEC)
+                .expect("did not receive Paused response"),
+            VcpuResponse::Paused
+        );
+        assert_eq!(vcpu_handle.vcpu_fd.get_kvm_run().immediate_exit, 0);
+
+        // Resume asynchronously without blocking on a `Resumed` response, then immediately queue a
+        // racing `Pause` to verify FIFO ordering and `immediate_exit` preservation.
+        vcpu_handle.send_event_paused(VcpuEvent::ResumeAsync);
+        queue_event_expect_response(&mut vcpu_handle, VcpuEvent::Pause, VcpuResponse::Paused);
+        // Mirror `KvmVm::pause_vcpus` post-barrier clear before next paused-state command.
+        vcpu_handle.vcpu_fd.set_kvm_immediate_exit(0);
+
+        // Repeat a second async resume + pause cycle to confirm no stale responses accumulated.
+        vcpu_handle.send_event_paused(VcpuEvent::ResumeAsync);
+        queue_event_expect_response(&mut vcpu_handle, VcpuEvent::Pause, VcpuResponse::Paused);
+
+        // Validate vcpu handled interrupts gracefully and did not exit.
+        let err = vcpu_exit_evt.read().unwrap_err();
+        assert_eq!(err.raw_os_error().unwrap(), libc::EAGAIN);
 
         vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
     }

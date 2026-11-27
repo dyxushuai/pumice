@@ -354,6 +354,11 @@ impl KvmVm {
         {
             return Err(crate::VmmError::VcpuMessage);
         }
+        // Every vCPU is now blocked in `Vcpu::paused()`. Clear any `immediate_exit = 1` that
+        // `send_event(Pause)` may have written after the vCPU had already popped `Pause`.
+        for handle in handles.iter_mut() {
+            handle.vcpu_fd.set_kvm_immediate_exit(0);
+        }
         Ok(())
     }
 
@@ -379,6 +384,20 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Resumes all vCPUs that are already confirmed paused with `immediate_exit == 0` without
+    /// waiting for a `Resumed` acknowledgement.
+    ///
+    /// Must only be called on the rollback hot path after [`Self::finish_restore_vcpu_states`]
+    /// has established that every vCPU is paused and its response channel is empty. Any
+    /// subsequent `pause_vcpus()` call queues `VcpuEvent::Pause` strictly after `ResumeAsync`
+    /// in FIFO order and sets `immediate_exit = 1` + `SIGRTMIN`, which `ResumeAsync` preserves.
+    pub fn resume_vcpus_async(&self) {
+        let handles = self.vcpus_handles();
+        for handle in handles.iter() {
+            handle.send_event_paused(crate::VcpuEvent::ResumeAsync);
+        }
+    }
+
     /// Dispatches `VcpuEvent::RestoreState` to all paused vCPU threads without waiting for
     /// completion so host memory rollback (`madvise`) can execute in parallel with KVM vCPU
     /// register/MSR/XSAVE restoration. Must be paired with [`Self::finish_restore_vcpu_states`].
@@ -388,7 +407,7 @@ impl KvmVm {
     ) -> Result<(), crate::persist::RollbackError> {
         use crate::persist::RollbackError;
 
-        let mut handles = self.vcpus_handles();
+        let handles = self.vcpus_handles();
         if handles.len() != state.vcpu_states.len() {
             return Err(RollbackError::VcpuCountMismatch {
                 live: handles.len(),
@@ -396,10 +415,8 @@ impl KvmVm {
             });
         }
 
-        for (idx, handle) in handles.iter_mut().enumerate() {
-            handle
-                .send_event(crate::VcpuEvent::RestoreState(Arc::clone(state), idx))
-                .map_err(RollbackError::SignalVcpu)?;
+        for (idx, handle) in handles.iter().enumerate() {
+            handle.send_event_paused(crate::VcpuEvent::RestoreState(Arc::clone(state), idx));
         }
         Ok(())
     }
@@ -811,9 +828,8 @@ impl KvmVm {
             };
             // SAFETY: `vm_raw_fd` is a valid KVM VM fd, `arg` matches `struct kvm_clear_dirty_log`,
             // and `words[first_nz..]` covers `clear_pages` bits for the duration of the ioctl.
-            let ret = unsafe {
-                libc::ioctl(vm_raw_fd, KVM_CLEAR_DIRTY_LOG as libc::Ioctl, &mut arg)
-            };
+            let ret =
+                unsafe { libc::ioctl(vm_raw_fd, KVM_CLEAR_DIRTY_LOG as libc::Ioctl, &mut arg) };
             if ret < 0 {
                 return Err(VmError::GetDirtyLog(vmm_sys_util::errno::Error::last()));
             }
@@ -842,7 +858,11 @@ impl KvmVm {
                         continue;
                     }
                     let num_pages = mem_slot.slice.len() / page_size;
-                    clear_slot(mem_slot.slot, num_pages, &region_bitmap[region.slot_words(i)])?;
+                    clear_slot(
+                        mem_slot.slot,
+                        num_pages,
+                        &region_bitmap[region.slot_words(i)],
+                    )?;
                 }
             }
         }
