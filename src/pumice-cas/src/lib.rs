@@ -1,0 +1,63 @@
+//! Host-side content-addressed storage (CAS) workspace engine for Pumice (Path B-2).
+//!
+//! Per ADR 0003, Pumice keeps FUSE out of the microVM guest execution hot path and runs
+//! content-addressed workspace storage, zero-copy branching, incremental delta diff/sync,
+//! and safe reviewable patch/merge-back strictly on the host control plane.
+//!
+//! All archive ingestion, directory walking, checkout, incremental sync, and host merge-back
+//! enforce Invariant I7 hardening: `O_NOFOLLOW`, component-wise `symlink_metadata`, canonical
+//! root confinement, multi-hop symlink escape detection, rejection of hardlinks/FIFOs/devices,
+//! bounded stream limits, and `.git` directory protection.
+
+mod archive_io;
+pub mod delta;
+pub mod diff;
+pub mod error;
+pub mod git;
+mod host_fs;
+pub mod merge;
+pub mod object;
+pub mod patch;
+mod path_guard;
+pub mod store;
+pub mod types;
+
+pub use delta::{DeltaBundle, DeltaPlan, DeltaWrite, SyncOptions, SyncStats, TreeManifest};
+pub use diff::{DiffEntry, DiffStats, TreeDiff};
+pub use error::{CasError, DriftReason, HostDriftConflict, Result};
+pub use git::{
+    AllowDirtyWorktree, GitMergeMode, GitMergeResult, GitRepoStatus, GitSnapshotResult,
+    inspect_git_repo,
+};
+pub use merge::{
+    BranchMergeOutcome, MergeBackOptions, MergeBackPlan, MergeBackResult, MergeConflict,
+    MergeConflictKind, MergeOutcome, MergeStrategy,
+};
+pub use object::{Commit, FlatEntry, GcStats, NodeEntry, ObjectStore, TreeNode};
+pub use patch::UnifiedDiffOptions;
+pub use store::{
+    BranchInfo, CheckoutMode, CheckoutOptions, CheckoutStats, CommitOptions, CommitResult,
+    IngestOptions, SnapshotResult, WorkspaceStore,
+};
+pub use types::{
+    BranchName, CasLimits, Compression, DEFAULT_MAX_BYTES, DEFAULT_MAX_FILE_BYTES,
+    DEFAULT_MAX_FILES, DEFAULT_MAX_PATH_DEPTH, DEFAULT_MAX_SYMLINK_DEPTH, Digest, DriftPolicy,
+    EntryMode, GitDirPolicy, RelPath,
+};
+
+// Compile-time guarantees that primary library types remain `Send + Sync + 'static`.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    assert_send_sync::<CasError>();
+    assert_send_sync::<Digest>();
+    assert_send_sync::<RelPath>();
+    assert_send_sync::<BranchName>();
+    assert_send_sync::<ObjectStore>();
+    assert_send_sync::<WorkspaceStore>();
+    assert_send_sync::<TreeDiff>();
+    assert_send_sync::<DeltaPlan>();
+    assert_send_sync::<DeltaBundle>();
+    assert_send_sync::<MergeOutcome>();
+    assert_send_sync::<MergeBackPlan>();
+    assert_send_sync::<GitMergeResult>();
+};
