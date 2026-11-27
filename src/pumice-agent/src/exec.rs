@@ -713,9 +713,14 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
                 format!("{dir}/{}", req.argv[0])
             };
             if let Ok(c_cand) = CString::new(candidate) {
-                // SAFETY: `c_cand` is a valid NUL-terminated path string.
-                let ok = unsafe { libc::access(c_cand.as_ptr(), libc::X_OK) == 0 };
-                if ok {
+                // SAFETY: `c_cand` is a valid NUL-terminated path string and `st` is POD.
+                let is_exec_file = unsafe {
+                    let mut st: libc::stat = std::mem::zeroed();
+                    libc::stat(c_cand.as_ptr(), &raw mut st) == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && libc::access(c_cand.as_ptr(), libc::X_OK) == 0
+                };
+                if is_exec_file {
                     resolved = Some(c_cand);
                     break;
                 }
@@ -727,8 +732,10 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
     let mut argv_ptrs: Vec<*const libc::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(ptr::null());
 
-    let (out_r, out_w) = make_pipe(libc::O_CLOEXEC)?;
-    let (err_r, err_w) = make_pipe(libc::O_CLOEXEC)?;
+    let (out_r, out_w_raw) = make_pipe(libc::O_CLOEXEC)?;
+    let (err_r, err_w_raw) = make_pipe(libc::O_CLOEXEC)?;
+    let out_w = ensure_fd_above_stdio(out_w_raw)?;
+    let err_w = ensure_fd_above_stdio(err_w_raw)?;
     let _ = set_nonblock_cloexec(out_r.as_raw_fd());
     let _ = set_nonblock_cloexec(err_r.as_raw_fd());
 
@@ -863,6 +870,22 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
     Ok((pid, out_r, err_r))
 }
 
+fn ensure_fd_above_stdio(fd: OwnedFd) -> Result<OwnedFd, String> {
+    if fd.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(fd);
+    }
+    // SAFETY: valid open fd; `F_DUPFD_CLOEXEC` duplicates it to an fd >= 3 with `O_CLOEXEC`.
+    let dup = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup < 0 {
+        return Err(format!(
+            "fcntl(F_DUPFD_CLOEXEC) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: `dup` is a freshly duplicated valid fd owned by us; `fd` drops and closes original.
+    Ok(unsafe { OwnedFd::from_raw_fd(dup) })
+}
+
 fn make_pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), String> {
     let mut fds = [0 as RawFd; 2];
     // SAFETY: valid 2-element array for Linux pipe2.
@@ -891,4 +914,45 @@ pub fn epoll_del(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+
+    #[test]
+    fn spawn_child_skips_directory_matching_binary_in_path() {
+        let dir =
+            std::env::temp_dir().join(format!("pumice-agent-path-test-{}", std::process::id()));
+        let fake_echo_dir = dir.join("echo");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&fake_echo_dir).unwrap();
+
+        let req = ExecStart {
+            timeout_ms: 5000,
+            cwd: "/".to_string(),
+            argv: vec!["echo".to_string(), "path-ok".to_string()],
+            env: vec![(
+                "PATH".to_string(),
+                format!("{}:/usr/bin:/bin", dir.display()),
+            )],
+            initial_data_credit: 0,
+        };
+        let (pid, out_r, _err_r) = spawn_child(&req).expect("should skip dir and exec /bin/echo");
+
+        // Reap child and read stdout.
+        let mut status = 0;
+        // SAFETY: valid child pid.
+        unsafe {
+            libc::waitpid(pid, &raw mut status, 0);
+        }
+        let mut out = String::new();
+        let mut f = std::fs::File::from(out_r);
+        let _ = f.read_to_string(&mut out);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+        assert_eq!(out.trim(), "path-ok");
+    }
 }

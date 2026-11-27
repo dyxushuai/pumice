@@ -523,16 +523,18 @@ fn synchronize_tsc_offsets(vcpus: &[crate::Vcpu]) {
     }
 }
 
-/// Pre-faults resident page-cache extents of a restored snapshot (both DRAM and read-only
-/// `virtio-pmem` DAX rootfs mappings) into KVM EPTs via `KVM_PRE_FAULT_MEMORY` on vCPU 0 before
-/// vCPU threads start.
+/// Pre-faults resident page-cache extents of read-only `virtio-pmem` DAX rootfs mappings into
+/// KVM EPTs via `KVM_PRE_FAULT_MEMORY` on vCPU 0 before vCPU threads start.
+///
+/// Writable `MAP_PRIVATE` DRAM slots are intentionally NOT passed to `KVM_PRE_FAULT_MEMORY`
+/// because Linux KVM resolves writable memslots with `FOLL_WRITE`, which would break copy-on-write
+/// sharing across sibling sandboxes and copy the entire snapshot file into private dirty RAM.
 #[cfg(target_arch = "x86_64")]
 fn prefault_resident_snapshot_memory(
     vcpu0: &crate::vstate::vcpu::Vcpu,
-    guest_memory: &crate::vstate::memory::GuestMemoryMmap,
+    _guest_memory: &crate::vstate::memory::GuestMemoryMmap,
     device_manager: &DeviceManager,
 ) {
-    use vm_memory::{Address, GuestMemoryBackend};
     let page_size = crate::arch::host_page_size();
 
     let prefault_hva_range = |base_ptr: *const u8, len: usize, base_gpa: u64| -> (usize, bool) {
@@ -574,29 +576,6 @@ fn prefault_resident_snapshot_memory(
         (prefaulted_pages, false)
     };
 
-    for region in guest_memory.iter() {
-        if region.region_type != crate::vstate::memory::GuestRegionType::Dram {
-            continue;
-        }
-        for (mem_slot, plugged) in region.slots() {
-            if !plugged {
-                continue;
-            }
-            let slot_len = mem_slot.slice.len();
-            let base_ptr = mem_slot.slice.ptr_guard_mut().as_ptr();
-            let base_gpa = mem_slot.guest_addr.raw_value();
-            let (prefaulted_pages, failed) = prefault_hva_range(base_ptr, slot_len, base_gpa);
-            crate::logger::debug!(
-                "prefault_resident_snapshot_memory (dram): slot_pages={} \
-                 prefaulted_pages={prefaulted_pages} failed={failed}",
-                slot_len / page_size
-            );
-            if failed {
-                return;
-            }
-        }
-    }
-
     if let crate::device_manager::VirtioDevices::Mmio(mmio_devices) = &device_manager.virtio_devices
     {
         use crate::devices::virtio::device::VirtioDeviceType;
@@ -607,7 +586,9 @@ fn prefault_resident_snapshot_memory(
             }
             let device_arc = mmio_dev.inner.lock().expect("Poisoned lock").device();
             let dev = device_arc.lock().expect("Poisoned lock");
-            if let Some(pmem) = dev.as_any().downcast_ref::<Pmem>() {
+            if let Some(pmem) = dev.as_any().downcast_ref::<Pmem>()
+                && pmem.config.read_only
+            {
                 let len = usize::try_from(pmem.mmap.file_len).unwrap_or(0);
                 let base_ptr = pmem.mmap.mmap_ptr as *const u8;
                 let base_gpa = pmem.guest_region.config_space.start;

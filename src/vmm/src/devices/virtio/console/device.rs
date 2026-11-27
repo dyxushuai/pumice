@@ -777,11 +777,18 @@ impl Console {
 
     /// Poll `ctrl.sock` non-blockingly and route valid host->guest frames to Port 0 or Port 1.
     pub fn poll_ipc(&mut self) -> bool {
+        let current_epoch = self.epoch_id;
         let mut routed_frames: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut stale_host_drops: u64 = 0;
         let progress = self.ipc.poll_nonblocking(|frame| {
+            if frame.header.epoch_id < current_epoch {
+                stale_host_drops += 1;
+                return;
+            }
             let port_idx = frame.header.target_port();
             routed_frames.push((port_idx, frame.raw));
         });
+        self.stats.stale_epoch_drops += stale_host_drops;
         for (port_idx, raw) in routed_frames {
             if self.ports[port_idx].enqueue_rx(raw) {
                 self.stats.host_tx_frames += 1;
@@ -791,11 +798,18 @@ impl Console {
     }
 
     fn poll_ipc_hot(&mut self) -> bool {
+        let current_epoch = self.epoch_id;
         let mut routed_frames: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut stale_host_drops: u64 = 0;
         let progress = self.ipc.poll_hot_nonblocking(|frame| {
+            if frame.header.epoch_id < current_epoch {
+                stale_host_drops += 1;
+                return;
+            }
             let port_idx = frame.header.target_port();
             routed_frames.push((port_idx, frame.raw));
         });
+        self.stats.stale_epoch_drops += stale_host_drops;
         for (port_idx, raw) in routed_frames {
             if self.ports[port_idx].enqueue_rx(raw) {
                 self.stats.host_tx_frames += 1;
@@ -1917,5 +1931,33 @@ pub(crate) mod tests {
             assert!(h.console.process_port_rx(port_idx).unwrap());
             assert!(h.console.ports[port_idx].rx_queue.is_empty());
         }
+    }
+
+    #[test]
+    fn test_poll_ipc_drops_stale_host_epoch_frames_after_rollback() {
+        use std::io::Write;
+
+        let mem = single_region_mem_dirty_tracking(0x10_0000);
+        let mut h = TestConsoleHarness::new(&mem, true);
+        let mut host = UnixStream::connect(h.console.uds_path()).unwrap();
+        assert!(h.console.poll_ipc());
+
+        // Bump epoch via rollback to 5.
+        let saved = h.console.save();
+        let new_epoch = h.console.rollback_in_place(&saved, Some(5)).unwrap();
+        assert_eq!(new_epoch, 5);
+
+        // Send a stale host->guest frame (epoch 4) followed by a current frame (epoch 5).
+        let stale = make_wire_frame(0x05, 4, 1, b"stale-cancel");
+        let fresh = make_wire_frame(0x02, 5, 2, b"fresh-ping");
+        host.write_all(&stale).unwrap();
+        host.write_all(&fresh).unwrap();
+        host.flush().unwrap();
+
+        assert!(h.console.poll_ipc());
+        assert_eq!(h.console.stats().stale_epoch_drops, 1);
+        assert_eq!(h.console.stats().host_tx_frames, 1);
+        assert_eq!(h.console.ports[0].rx_queue.len(), 1);
+        assert_eq!(h.console.ports[0].rx_queue.front().unwrap(), &fresh);
     }
 }

@@ -50,11 +50,7 @@ struct Args {
     pumice_bin: PathBuf,
 
     /// Directory containing verified offline assets (`vmlinux`, `rootfs.ext4`, `manifest.json`).
-    #[arg(
-        long,
-        env = "PUMICE_ASSETS_DIR",
-        default_value = "/home/xus/.local/share/pumice/assets/default"
-    )]
+    #[arg(long, env = "PUMICE_ASSETS_DIR", default_value_os_t = default_assets_dir())]
     assets_dir: PathBuf,
 
     /// Emit full structured JSON report to stdout.
@@ -216,6 +212,20 @@ async fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn default_assets_dir() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.is_empty()
+    {
+        return PathBuf::from(xdg).join("pumice/assets/default");
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return PathBuf::from(home).join(".local/share/pumice/assets/default");
+    }
+    PathBuf::from(".local/share/pumice/assets/default")
 }
 
 async fn run() -> Result<bool> {

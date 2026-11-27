@@ -317,13 +317,25 @@ impl ConsoleIpc {
         true
     }
 
-    /// Clear queued outbound frames and partial host decoder state while preserving the live
-    /// listening socket and any active `pumiced` client connection (used during in-place rollback).
+    /// Clear queued outbound frames while preserving the live listening socket, active `pumiced`
+    /// client connection, and byte-stream framing boundaries (used during in-place rollback).
+    ///
+    /// If the front outbound frame has already been partially written to the Unix stream socket
+    /// (`tx_front_offset > 0`), we MUST finish sending that single frame so the peer's binary
+    /// stream decoder stays aligned on a frame boundary (the peer will discard it by its stale
+    /// `epoch_id`). Likewise, `client_decoder` is NOT reset so any partially received inbound
+    /// frame finishes cleanly on its boundary and is discarded by epoch filtering.
     pub fn reset_buffers_keep_connection(&mut self) {
-        self.tx_queue.clear();
-        self.tx_front_offset = 0;
-        self.tx_queued_bytes = 0;
-        self.client_decoder.reset();
+        if self.tx_front_offset > 0 && !self.tx_queue.is_empty() {
+            self.tx_queue.truncate(1);
+            self.tx_queued_bytes = self.tx_queue[0]
+                .len()
+                .saturating_sub(self.tx_front_offset);
+        } else {
+            self.tx_queue.clear();
+            self.tx_front_offset = 0;
+            self.tx_queued_bytes = 0;
+        }
         self.update_client_epoll_interest();
     }
 
@@ -661,5 +673,60 @@ mod tests {
         dec.feed(&valid, |f| out.push(f)).unwrap();
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].raw, valid);
+    }
+
+    #[test]
+    fn test_reset_buffers_keep_connection_preserves_partial_tx_frame_boundary() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        use vmm_sys_util::tempdir::TempDir;
+
+        let dir = TempDir::new().unwrap();
+        let sock_path = dir.as_path().join("ctrl.sock");
+        let mut ipc = ConsoleIpc::new(sock_path.to_str().unwrap().to_string()).unwrap();
+
+        let mut host = UnixStream::connect(&sock_path).unwrap();
+        host.set_nonblocking(false).unwrap();
+        assert!(ipc.poll_nonblocking(|_| {}));
+        assert!(ipc.has_client());
+
+        // Simulate a partial in-flight write on frame 1 (`tx_front_offset > 0`) plus a queued
+        // frame 2 from the old epoch (epoch 1).
+        let f1 = make_frame(0x20, 1, 10, b"partial-stdout-frame");
+        let f2 = make_frame(0x20, 1, 11, b"dropped-second-frame");
+        let split = 12usize;
+        // Write the first `split` bytes directly as if `flush_tx` had hit EAGAIN mid-frame.
+        {
+            use std::io::Write;
+            ipc.client.as_mut().unwrap().write_all(&f1[..split]).unwrap();
+        }
+        ipc.tx_queue.push_back(f1.clone());
+        ipc.tx_front_offset = split;
+        ipc.tx_queue.push_back(f2);
+        ipc.tx_queued_bytes = (f1.len() - split) + (WIRE_HEADER_LEN + 20);
+
+        // Rollback clears queued frames AFTER f1 but MUST preserve f1's remaining tail so the
+        // host byte stream stays aligned on a frame boundary.
+        ipc.reset_buffers_keep_connection();
+        assert_eq!(ipc.tx_queue.len(), 1);
+        assert_eq!(ipc.tx_front_offset, split);
+        assert_eq!(ipc.tx_queued_bytes, f1.len() - split);
+
+        // Enqueue a post-rollback frame (epoch 2) and flush both.
+        let f3 = make_frame(0x03, 2, 12, b"pong-after-rollback");
+        assert!(ipc.enqueue_host_tx(f3.clone()));
+
+        // Host must decode f1 cleanly (stale epoch 1, discardable) followed by f3 (epoch 2)
+        // with zero framing corruption; f2 must NOT appear.
+        let mut expected = vec![0u8; f1.len() + f3.len()];
+        host.read_exact(&mut expected).unwrap();
+        let mut dec = FrameDecoder::new();
+        let mut decoded = Vec::new();
+        dec.feed(&expected, |f| decoded.push(f)).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].header.epoch_id, 1);
+        assert_eq!(decoded[0].raw, f1);
+        assert_eq!(decoded[1].header.epoch_id, 2);
+        assert_eq!(decoded[1].raw, f3);
     }
 }

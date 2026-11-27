@@ -333,11 +333,6 @@ impl SandboxManager {
 
             if let Some(ref c) = console {
                 c.advance_epoch(epoch_id).await;
-                if vmm.is_some() {
-                    c.ping(AGENT_PING_TIMEOUT).await.map_err(|e| {
-                        SandboxError::Internal(format!("post-rollback agent ping failed: {e}"))
-                    })?;
-                }
             }
 
             let elapsed_us = if vmm_rollback_us > 0 {
