@@ -1673,6 +1673,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pumice-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "hyper-util",
+ "libc",
+ "pumice-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tower",
+]
+
+[[package]]
 name = "pumice-cli"
 version = "0.1.0"
 dependencies = [
