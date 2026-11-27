@@ -1,0 +1,47 @@
+[package]
+name = "pumice-proxy"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side default-deny egress proxy and zero-trust secret placeholder injection engine for Pumice."
+license = "Apache-2.0"
+
+[lib]
+name = "pumice_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pumice-proxy"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+aho-corasick = "1.1.5"
+base64 = "0.22.1"
+bytes = "1.12.2"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+http = "1.5.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
+uuid = { version = "1.29.0", features = ["v4"] }
+zeroize = "1.9.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true

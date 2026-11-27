@@ -1,0 +1,1060 @@
+//! Async HTTP/1.1 forward proxy and HTTPS `CONNECT` tunneling server.
+//!
+//! Supports both TCP (`127.0.0.1:<port>`) and Unix domain socket listeners, per-sandbox dynamic
+//! policy/vault lookup via [`SandboxRegistry`], DNS-rebinding-safe pinned IP connections,
+//! anti-smuggling `Host` validation, in-flight secret injection, and upstream response scrubbing.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use bytes::Bytes;
+use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
+use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1 as server_http1;
+use hyper::service::service_fn;
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, copy_bidirectional};
+use tokio::net::{TcpListener, TcpStream, UnixListener};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::JoinHandle;
+use tokio::time::timeout;
+use tracing::{debug, warn};
+
+use crate::audit::{
+    AuditDecision, AuditEvent, AuditSink, MetricsSnapshot, ProxyMetrics, TracingAuditSink,
+};
+use crate::config::ProxyLimits;
+use crate::error::{ProxyError, SecretInjectionError, ValidationError};
+use crate::policy::{ConnectMode, normalize_host};
+use crate::resolver::{DnsResolver, SystemResolver, resolve_and_validate};
+use crate::sandbox::{SandboxId, SandboxProfile, SandboxRegistry};
+
+const HOP_BY_HOP_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+];
+
+#[derive(Debug, Clone)]
+enum ProfileSource {
+    Static(Arc<SandboxProfile>),
+    Registry(SandboxRegistry),
+}
+
+impl ProfileSource {
+    fn resolve(&self, sandbox_id: &SandboxId) -> Option<Arc<SandboxProfile>> {
+        match self {
+            Self::Static(profile) => Some(Arc::clone(profile)),
+            Self::Registry(registry) => registry.get(sandbox_id),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ProxyState {
+    sandbox_id: SandboxId,
+    profile_source: ProfileSource,
+    limits: ProxyLimits,
+    resolver: Arc<dyn DnsResolver>,
+    audit_sink: Arc<dyn AuditSink>,
+    metrics: Arc<ProxyMetrics>,
+}
+
+impl ProxyState {
+    fn record_audit(&self, method: &Method, host: &str, port: u16, decision: AuditDecision) {
+        self.audit_sink.record(AuditEvent::now(
+            self.sandbox_id.as_str(),
+            method.as_str(),
+            host,
+            port,
+            decision,
+        ));
+    }
+}
+
+/// Configured host-side egress and secret-injection proxy ready to bind to TCP or Unix sockets.
+#[derive(Debug)]
+pub struct ProxyServer {
+    state: Arc<ProxyState>,
+}
+
+impl ProxyServer {
+    /// Start configuring a [`ProxyServer`] bound to a static [`SandboxProfile`].
+    #[must_use]
+    pub fn builder(sandbox_id: SandboxId, profile: SandboxProfile) -> ProxyServerBuilder {
+        ProxyServerBuilder {
+            sandbox_id,
+            profile_source: ProfileSource::Static(Arc::new(profile)),
+            limits: ProxyLimits::default(),
+            resolver: Arc::new(SystemResolver::default()),
+            audit_sink: Arc::new(TracingAuditSink),
+        }
+    }
+
+    /// Start configuring a [`ProxyServer`] backed by a dynamic [`SandboxRegistry`].
+    ///
+    /// Policy or secret updates via [`SandboxRegistry::upsert`] take effect immediately for
+    /// subsequent requests; removing the sandbox causes requests to fail closed with `403`.
+    #[must_use]
+    pub fn builder_with_registry(
+        sandbox_id: SandboxId,
+        registry: SandboxRegistry,
+    ) -> ProxyServerBuilder {
+        ProxyServerBuilder {
+            sandbox_id,
+            profile_source: ProfileSource::Registry(registry),
+            limits: ProxyLimits::default(),
+            resolver: Arc::new(SystemResolver::default()),
+            audit_sink: Arc::new(TracingAuditSink),
+        }
+    }
+
+    /// Bind a TCP listener at `bind_addr` and spawn the proxy accept loop on the current Tokio
+    /// runtime.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::Io`] if binding `bind_addr` fails.
+    pub async fn spawn_tcp(self, bind_addr: SocketAddr) -> Result<TcpProxyHandle, ProxyError> {
+        let listener = TcpListener::bind(bind_addr).await?;
+        let local_addr = listener.local_addr()?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let metrics = Arc::clone(&self.state.metrics);
+        let state = self.state;
+
+        let task = tokio::spawn(async move {
+            run_tcp_loop(listener, state, shutdown_rx).await;
+        });
+
+        Ok(TcpProxyHandle {
+            local_addr,
+            metrics,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+
+    /// Bind a Unix domain socket listener at `socket_path` and spawn the proxy accept loop on the
+    /// current Tokio runtime.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::Io`] if binding `socket_path` fails.
+    pub async fn spawn_unix(
+        self,
+        socket_path: impl AsRef<Path>,
+    ) -> Result<UnixProxyHandle, ProxyError> {
+        let path = socket_path.as_ref().to_path_buf();
+        let listener = UnixListener::bind(&path)?;
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let metrics = Arc::clone(&self.state.metrics);
+        let state = self.state;
+
+        let task = tokio::spawn(async move {
+            run_unix_loop(listener, state, shutdown_rx).await;
+        });
+
+        Ok(UnixProxyHandle {
+            socket_path: path,
+            metrics,
+            shutdown_tx,
+            task: Some(task),
+        })
+    }
+}
+
+/// Builder for [`ProxyServer`].
+#[derive(Debug)]
+pub struct ProxyServerBuilder {
+    sandbox_id: SandboxId,
+    profile_source: ProfileSource,
+    limits: ProxyLimits,
+    resolver: Arc<dyn DnsResolver>,
+    audit_sink: Arc<dyn AuditSink>,
+}
+
+impl ProxyServerBuilder {
+    /// Override resource limits and timeouts.
+    pub fn limits(&mut self, limits: ProxyLimits) -> &mut Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Supply a custom [`DnsResolver`] (for example [`crate::resolver::StaticResolver`] in tests).
+    pub fn resolver(&mut self, resolver: Arc<dyn DnsResolver>) -> &mut Self {
+        self.resolver = resolver;
+        self
+    }
+
+    /// Supply a custom [`AuditSink`] (for example [`crate::audit::MemoryAuditSink`]).
+    pub fn audit_sink(&mut self, sink: Arc<dyn AuditSink>) -> &mut Self {
+        self.audit_sink = sink;
+        self
+    }
+
+    /// Finalize the [`ProxyServer`].
+    #[must_use]
+    pub fn build(self) -> ProxyServer {
+        ProxyServer {
+            state: Arc::new(ProxyState {
+                sandbox_id: self.sandbox_id,
+                profile_source: self.profile_source,
+                limits: self.limits,
+                resolver: self.resolver,
+                audit_sink: self.audit_sink,
+                metrics: Arc::new(ProxyMetrics::default()),
+            }),
+        }
+    }
+}
+
+/// Handle to a running TCP proxy listener.
+#[derive(Debug)]
+pub struct TcpProxyHandle {
+    local_addr: SocketAddr,
+    metrics: Arc<ProxyMetrics>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl TcpProxyHandle {
+    /// Local socket address bound by this proxy.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Capture an immutable telemetry snapshot.
+    #[must_use]
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Signal graceful shutdown and wait for the accept loop task to terminate.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+    }
+}
+
+impl Drop for TcpProxyHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+}
+
+/// Handle to a running Unix domain socket proxy listener.
+#[derive(Debug)]
+pub struct UnixProxyHandle {
+    socket_path: PathBuf,
+    metrics: Arc<ProxyMetrics>,
+    shutdown_tx: watch::Sender<bool>,
+    task: Option<JoinHandle<()>>,
+}
+
+impl UnixProxyHandle {
+    /// Filesystem path of the bound Unix domain socket.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Capture an immutable telemetry snapshot.
+    #[must_use]
+    pub fn metrics(&self) -> MetricsSnapshot {
+        self.metrics.snapshot()
+    }
+
+    /// Signal graceful shutdown, wait for the accept loop to finish, and remove the socket file.
+    pub async fn shutdown(mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
+        }
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for UnixProxyHandle {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
+async fn run_tcp_loop(
+    listener: TcpListener,
+    state: Arc<ProxyState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let permits = Arc::new(Semaphore::new(
+        state.limits.max_concurrent_connections.max(1),
+    ));
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            warn!(sandbox_id = %state.sandbox_id, "dropping TCP proxy connection: concurrency limit reached");
+                            drop(stream);
+                            continue;
+                        };
+                        let conn_state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_connection(stream, conn_state).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "TCP proxy accept error");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn run_unix_loop(
+    listener: UnixListener,
+    state: Arc<ProxyState>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    let permits = Arc::new(Semaphore::new(
+        state.limits.max_concurrent_connections.max(1),
+    ));
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+                            warn!(sandbox_id = %state.sandbox_id, "dropping UDS proxy connection: concurrency limit reached");
+                            drop(stream);
+                            continue;
+                        };
+                        let conn_state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            serve_connection(stream, conn_state).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "UDS proxy accept error");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn serve_connection<S>(stream: S, state: Arc<ProxyState>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let io = TokioIo::new(stream);
+    let service = service_fn(move |req: Request<Incoming>| {
+        let req_state = Arc::clone(&state);
+        async move { Ok::<_, std::convert::Infallible>(handle_request(req, req_state).await) }
+    });
+
+    let conn = server_http1::Builder::new()
+        .half_close(true)
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .serve_connection(io, service)
+        .with_upgrades();
+
+    if let Err(err) = conn.await {
+        debug!(error = %err, "proxy client connection closed with error");
+    }
+}
+
+async fn handle_request(req: Request<Incoming>, state: Arc<ProxyState>) -> Response<Full<Bytes>> {
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+
+    let Some(profile) = state.profile_source.resolve(&state.sandbox_id) else {
+        state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            req.method(),
+            "",
+            0,
+            AuditDecision::DeniedPolicy {
+                reason: "sandbox profile revoked or missing".to_owned(),
+            },
+        );
+        return text_response(StatusCode::FORBIDDEN, "sandbox egress profile not active");
+    };
+
+    if req.method() == Method::CONNECT {
+        handle_connect(req, state, profile).await
+    } else {
+        handle_http_forward(req, state, profile).await
+    }
+}
+
+async fn handle_connect(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    profile: Arc<SandboxProfile>,
+) -> Response<Full<Bytes>> {
+    if profile.policy().connect_mode() == ConnectMode::Denied {
+        state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            req.method(),
+            req.uri().host().unwrap_or(""),
+            req.uri().port_u16().unwrap_or(0),
+            AuditDecision::DeniedPolicy {
+                reason: "CONNECT tunneling disabled by policy".to_owned(),
+            },
+        );
+        return text_response(StatusCode::FORBIDDEN, "CONNECT tunneling denied by policy");
+    }
+
+    let (host, port) = match parse_connect_target(&req) {
+        Ok(target) => target,
+        Err(reason) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                req.method(),
+                req.uri().host().unwrap_or(""),
+                req.uri().port_u16().unwrap_or(0),
+                AuditDecision::RejectedMalformed {
+                    reason: reason.to_owned(),
+                },
+            );
+            return text_response(StatusCode::BAD_REQUEST, reason);
+        }
+    };
+
+    let validated_addrs =
+        match resolve_and_validate(state.resolver.as_ref(), profile.policy(), &host, port).await {
+            Ok(addrs) => addrs,
+            Err(err) => return validation_error_response(&state, req.method(), &host, port, err),
+        };
+
+    let (mut upstream, connected_addr) =
+        match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
+            Ok(pair) => pair,
+            Err(reason) => {
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    req.method(),
+                    &host,
+                    port,
+                    AuditDecision::UpstreamError { reason },
+                );
+                return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
+            }
+        };
+
+    let idle_timeout = state.limits.tunnel_idle_timeout;
+    tokio::spawn(async move {
+        match hyper::upgrade::on(req).await {
+            Ok(upgraded) => {
+                let mut client_io = TokioIo::new(upgraded);
+                let _ = timeout(
+                    idle_timeout,
+                    copy_bidirectional(&mut client_io, &mut upstream),
+                )
+                .await;
+            }
+            Err(err) => {
+                debug!(error = %err, "CONNECT upgrade failed");
+            }
+        }
+    });
+
+    state
+        .metrics
+        .connect_allowed
+        .fetch_add(1, Ordering::Relaxed);
+    state.record_audit(
+        &Method::CONNECT,
+        &host,
+        port,
+        AuditDecision::AllowedConnect {
+            resolved_ip: connected_addr.ip(),
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::new()))
+        .expect("valid empty 200 CONNECT response")
+}
+
+async fn handle_http_forward(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    profile: Arc<SandboxProfile>,
+) -> Response<Full<Bytes>> {
+    let method = req.method().clone();
+    let (host, port, mut origin_uri) = match parse_http_target(&req) {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                req.uri().host().unwrap_or(""),
+                req.uri().port_u16().unwrap_or(0),
+                AuditDecision::RejectedMalformed {
+                    reason: reason.to_owned(),
+                },
+            );
+            return text_response(StatusCode::BAD_REQUEST, reason);
+        }
+    };
+
+    // Fast pre-DNS egress check so disallowed hosts never trigger DNS lookups or body reads.
+    match profile.policy().evaluate_host(&host, port) {
+        crate::policy::PolicyDecision::Allow => {}
+        crate::policy::PolicyDecision::DenyPolicy { reason } => {
+            state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::DeniedPolicy {
+                    reason: reason.to_owned(),
+                },
+            );
+            return text_response(StatusCode::FORBIDDEN, "egress denied by policy");
+        }
+        crate::policy::PolicyDecision::DenySsrf { ip, reason } => {
+            state.metrics.denied_ssrf.fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::DeniedSsrf {
+                    blocked_ip: ip,
+                    reason: reason.to_string(),
+                },
+            );
+            return text_response(StatusCode::FORBIDDEN, "egress blocked by SSRF guard");
+        }
+    }
+
+    let (parts, incoming_body) = req.into_parts();
+    let mut headers = parts.headers;
+    strip_hop_by_hop_headers(&mut headers);
+
+    let mut body =
+        match collect_limited_body(incoming_body, state.limits.max_request_body_bytes).await {
+            Ok(bytes) => bytes,
+            Err(BodyLimitFailure::TooLarge) => {
+                state
+                    .metrics
+                    .rejected_malformed
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    &method,
+                    &host,
+                    port,
+                    AuditDecision::RejectedMalformed {
+                        reason: "request body exceeded proxy limit".to_owned(),
+                    },
+                );
+                return text_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request body exceeds proxy limit",
+                );
+            }
+            Err(BodyLimitFailure::Transport(msg)) => {
+                state
+                    .metrics
+                    .rejected_malformed
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    &method,
+                    &host,
+                    port,
+                    AuditDecision::RejectedMalformed { reason: msg },
+                );
+                return text_response(StatusCode::BAD_REQUEST, "failed to read request body");
+            }
+        };
+
+    // Zero-trust secret injection & exfiltration blocking BEFORE opening any upstream socket.
+    let injection_report =
+        match profile
+            .vault()
+            .inject_request(&host, &mut headers, &mut origin_uri, &mut body)
+        {
+            Ok(report) => report,
+            Err(err) => {
+                let secret_name = match &err {
+                    SecretInjectionError::HostMismatch { secret_name, .. }
+                    | SecretInjectionError::TargetDisallowed { secret_name, .. }
+                    | SecretInjectionError::InvalidRewrittenHttp { secret_name, .. } => {
+                        secret_name.clone()
+                    }
+                };
+                state
+                    .metrics
+                    .denied_secret_leak
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    &method,
+                    &host,
+                    port,
+                    AuditDecision::DeniedSecretLeak {
+                        secret_name,
+                        reason: err.to_string(),
+                    },
+                );
+                return text_response(
+                    StatusCode::FORBIDDEN,
+                    "secret placeholder rejected for destination",
+                );
+            }
+        };
+
+    if !injection_report.injected_secret_names.is_empty() {
+        state.metrics.secrets_injected.fetch_add(
+            u64::try_from(injection_report.injected_secret_names.len()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    // Resolve DNS once and validate every IP against SSRF/private-IP guards.
+    let validated_addrs =
+        match resolve_and_validate(state.resolver.as_ref(), profile.policy(), &host, port).await {
+            Ok(addrs) => addrs,
+            Err(err) => return validation_error_response(&state, &method, &host, port, err),
+        };
+
+    // Canonical Host header and single-use Connection: close for upstream isolation.
+    let host_header = format_host_header(&host, port);
+    if let Ok(hv) = HeaderValue::from_str(&host_header) {
+        headers.insert(HOST, hv);
+    }
+    headers.insert(CONNECTION, HeaderValue::from_static("close"));
+    if (!body.is_empty() || headers.contains_key(CONTENT_LENGTH))
+        && let Ok(hv) = HeaderValue::from_str(&body.len().to_string())
+    {
+        headers.insert(CONTENT_LENGTH, hv);
+    }
+
+    let (upstream_stream, _connected_addr) =
+        match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
+            Ok(pair) => pair,
+            Err(reason) => {
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    &method,
+                    &host,
+                    port,
+                    AuditDecision::UpstreamError { reason },
+                );
+                return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
+            }
+        };
+
+    let upstream_resp = match forward_http1(
+        upstream_stream,
+        method.clone(),
+        origin_uri,
+        headers,
+        body,
+        state.limits.request_timeout,
+        state.limits.max_response_body_bytes,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(reason) => {
+            state
+                .metrics
+                .upstream_errors
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &host,
+                port,
+                AuditDecision::UpstreamError { reason },
+            );
+            return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP forwarding failed");
+        }
+    };
+
+    let (status, mut resp_headers, mut resp_body) = upstream_resp;
+    strip_hop_by_hop_headers(&mut resp_headers);
+
+    // Defense-in-depth: scrub any echoed real secret bytes (including derived Basic base64
+    // encodings sent on this request) back to opaque placeholders.
+    let scrub_report = profile.vault().scrub_response_with_report(
+        &injection_report,
+        &mut resp_headers,
+        &mut resp_body,
+    );
+    if scrub_report.occurrences > 0 {
+        state
+            .metrics
+            .responses_scrubbed
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    if let Ok(hv) = HeaderValue::from_str(&resp_body.len().to_string()) {
+        resp_headers.insert(CONTENT_LENGTH, hv);
+    }
+
+    state.metrics.http_allowed.fetch_add(1, Ordering::Relaxed);
+    state.record_audit(
+        &method,
+        &host,
+        port,
+        AuditDecision::AllowedHttp {
+            status_code: status.as_u16(),
+            injected_secrets: injection_report.injected_secret_names,
+            scrubbed_secrets: scrub_report.scrubbed_secret_names,
+        },
+    );
+
+    let mut builder = Response::builder().status(status);
+    if let Some(map) = builder.headers_mut() {
+        *map = resp_headers;
+    }
+    builder
+        .body(Full::new(resp_body))
+        .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "failed to encode response"))
+}
+
+async fn forward_http1(
+    stream: TcpStream,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+    request_timeout: std::time::Duration,
+    max_response_body_bytes: usize,
+) -> Result<(StatusCode, HeaderMap, Bytes), String> {
+    let fut = async move {
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .map_err(|err| format!("upstream HTTP/1 handshake failed: {err}"))?;
+
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req_builder = Request::builder().method(method).uri(uri);
+        if let Some(map) = req_builder.headers_mut() {
+            *map = headers;
+        }
+        let upstream_req = req_builder
+            .body(Full::new(body))
+            .map_err(|err| format!("failed to build upstream request: {err}"))?;
+
+        let resp = sender
+            .send_request(upstream_req)
+            .await
+            .map_err(|err| format!("upstream request failed: {err}"))?;
+
+        let status = resp.status();
+        let resp_headers = resp.headers().clone();
+        let resp_body = collect_limited_body(resp.into_body(), max_response_body_bytes)
+            .await
+            .map_err(|err| match err {
+                BodyLimitFailure::TooLarge => "upstream response body exceeded limit".to_owned(),
+                BodyLimitFailure::Transport(msg) => {
+                    format!("failed reading upstream response body: {msg}")
+                }
+            })?;
+
+        conn_task.abort();
+        Ok((status, resp_headers, resp_body))
+    };
+
+    timeout(request_timeout, fut)
+        .await
+        .map_err(|_| "upstream request timed out".to_owned())?
+}
+
+enum BodyLimitFailure {
+    TooLarge,
+    Transport(String),
+}
+
+async fn collect_limited_body(body: Incoming, limit: usize) -> Result<Bytes, BodyLimitFailure> {
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(err) => {
+            if err.is::<LengthLimitError>() {
+                Err(BodyLimitFailure::TooLarge)
+            } else {
+                Err(BodyLimitFailure::Transport(err.to_string()))
+            }
+        }
+    }
+}
+
+async fn connect_pinned(
+    addrs: &[SocketAddr],
+    connect_timeout: std::time::Duration,
+) -> Result<(TcpStream, SocketAddr), String> {
+    let mut last_err = String::from("no validated upstream addresses available");
+    for &addr in addrs {
+        match timeout(connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok((stream, addr));
+            }
+            Ok(Err(err)) => {
+                last_err = format!("connect to {addr} failed: {err}");
+            }
+            Err(_) => {
+                last_err = format!("connect to {addr} timed out");
+            }
+        }
+    }
+    Err(last_err)
+}
+
+fn validation_error_response(
+    state: &ProxyState,
+    method: &Method,
+    host: &str,
+    port: u16,
+    err: ValidationError,
+) -> Response<Full<Bytes>> {
+    match err {
+        ValidationError::PolicyDenied { reason, .. } => {
+            state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                method,
+                host,
+                port,
+                AuditDecision::DeniedPolicy {
+                    reason: reason.to_owned(),
+                },
+            );
+            text_response(StatusCode::FORBIDDEN, "egress denied by policy")
+        }
+        ValidationError::SsrfBlocked { ip, reason, .. } => {
+            state.metrics.denied_ssrf.fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                method,
+                host,
+                port,
+                AuditDecision::DeniedSsrf {
+                    blocked_ip: ip,
+                    reason: reason.to_string(),
+                },
+            );
+            text_response(StatusCode::FORBIDDEN, "egress blocked by SSRF guard")
+        }
+        ValidationError::Resolve(err) => {
+            state
+                .metrics
+                .upstream_errors
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                method,
+                host,
+                port,
+                AuditDecision::UpstreamError {
+                    reason: err.to_string(),
+                },
+            );
+            text_response(StatusCode::BAD_GATEWAY, "upstream DNS resolution failed")
+        }
+    }
+}
+
+fn parse_http_target(req: &Request<Incoming>) -> Result<(String, u16, Uri), &'static str> {
+    let uri = req.uri();
+    let Some(scheme) = uri.scheme_str() else {
+        return Err("proxy request URI must be absolute-form with http scheme");
+    };
+    if !scheme.eq_ignore_ascii_case("http") {
+        return Err("only http scheme is supported for forward proxy requests");
+    }
+    let Some(authority) = uri.authority() else {
+        return Err("missing authority in proxy request URI");
+    };
+    if authority.as_str().contains('@') {
+        return Err("userinfo in proxy request URI is forbidden");
+    }
+
+    let host = normalize_host(authority.host()).map_err(|_| "malformed host in request URI")?;
+    let port = authority.port_u16().unwrap_or(80);
+    if port == 0 {
+        return Err("port 0 is forbidden");
+    }
+
+    validate_host_header(req, &host, port)?;
+
+    let pq = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let origin_uri: Uri = pq
+        .parse()
+        .map_err(|_| "failed to construct origin-form URI")?;
+    Ok((host, port, origin_uri))
+}
+
+fn parse_connect_target(req: &Request<Incoming>) -> Result<(String, u16), &'static str> {
+    let uri = req.uri();
+    if uri.scheme().is_some() || uri.path_and_query().is_some() {
+        return Err("CONNECT target must be authority-form `host:port`");
+    }
+    let Some(authority) = uri.authority() else {
+        return Err("CONNECT request missing `host:port` authority");
+    };
+    if authority.as_str().contains('@') {
+        return Err("userinfo in CONNECT authority is forbidden");
+    }
+    let Some(port) = authority.port_u16() else {
+        return Err("CONNECT authority must specify an explicit numeric port");
+    };
+    if port == 0 {
+        return Err("CONNECT port 0 is forbidden");
+    }
+    let host = normalize_host(authority.host()).map_err(|_| "malformed host in CONNECT target")?;
+
+    validate_host_header(req, &host, port)?;
+    Ok((host, port))
+}
+
+fn validate_host_header(
+    req: &Request<Incoming>,
+    expected_host: &str,
+    expected_port: u16,
+) -> Result<(), &'static str> {
+    let mut host_headers = req.headers().get_all(HOST).iter();
+    let Some(first) = host_headers.next() else {
+        if req.version() == Version::HTTP_11 {
+            return Err("HTTP/1.1 request missing Host header");
+        }
+        return Ok(());
+    };
+    if host_headers.next().is_some() {
+        return Err("multiple Host headers are forbidden");
+    }
+
+    let raw = first
+        .to_str()
+        .map_err(|_| "Host header contains non-ASCII bytes")?
+        .trim();
+    if raw.is_empty() || raw.contains('@') {
+        return Err("malformed Host header");
+    }
+
+    let (hdr_host_raw, hdr_port) = split_host_header(raw)?;
+    let hdr_host = normalize_host(hdr_host_raw).map_err(|_| "malformed Host header host")?;
+    if hdr_host != expected_host {
+        return Err("Host header does not match request URI host");
+    }
+    if let Some(port) = hdr_port
+        && port != expected_port
+    {
+        return Err("Host header port does not match request URI port");
+    }
+    Ok(())
+}
+
+fn split_host_header(raw: &str) -> Result<(&str, Option<u16>), &'static str> {
+    if let Some(rest) = raw.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return Err("unclosed IPv6 bracket in Host header");
+        };
+        if after.is_empty() {
+            return Ok((ip_part, None));
+        }
+        let Some(port_str) = after.strip_prefix(':') else {
+            return Err("invalid suffix after IPv6 Host header");
+        };
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "invalid port in Host header")?;
+        return Ok((ip_part, Some(port)));
+    }
+
+    if let Some((host, port_str)) = raw.rsplit_once(':') {
+        let port: u16 = port_str
+            .parse()
+            .map_err(|_| "invalid port in Host header")?;
+        return Ok((host, Some(port)));
+    }
+    Ok((raw, None))
+}
+
+fn format_host_header(host: &str, port: u16) -> String {
+    let needs_brackets = matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_)));
+    match (needs_brackets, port) {
+        (true, 80) => format!("[{host}]"),
+        (true, p) => format!("[{host}]:{p}"),
+        (false, 80) => host.to_owned(),
+        (false, p) => format!("{host}:{p}"),
+    }
+}
+
+fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
+    let mut dynamic_tokens: BTreeSet<String> = BTreeSet::new();
+    for val in headers.get_all(CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let trimmed = token.trim().to_ascii_lowercase();
+                if !trimmed.is_empty() {
+                    dynamic_tokens.insert(trimmed);
+                }
+            }
+        }
+    }
+
+    for &name in HOP_BY_HOP_HEADERS {
+        headers.remove(name);
+    }
+    for name in dynamic_tokens {
+        if let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) {
+            headers.remove(header_name);
+        }
+    }
+}
+
+fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(Full::new(Bytes::from_static(body.as_bytes())))
+        .expect("valid static error response")
+}
