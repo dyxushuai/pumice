@@ -1,0 +1,590 @@
+//! Firecracker VMM child process lifecycle, `PR_SET_PDEATHSIG(SIGKILL)` isolation,
+//! serial log ring buffer capture, and VMM control API calls.
+
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::net::UnixStream;
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::debug;
+
+use crate::config::ensure_private_dir;
+pub use crate::vmm_http::http_request_uds;
+
+/// Relative API socket filename inside each VMM's working directory.
+pub const API_SOCK_NAME: &str = "api.sock";
+/// Relative `VirtioConsole` socket filename inside each VMM's working directory.
+///
+/// Using a relative path inside the per-VMM working directory guarantees that every
+/// forked VMM restoring from a shared checkpoint binds its own isolated `ctrl.sock`
+/// and stays well under Linux's 108-byte `sun_path` limit.
+pub const CTRL_SOCK_NAME: &str = "ctrl.sock";
+/// Default VirtioConsole host spin window in microseconds.
+pub const DEFAULT_SPIN_WINDOW_US: u64 = 200;
+/// Bounded ring-buffer capacity for captured VMM serial/stderr logs (64 KiB).
+const SERIAL_TAIL_CAP: usize = 64 * 1024;
+/// Maximum time to wait for Firecracker's API socket to become connectable after spawn.
+const API_SOCK_READY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Configuration parameters for a cold Firecracker boot.
+#[derive(Debug, Clone)]
+pub struct ColdBootConfig {
+    pub vcpu_count: u32,
+    pub mem_size_mib: u32,
+    pub kernel_path: PathBuf,
+    pub kernel_cmdline: String,
+    pub rootfs_path: PathBuf,
+    pub spin_window_us: u64,
+}
+
+/// Response JSON returned by Firecracker's `PUT /vm/rollback`.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+pub struct VmmRollbackResponse {
+    pub epoch_id: u64,
+    pub dirty_pages_discarded: u64,
+    pub rollback_us: u64,
+}
+
+/// Notification delivered when a Firecracker child process terminates.
+#[derive(Debug, Clone)]
+pub struct VmmExitEvent {
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub intentional: bool,
+    pub reason: String,
+    pub serial_log_tail: String,
+}
+
+/// Bounded in-memory ring buffer storing the most recent bytes of VMM serial/stderr output.
+#[derive(Debug, Clone)]
+pub struct SerialTailBuffer {
+    inner: Arc<Mutex<VecDeque<u8>>>,
+}
+
+impl Default for SerialTailBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SerialTailBuffer {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(VecDeque::with_capacity(4096))),
+        }
+    }
+
+    pub fn push_bytes(&self, data: &[u8]) {
+        if let Ok(mut guard) = self.inner.lock() {
+            for &b in data {
+                if guard.len() >= SERIAL_TAIL_CAP {
+                    guard.pop_front();
+                }
+                guard.push_back(b);
+            }
+        }
+    }
+
+    /// Return the buffered tail as lossy UTF-8.
+    #[must_use]
+    pub fn snapshot_string(&self) -> String {
+        match self.inner.lock() {
+            Ok(guard) => {
+                let bytes: Vec<u8> = guard.iter().copied().collect();
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+            Err(_) => String::new(),
+        }
+    }
+}
+
+/// Managed Firecracker child process with `PR_SET_PDEATHSIG(SIGKILL)` and exit supervision.
+#[derive(Debug)]
+pub struct VmmProcess {
+    pid: u32,
+    workdir: PathBuf,
+    api_sock: PathBuf,
+    ctrl_sock: PathBuf,
+    serial_tail: SerialTailBuffer,
+    intentional_stop: Arc<AtomicBool>,
+    exit_rx: watch::Receiver<Option<VmmExitEvent>>,
+    supervisor_task: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl VmmProcess {
+    /// Spawn an idle `firecracker --api-sock api.sock` child inside `workdir` and wait until
+    /// its API socket is ready to accept connections.
+    pub async fn spawn_idle(firecracker_bin: &Path, workdir: PathBuf) -> Result<Self> {
+        Self::spawn_raw(
+            firecracker_bin,
+            &["--api-sock", API_SOCK_NAME],
+            workdir,
+            true,
+        )
+        .await
+    }
+
+    /// Spawn an arbitrary supervised child process with `PR_SET_PDEATHSIG(SIGKILL)` and
+    /// serial log tail capture without waiting for a Firecracker API socket (used by tests).
+    pub async fn spawn_supervised(program: &Path, args: &[&str], workdir: PathBuf) -> Result<Self> {
+        Self::spawn_raw(program, args, workdir, false).await
+    }
+
+    async fn spawn_raw(
+        program: &Path,
+        args: &[&str],
+        workdir: PathBuf,
+        wait_for_api_sock: bool,
+    ) -> Result<Self> {
+        ensure_private_dir(&workdir)?;
+        let api_sock = workdir.join(API_SOCK_NAME);
+        let ctrl_sock = workdir.join(CTRL_SOCK_NAME);
+        let _ = fs::remove_file(&api_sock);
+        let _ = fs::remove_file(&ctrl_sock);
+
+        let log_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(workdir.join("vmm.log"))
+            .ok()
+            .map(|f| Arc::new(Mutex::new(f)));
+
+        // Capture parent PID before `fork` so the child detects parent death between
+        // `fork()` and `prctl(PR_SET_PDEATHSIG, SIGKILL)`.
+        let parent_pid = std::process::id();
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .current_dir(&workdir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes only async-signal-safe
+        // syscalls (`prctl`, `getppid`, `_exit`) to enforce Invariant I3 (zero orphan VMMs).
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let current_ppid = u32::try_from(libc::getppid()).unwrap_or(0);
+                if current_ppid != parent_pid {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("failed to spawn VMM process {}", program.display()))?;
+        let pid = child.id().context("spawned VMM process has no PID")?;
+
+        let serial_tail = SerialTailBuffer::new();
+        if let Some(stdout) = child.stdout.take() {
+            tokio::spawn(pump_serial_stream(
+                stdout,
+                serial_tail.clone(),
+                log_file.clone(),
+            ));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            tokio::spawn(pump_serial_stream(
+                stderr,
+                serial_tail.clone(),
+                log_file.clone(),
+            ));
+        }
+
+        let intentional_stop = Arc::new(AtomicBool::new(false));
+        let (exit_tx, exit_rx) = watch::channel(None);
+        let sup_tail = serial_tail.clone();
+        let sup_intentional = Arc::clone(&intentional_stop);
+
+        let supervisor_task = tokio::spawn(async move {
+            let status = child.wait().await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let intentional = sup_intentional.load(Ordering::Acquire);
+            let tail = sup_tail.snapshot_string();
+            let event = match status {
+                Ok(st) => {
+                    let exit_code = st.code();
+                    let signal = st.signal();
+                    let reason = if intentional {
+                        "stopped".to_string()
+                    } else if let Some(sig) = signal {
+                        format!("VMM process terminated unexpectedly by signal {sig}")
+                    } else if let Some(code) = exit_code {
+                        format!("VMM process exited unexpectedly with status {code}")
+                    } else {
+                        "VMM process exited unexpectedly".to_string()
+                    };
+                    VmmExitEvent {
+                        exit_code,
+                        signal,
+                        intentional,
+                        reason,
+                        serial_log_tail: tail,
+                    }
+                }
+                Err(err) => VmmExitEvent {
+                    exit_code: None,
+                    signal: None,
+                    intentional,
+                    reason: format!("failed waiting on VMM process: {err}"),
+                    serial_log_tail: tail,
+                },
+            };
+            let _ = exit_tx.send(Some(event));
+        });
+
+        let proc = Self {
+            pid,
+            workdir,
+            api_sock,
+            ctrl_sock,
+            serial_tail,
+            intentional_stop,
+            exit_rx,
+            supervisor_task: Mutex::new(Some(supervisor_task)),
+        };
+
+        if wait_for_api_sock
+            && let Err(err) = proc.wait_for_api_socket(API_SOCK_READY_TIMEOUT).await
+        {
+            proc.kill_and_reap().await;
+            return Err(err);
+        }
+
+        Ok(proc)
+    }
+
+    async fn wait_for_api_socket(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            if let Some(ev) = self.exit_rx.borrow().clone() {
+                bail!(
+                    "firecracker (pid {}) exited before API socket became ready: {} (log: {})",
+                    self.pid,
+                    ev.reason,
+                    ev.serial_log_tail.trim()
+                );
+            }
+            if UnixStream::connect(&self.api_sock).await.is_ok() {
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                bail!(
+                    "timed out waiting for Firecracker API socket {} (pid {})",
+                    self.api_sock.display(),
+                    self.pid
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    /// Child process PID.
+    #[must_use]
+    pub const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Working directory of this VMM instance.
+    #[must_use]
+    pub fn workdir(&self) -> &Path {
+        &self.workdir
+    }
+
+    /// Path to this VMM's `VirtioConsole` control socket (`<workdir>/ctrl.sock`).
+    #[must_use]
+    pub fn ctrl_sock(&self) -> &Path {
+        &self.ctrl_sock
+    }
+
+    /// Current captured serial/stderr log tail.
+    #[must_use]
+    pub fn serial_log_tail(&self) -> String {
+        self.serial_tail.snapshot_string()
+    }
+
+    /// Subscribe to child process exit notifications.
+    #[must_use]
+    pub fn subscribe_exit(&self) -> watch::Receiver<Option<VmmExitEvent>> {
+        self.exit_rx.clone()
+    }
+
+    /// Returns `true` if the child process is still alive (not yet exited).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.exit_rx.borrow().is_none()
+    }
+
+    /// Configure a fresh Firecracker VMM for cold boot and issue `InstanceStart`.
+    pub async fn configure_and_start_cold(&self, cfg: &ColdBootConfig) -> Result<()> {
+        self.api_request(
+            "PUT",
+            "/machine-config",
+            &json!({
+                "vcpu_count": cfg.vcpu_count,
+                "mem_size_mib": cfg.mem_size_mib,
+                "track_dirty_pages": true,
+            }),
+        )
+        .await
+        .context("PUT /machine-config failed")?;
+
+        self.api_request(
+            "PUT",
+            "/boot-source",
+            &json!({
+                "kernel_image_path": cfg.kernel_path,
+                "boot_args": cfg.kernel_cmdline,
+            }),
+        )
+        .await
+        .context("PUT /boot-source failed")?;
+
+        self.api_request(
+            "PUT",
+            "/pmem/rootfs",
+            &json!({
+                "id": "rootfs",
+                "path_on_host": cfg.rootfs_path,
+                "root_device": true,
+                "read_only": true,
+            }),
+        )
+        .await
+        .context("PUT /pmem/rootfs failed")?;
+
+        self.api_request("PUT", "/entropy", &json!({}))
+            .await
+            .context("PUT /entropy failed")?;
+
+        self.api_request(
+            "PUT",
+            "/console",
+            &json!({
+                "uds_path": CTRL_SOCK_NAME,
+                "spin_window_us": cfg.spin_window_us,
+            }),
+        )
+        .await
+        .context("PUT /console failed")?;
+
+        self.api_request(
+            "PUT",
+            "/actions",
+            &json!({ "action_type": "InstanceStart" }),
+        )
+        .await
+        .context("PUT /actions InstanceStart failed")?;
+
+        Ok(())
+    }
+
+    /// Pause all vCPUs (`PATCH /vm {"state":"Paused"}`).
+    pub async fn pause(&self) -> Result<()> {
+        self.api_request("PATCH", "/vm", &json!({ "state": "Paused" }))
+            .await
+            .context("PATCH /vm Paused failed")?;
+        Ok(())
+    }
+
+    /// Resume all vCPUs (`PATCH /vm {"state":"Resumed"}`).
+    pub async fn resume(&self) -> Result<()> {
+        self.api_request("PATCH", "/vm", &json!({ "state": "Resumed" }))
+            .await
+            .context("PATCH /vm Resumed failed")?;
+        Ok(())
+    }
+
+    /// Persist a full snapshot (`PUT /snapshot/create`) while paused.
+    pub async fn create_snapshot(&self, snapshot_path: &Path, mem_file_path: &Path) -> Result<()> {
+        self.api_request(
+            "PUT",
+            "/snapshot/create",
+            &json!({
+                "snapshot_type": "Full",
+                "snapshot_path": snapshot_path,
+                "mem_file_path": mem_file_path,
+                "sync_snapshot_files": true,
+            }),
+        )
+        .await
+        .context("PUT /snapshot/create failed")?;
+        Ok(())
+    }
+
+    /// Load a snapshot into an idle VMM (`PUT /snapshot/load`) with dirty-page tracking enabled.
+    pub async fn load_snapshot(
+        &self,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+        resume_vm: bool,
+    ) -> Result<()> {
+        self.api_request(
+            "PUT",
+            "/snapshot/load",
+            &json!({
+                "snapshot_path": snapshot_path,
+                "mem_backend": {
+                    "backend_path": mem_file_path,
+                    "backend_type": "File",
+                },
+                "track_dirty_pages": true,
+                "resume_vm": resume_vm,
+                "clock_realtime": true,
+            }),
+        )
+        .await
+        .context("PUT /snapshot/load failed")?;
+        Ok(())
+    }
+
+    /// Roll back this VMM in place to its loaded snapshot baseline (`PUT /vm/rollback`).
+    pub async fn rollback(&self, epoch_id: u64) -> Result<VmmRollbackResponse> {
+        let body = self
+            .api_request("PUT", "/vm/rollback", &json!({ "epoch_id": epoch_id }))
+            .await
+            .context("PUT /vm/rollback failed")?;
+        serde_json::from_slice(&body).with_context(|| {
+            format!(
+                "invalid JSON response from PUT /vm/rollback: {}",
+                String::from_utf8_lossy(&body)
+            )
+        })
+    }
+
+    /// Terminate this VMM process cleanly and reap it.
+    pub async fn kill_and_reap(&self) {
+        self.intentional_stop.store(true, Ordering::Release);
+        if self.is_alive()
+            && let Ok(raw_pid) = i32::try_from(self.pid)
+            && raw_pid > 0
+        {
+            // SAFETY: `raw_pid` is the positive PID of our direct child process.
+            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+        }
+        let handle = self.supervisor_task.lock().ok().and_then(|mut g| g.take());
+        if let Some(task) = handle {
+            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+        }
+        let _ = fs::remove_dir_all(&self.workdir);
+    }
+
+    async fn api_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<Vec<u8>> {
+        let payload = serde_json::to_vec(body)?;
+        let (status, resp_body) = http_request_uds(&self.api_sock, method, path, &payload).await?;
+        if !(200..300).contains(&status) {
+            bail!(
+                "Firecracker {method} {path} returned HTTP {status}: {}",
+                String::from_utf8_lossy(&resp_body).trim()
+            );
+        }
+        Ok(resp_body)
+    }
+}
+
+impl Drop for VmmProcess {
+    fn drop(&mut self) {
+        self.intentional_stop.store(true, Ordering::Release);
+        if self.is_alive()
+            && let Ok(raw_pid) = i32::try_from(self.pid)
+            && raw_pid > 0
+        {
+            // SAFETY: `raw_pid` is the positive PID of our direct child process.
+            let _ = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+        }
+        if let Ok(mut guard) = self.supervisor_task.lock()
+            && let Some(task) = guard.take()
+        {
+            task.abort();
+        }
+    }
+}
+
+async fn pump_serial_stream<R: AsyncRead + Unpin>(
+    mut reader: R,
+    tail: SerialTailBuffer,
+    log_file: Option<Arc<Mutex<fs::File>>>,
+) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                tail.push_bytes(&buf[..n]);
+                if let Some(ref f) = log_file
+                    && let Ok(mut guard) = f.lock()
+                {
+                    let _ = guard.write_all(&buf[..n]);
+                }
+            }
+            Err(err) => {
+                debug!(error = %err, "VMM serial log reader stopped");
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn mock_child_captures_serial_tail_and_reports_unexpected_sigkill() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workdir = tmp.path().join("vm-crash");
+        let proc = VmmProcess::spawn_supervised(
+            Path::new("/bin/sh"),
+            &[
+                "-c",
+                "echo 'guest-boot-line-1'; echo 'panic-detail' >&2; sleep 30",
+            ],
+            workdir,
+        )
+        .await
+        .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(proc.is_alive());
+
+        let mut exit_rx = proc.subscribe_exit();
+        let raw_pid = i32::try_from(proc.pid()).unwrap();
+        // SAFETY: `raw_pid` is our own test child process PID.
+        let rc = unsafe { libc::kill(raw_pid, libc::SIGKILL) };
+        assert_eq!(rc, 0);
+
+        tokio::time::timeout(Duration::from_secs(2), exit_rx.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        let ev = exit_rx.borrow().clone().unwrap();
+        assert!(!ev.intentional);
+        assert_eq!(ev.signal, Some(libc::SIGKILL));
+        assert!(ev.serial_log_tail.contains("guest-boot-line-1"));
+        assert!(ev.serial_log_tail.contains("panic-detail"));
+    }
+}

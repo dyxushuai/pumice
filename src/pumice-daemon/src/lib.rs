@@ -1,0 +1,18 @@
+//! Local microVM sandbox daemon (`pumiced`) for Pumice MVP 1.
+
+pub mod archive;
+mod archive_extract;
+pub mod baseline;
+pub mod config;
+pub mod console_client;
+mod console_transport;
+pub mod doctor;
+pub mod sandbox;
+mod sandbox_io;
+mod sandbox_lifecycle;
+mod sandbox_state;
+pub mod server;
+pub mod service;
+pub mod spare_pool;
+mod vmm_http;
+pub mod vmm_proc;

@@ -1,0 +1,774 @@
+//! Central sandbox registry, rollback coordination, and VMM crash supervision (`SandboxManager`).
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use pumice_proto::v1::SandboxInfo;
+use pumice_proto::wire::CancelReason;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tracing::{debug, warn};
+
+use crate::baseline::{CheckpointStore, now_unix_ms};
+use crate::config::DaemonConfig;
+use crate::console_client::ConsoleClient;
+use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status};
+pub use crate::sandbox_state::{
+    CopyFromOutcome, CreateSandboxParams, RollbackOutcome, RunCommandParams, SandboxError,
+    SandboxPhase,
+};
+use crate::spare_pool::SpareVmmPool;
+use crate::vmm_proc::VmmProcess;
+
+/// Default cold boot timeout if the request leaves `boot_timeout_ms == 0`.
+pub(crate) const DEFAULT_BOOT_TIMEOUT_MS: u64 = 15_000;
+/// Timeout for post-fork / post-rollback agent `Ping` liveness check.
+pub(crate) const AGENT_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Active command cancellation hook stored while a sandbox is in `Running`.
+#[derive(Debug)]
+pub(crate) struct ActiveRunHandle {
+    pub(crate) req_id: u64,
+    pub(crate) abort_tx: oneshot::Sender<String>,
+}
+
+/// Per-sandbox mutable state guarded by [`SandboxManager`].
+#[derive(Debug)]
+pub(crate) struct SandboxEntry {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) phase: SandboxPhase,
+    pub(crate) parent_checkpoint_id: String,
+    pub(crate) epoch_id: u64,
+    pub(crate) vcpu_count: u32,
+    pub(crate) mem_size_mib: u32,
+    pub(crate) created_at_unix_ms: u64,
+    pub(crate) default_env: HashMap<String, String>,
+    pub(crate) labels: HashMap<String, String>,
+    pub(crate) asset_version: String,
+    pub(crate) manifest_digest: String,
+    pub(crate) vmm_pid: u32,
+    pub(crate) exit_reason: String,
+    pub(crate) serial_log_tail: String,
+    pub(crate) rollback_count: u64,
+    pub(crate) last_rollback_us: u64,
+    pub(crate) vmm: Option<Arc<VmmProcess>>,
+    pub(crate) console: Option<Arc<ConsoleClient>>,
+    pub(crate) active_run: Option<ActiveRunHandle>,
+}
+
+impl SandboxEntry {
+    pub(crate) fn to_proto(&self) -> SandboxInfo {
+        let serial_tail = if !self.serial_log_tail.is_empty() {
+            self.serial_log_tail.clone()
+        } else if let Some(ref vmm) = self.vmm {
+            vmm.serial_log_tail()
+        } else {
+            String::new()
+        };
+
+        SandboxInfo {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            state: self.phase.to_proto() as i32,
+            parent_checkpoint_id: self.parent_checkpoint_id.clone(),
+            epoch_id: self.epoch_id,
+            vcpu_count: self.vcpu_count,
+            mem_size_mib: self.mem_size_mib,
+            created_at_unix_ms: self.created_at_unix_ms,
+            labels: self.labels.clone(),
+            vmm_pid: self.vmm_pid,
+            exit_reason: self.exit_reason.clone(),
+            serial_log_tail: serial_tail,
+            rollback_count: self.rollback_count,
+            last_rollback_us: self.last_rollback_us,
+        }
+    }
+}
+
+/// Central coordinator for sandboxes, checkpoints, warm baselines, and the spare VMM pool.
+#[derive(Debug)]
+pub struct SandboxManager {
+    pub(crate) config: DaemonConfig,
+    pub(crate) sandboxes: RwLock<HashMap<String, SandboxEntry>>,
+    pub(crate) checkpoints: Arc<CheckpointStore>,
+    pub(crate) spare_pool: Arc<SpareVmmPool>,
+    pub(crate) baseline_build_lock: AsyncMutex<()>,
+}
+
+impl SandboxManager {
+    /// Construct a new [`SandboxManager`] opening the checkpoint store under `config.state_dir`.
+    pub fn new(config: DaemonConfig) -> anyhow::Result<Arc<Self>> {
+        let checkpoints = Arc::new(CheckpointStore::open(config.checkpoints_dir())?);
+        let spare_pool = Arc::new(SpareVmmPool::new(
+            config.firecracker_bin.clone(),
+            config.sandboxes_dir(),
+            config.spare_pool_size,
+        ));
+        Ok(Arc::new(Self {
+            config,
+            sandboxes: RwLock::new(HashMap::new()),
+            checkpoints,
+            spare_pool,
+            baseline_build_lock: AsyncMutex::new(()),
+        }))
+    }
+
+    /// Access the resolved [`DaemonConfig`].
+    #[must_use]
+    pub fn config(&self) -> &DaemonConfig {
+        &self.config
+    }
+
+    /// Access the underlying [`CheckpointStore`].
+    #[must_use]
+    pub fn checkpoints(&self) -> &Arc<CheckpointStore> {
+        &self.checkpoints
+    }
+
+    /// Access the [`SpareVmmPool`].
+    #[must_use]
+    pub fn spare_pool(&self) -> &Arc<SpareVmmPool> {
+        &self.spare_pool
+    }
+
+    /// Probe current host KVM & asset readiness.
+    #[must_use]
+    pub fn host_status(&self) -> HostStatus {
+        probe_host_status(
+            &self.config.kvm_path,
+            &self.config.assets_dir,
+            self.config.firecracker_bin.clone(),
+        )
+    }
+
+    /// Kick off background pre-warming of the spare VMM pool (and optional `C0` baseline when
+    /// `warm_create` is enabled).
+    pub fn start_background_prewarm(self: &Arc<Self>) {
+        if self.config.disable_prewarm {
+            return;
+        }
+        let status = self.host_status();
+        if !status.kvm_available || !status.assets_ready || status.firecracker_bin.is_none() {
+            debug!(
+                kvm = status.kvm_available,
+                assets = status.assets_ready,
+                has_fc = status.firecracker_bin.is_some(),
+                "skipping background prewarm due to missing host prerequisites"
+            );
+            return;
+        }
+        self.spare_pool.trigger_replenish();
+        if self.config.warm_create {
+            let mgr = Arc::clone(self);
+            tokio::spawn(async move {
+                if let Err(err) = mgr
+                    .ensure_default_baseline(
+                        mgr.config.default_vcpu_count,
+                        mgr.config.default_mem_size_mib,
+                    )
+                    .await
+                {
+                    warn!(error = %err, "background C0 baseline prewarm failed");
+                }
+            });
+        }
+    }
+
+    /// Inspect a single sandbox by ID.
+    pub fn get_sandbox(&self, sandbox_id: &str) -> Result<SandboxInfo, SandboxError> {
+        let guard = self
+            .sandboxes
+            .read()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        guard
+            .get(sandbox_id)
+            .map(SandboxEntry::to_proto)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))
+    }
+
+    /// List sandboxes matching optional state, label, and parent checkpoint filters.
+    pub fn list_sandboxes(
+        &self,
+        states: &[i32],
+        label_selector: &HashMap<String, String>,
+        parent_checkpoint_id: &str,
+    ) -> Vec<SandboxInfo> {
+        let Ok(guard) = self.sandboxes.read() else {
+            return Vec::new();
+        };
+        let mut out: Vec<SandboxInfo> = guard
+            .values()
+            .filter(|sb| {
+                let state_ok = states.is_empty() || states.contains(&(sb.phase.to_proto() as i32));
+                let cp_ok = parent_checkpoint_id.is_empty()
+                    || sb.parent_checkpoint_id == parent_checkpoint_id;
+                let labels_ok = label_selector
+                    .iter()
+                    .all(|(k, v)| sb.labels.get(k).is_some_and(|sv| sv == v));
+                state_ok && cp_ok && labels_ok
+            })
+            .map(SandboxEntry::to_proto)
+            .collect();
+        out.sort_by_key(|s| s.created_at_unix_ms);
+        out
+    }
+
+    /// Stop and remove a sandbox, reaping its VMM and decrementing its checkpoint refcount.
+    pub async fn remove_sandbox(
+        &self,
+        sandbox_id: &str,
+        force: bool,
+    ) -> Result<String, SandboxError> {
+        let (vmm, console, active_run, parent_cp) = {
+            let mut guard = self
+                .sandboxes
+                .write()
+                .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+            let entry = guard
+                .get_mut(sandbox_id)
+                .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+
+            if !force
+                && matches!(
+                    entry.phase,
+                    SandboxPhase::Running | SandboxPhase::Checkpointing | SandboxPhase::RollingBack
+                )
+            {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "sandbox '{sandbox_id}' is busy in state {:?} (pass force=true to remove)",
+                    entry.phase
+                )));
+            }
+
+            if entry.phase != SandboxPhase::Stopped {
+                entry.phase = entry
+                    .phase
+                    .transition_to(SandboxPhase::Stopping, sandbox_id)?;
+            }
+            let active = entry.active_run.take();
+            let vmm = entry.vmm.take();
+            let console = entry.console.take();
+            let parent_cp = entry.parent_checkpoint_id.clone();
+            guard.remove(sandbox_id);
+            (vmm, console, active, parent_cp)
+        };
+
+        if let Some(active) = active_run {
+            let _ = active
+                .abort_tx
+                .send("command aborted because sandbox was removed".to_string());
+            if let Some(ref c) = console {
+                let _ = c
+                    .cancel_exec(active.req_id, libc::SIGKILL, CancelReason::UserCancelled)
+                    .await;
+            }
+        }
+        drop(console);
+        if let Some(vmm) = vmm {
+            vmm.kill_and_reap().await;
+        }
+        if !parent_cp.is_empty() {
+            self.checkpoints.release_ref(&parent_cp);
+        }
+        Ok(sandbox_id.to_string())
+    }
+
+    /// Roll back a forked sandbox in place to its `parent_checkpoint_id`.
+    ///
+    /// - Cold sandboxes (no `parent_checkpoint_id`) are rejected with `FailedPrecondition`.
+    /// - A sandbox in `Running` cleanly aborts its active `RunCommand` stream before rolling back.
+    pub async fn rollback_sandbox(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<RollbackOutcome, SandboxError> {
+        let started = Instant::now();
+        let (vmm, console, active_run, next_epoch) = {
+            let mut guard = self
+                .sandboxes
+                .write()
+                .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+            let entry = guard
+                .get_mut(sandbox_id)
+                .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+
+            if entry.parent_checkpoint_id.is_empty() {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "sandbox '{sandbox_id}' is a cold sandbox with no parent checkpoint; rollback is only supported for forked sandboxes"
+                )));
+            }
+
+            entry.phase = entry
+                .phase
+                .transition_to(SandboxPhase::RollingBack, sandbox_id)?;
+            let active = entry.active_run.take();
+            let next_epoch = entry.epoch_id.saturating_add(1);
+            (entry.vmm.clone(), entry.console.clone(), active, next_epoch)
+        };
+
+        if let Some(active) = active_run {
+            let _ = active
+                .abort_tx
+                .send("command aborted by in-place sandbox rollback".to_string());
+            if let Some(ref c) = console {
+                let _ = c
+                    .cancel_exec(active.req_id, libc::SIGKILL, CancelReason::UserCancelled)
+                    .await;
+            }
+        }
+
+        let rb_res = async {
+            let (epoch_id, dirty_pages_discarded, vmm_rollback_us) = if let Some(ref vmm) = vmm {
+                let resp = vmm
+                    .rollback(next_epoch)
+                    .await
+                    .map_err(|e| SandboxError::Internal(e.to_string()))?;
+                (resp.epoch_id, resp.dirty_pages_discarded, resp.rollback_us)
+            } else {
+                (next_epoch, 0, 0)
+            };
+
+            if let Some(ref c) = console {
+                c.advance_epoch(epoch_id).await;
+                if vmm.is_some() {
+                    c.ping(AGENT_PING_TIMEOUT).await.map_err(|e| {
+                        SandboxError::Internal(format!("post-rollback agent ping failed: {e}"))
+                    })?;
+                }
+            }
+
+            let elapsed_us = if vmm_rollback_us > 0 {
+                vmm_rollback_us
+            } else {
+                u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+            };
+            Ok::<(u64, u64, u64), SandboxError>((epoch_id, dirty_pages_discarded, elapsed_us))
+        }
+        .await;
+
+        match rb_res {
+            Ok((epoch_id, dirty_pages, rollback_us)) => {
+                let mut guard = self
+                    .sandboxes
+                    .write()
+                    .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+                let entry = guard
+                    .get_mut(sandbox_id)
+                    .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+                entry.epoch_id = epoch_id;
+                entry.rollback_count = entry.rollback_count.saturating_add(1);
+                entry.last_rollback_us = rollback_us;
+                entry.phase = entry.phase.transition_to(SandboxPhase::Ready, sandbox_id)?;
+                Ok(RollbackOutcome {
+                    sandbox: entry.to_proto(),
+                    epoch_id,
+                    dirty_pages_discarded: dirty_pages,
+                    rollback_us,
+                })
+            }
+            Err(err) => {
+                self.mark_failed_with_reason(sandbox_id, format!("rollback failed: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Gracefully terminate all managed sandboxes and the spare VMM pool.
+    pub async fn shutdown_all(&self) {
+        let ids: Vec<String> = self
+            .sandboxes
+            .read()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default();
+        for id in ids {
+            let _ = self.remove_sandbox(&id, true).await;
+        }
+        self.spare_pool.shutdown().await;
+    }
+
+    /// Register a synthetic sandbox attached to a custom `ConsoleClient` and/or `VmmProcess`
+    /// (used by integration tests to exercise gRPC & state-machine flows without KVM).
+    pub fn register_managed_sandbox(
+        self: &Arc<Self>,
+        sandbox_id: String,
+        parent_checkpoint_id: String,
+        vmm: Option<Arc<VmmProcess>>,
+        console: Option<Arc<ConsoleClient>>,
+    ) -> Result<SandboxInfo, SandboxError> {
+        if !parent_checkpoint_id.is_empty() {
+            let _ = self.checkpoints.acquire_ref(&parent_checkpoint_id)?;
+        }
+        let vmm_pid = vmm.as_ref().map_or(0, |v| v.pid());
+        let entry = SandboxEntry {
+            id: sandbox_id.clone(),
+            name: sandbox_id.clone(),
+            phase: SandboxPhase::Ready,
+            parent_checkpoint_id,
+            epoch_id: 1,
+            vcpu_count: self.config.default_vcpu_count,
+            mem_size_mib: self.config.default_mem_size_mib,
+            created_at_unix_ms: now_unix_ms(),
+            default_env: HashMap::new(),
+            labels: HashMap::new(),
+            asset_version: "test".to_string(),
+            manifest_digest: String::new(),
+            vmm_pid,
+            exit_reason: String::new(),
+            serial_log_tail: String::new(),
+            rollback_count: 0,
+            last_rollback_us: 0,
+            vmm: vmm.clone(),
+            console,
+            active_run: None,
+        };
+        let proto = entry.to_proto();
+        self.sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?
+            .insert(sandbox_id.clone(), entry);
+        if let Some(vmm_ref) = vmm {
+            self.spawn_vmm_crash_watcher(sandbox_id, vmm_ref);
+        }
+        Ok(proto)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn insert_starting_entry(
+        &self,
+        sandbox_id: &str,
+        name: String,
+        parent_checkpoint_id: String,
+        epoch_id: u64,
+        vcpu_count: u32,
+        mem_size_mib: u32,
+        default_env: HashMap<String, String>,
+        labels: HashMap<String, String>,
+        verified: &VerifiedAssets,
+    ) -> Result<(), SandboxError> {
+        self.sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?
+            .insert(
+                sandbox_id.to_string(),
+                SandboxEntry {
+                    id: sandbox_id.to_string(),
+                    name: if name.is_empty() {
+                        sandbox_id.to_string()
+                    } else {
+                        name
+                    },
+                    phase: SandboxPhase::Starting,
+                    parent_checkpoint_id,
+                    epoch_id,
+                    vcpu_count,
+                    mem_size_mib,
+                    created_at_unix_ms: now_unix_ms(),
+                    default_env,
+                    labels,
+                    asset_version: verified.asset_version.clone(),
+                    manifest_digest: verified.manifest_digest.clone(),
+                    vmm_pid: 0,
+                    exit_reason: String::new(),
+                    serial_log_tail: String::new(),
+                    rollback_count: 0,
+                    last_rollback_us: 0,
+                    vmm: None,
+                    console: None,
+                    active_run: None,
+                },
+            );
+        Ok(())
+    }
+
+    pub(crate) fn attach_vmm(
+        self: &Arc<Self>,
+        sandbox_id: &str,
+        vmm: Arc<VmmProcess>,
+    ) -> Result<(), SandboxError> {
+        {
+            let mut guard = self
+                .sandboxes
+                .write()
+                .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+            let entry = guard
+                .get_mut(sandbox_id)
+                .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+            entry.vmm_pid = vmm.pid();
+            entry.vmm = Some(Arc::clone(&vmm));
+        }
+        self.spawn_vmm_crash_watcher(sandbox_id.to_string(), vmm);
+        Ok(())
+    }
+
+    fn spawn_vmm_crash_watcher(self: &Arc<Self>, sandbox_id: String, vmm: Arc<VmmProcess>) {
+        let mgr = Arc::clone(self);
+        let mut exit_rx = vmm.subscribe_exit();
+        tokio::spawn(async move {
+            loop {
+                if let Some(ev) = exit_rx.borrow().clone() {
+                    if !ev.intentional {
+                        mgr.handle_unexpected_vmm_exit(&sandbox_id, ev.reason, ev.serial_log_tail);
+                    }
+                    break;
+                }
+                if exit_rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    fn handle_unexpected_vmm_exit(&self, sandbox_id: &str, reason: String, serial_tail: String) {
+        let active = {
+            let Ok(mut guard) = self.sandboxes.write() else {
+                return;
+            };
+            let Some(entry) = guard.get_mut(sandbox_id) else {
+                return;
+            };
+            if matches!(entry.phase, SandboxPhase::Stopping | SandboxPhase::Stopped) {
+                return;
+            }
+            warn!(sandbox_id, %reason, "VMM crashed unexpectedly; transitioning sandbox to FAILED");
+            entry.phase = SandboxPhase::Failed;
+            entry.exit_reason = reason.clone();
+            entry.serial_log_tail = serial_tail;
+            entry.active_run.take()
+        };
+        if let Some(run) = active {
+            let _ = run.abort_tx.send(reason);
+        }
+    }
+
+    pub(crate) fn mark_ready(
+        &self,
+        sandbox_id: &str,
+        console: Arc<ConsoleClient>,
+    ) -> Result<SandboxInfo, SandboxError> {
+        let mut guard = self
+            .sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        let entry = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+        entry.phase = entry.phase.transition_to(SandboxPhase::Ready, sandbox_id)?;
+        entry.console = Some(console);
+        Ok(entry.to_proto())
+    }
+
+    pub(crate) fn mark_failed_with_reason(&self, sandbox_id: &str, reason: String) {
+        if let Ok(mut guard) = self.sandboxes.write()
+            && let Some(entry) = guard.get_mut(sandbox_id)
+        {
+            if let Some(ref vmm) = entry.vmm {
+                entry.serial_log_tail = vmm.serial_log_tail();
+            }
+            entry.phase = SandboxPhase::Failed;
+            entry.exit_reason = reason;
+        }
+    }
+
+    pub(crate) fn finish_run_to_ready(&self, sandbox_id: &str) {
+        if let Ok(mut guard) = self.sandboxes.write()
+            && let Some(entry) = guard.get_mut(sandbox_id)
+        {
+            entry.active_run = None;
+            if entry.phase == SandboxPhase::Running {
+                entry.phase = SandboxPhase::Ready;
+            }
+        }
+    }
+
+    pub(crate) fn require_ready_console(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Arc<ConsoleClient>, SandboxError> {
+        let guard = self
+            .sandboxes
+            .read()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        let entry = guard
+            .get(sandbox_id)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+        if entry.phase != SandboxPhase::Ready {
+            return Err(SandboxError::FailedPrecondition(format!(
+                "sandbox '{sandbox_id}' must be READY (current state: {:?})",
+                entry.phase
+            )));
+        }
+        entry.console.clone().ok_or_else(|| {
+            SandboxError::FailedPrecondition(format!(
+                "sandbox '{sandbox_id}' has no active VirtioConsole connection"
+            ))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::baseline::{CheckpointError, CheckpointRecord};
+    use crate::config::CliArgs;
+    use clap::Parser;
+    use pumice_proto::v1::{SandboxState, run_command_event};
+    use pumice_proto::wire::{FLAG_NONE, Frame, MsgType};
+    use std::fs;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::UnixListener;
+
+    fn test_manager(tmp: &tempfile::TempDir) -> Arc<SandboxManager> {
+        let cli = CliArgs::parse_from([
+            "pumiced",
+            "--socket",
+            tmp.path().join("pumiced.sock").to_str().unwrap(),
+            "--state-dir",
+            tmp.path().join("state").to_str().unwrap(),
+            "--assets-dir",
+            tmp.path().join("assets").to_str().unwrap(),
+            "--spare-pool-size",
+            "0",
+            "--disable-prewarm",
+        ]);
+        SandboxManager::new(DaemonConfig::from_cli(cli)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn cold_sandbox_rollback_returns_failed_precondition() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+        mgr.register_managed_sandbox("sb-cold".into(), String::new(), None, None)
+            .unwrap();
+
+        let err = mgr.rollback_sandbox("sb-cold").await.unwrap_err();
+        assert!(
+            matches!(err, SandboxError::FailedPrecondition(_)),
+            "expected FailedPrecondition, got {err:?}"
+        );
+        assert_eq!(
+            mgr.get_sandbox("sb-cold").unwrap().state,
+            SandboxState::Ready as i32
+        );
+    }
+
+    #[tokio::test]
+    async fn running_to_rolling_back_aborts_active_stream_and_returns_to_ready() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+
+        let (snap, mem) = mgr
+            .checkpoints()
+            .prepare_checkpoint_paths("cp-base")
+            .unwrap();
+        fs::write(&snap, b"s").unwrap();
+        fs::write(&mem, b"m").unwrap();
+        mgr.checkpoints()
+            .insert(CheckpointRecord {
+                id: "cp-base".into(),
+                name: "base".into(),
+                source_sandbox_id: "sb-0".into(),
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                memory_file_bytes: 1,
+                created_at_unix_ms: now_unix_ms(),
+                labels: HashMap::new(),
+                asset_version: "v1".into(),
+                manifest_digest: "d".into(),
+                is_default_baseline: false,
+                snapshot_path: snap,
+                mem_file_path: mem,
+                ref_count: 0,
+            })
+            .unwrap();
+
+        let sock = tmp.path().join("ctrl.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp_buf = [0u8; 4096];
+            let start_frame = loop {
+                if let Some((f, n)) = Frame::decode_stream(&buf).unwrap() {
+                    buf.drain(..n);
+                    break f;
+                }
+                let n = conn.read(&mut tmp_buf).await.unwrap();
+                buf.extend_from_slice(&tmp_buf[..n]);
+            };
+            assert_eq!(start_frame.header.msg_type, MsgType::ExecStart);
+            let out = Frame::new(
+                MsgType::ExecStdout,
+                FLAG_NONE,
+                start_frame.header.epoch_id,
+                start_frame.header.req_id,
+                b"streaming...".to_vec(),
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            conn.write_all(&out).await.unwrap();
+
+            let cancel_frame = loop {
+                if let Some((f, n)) = Frame::decode_stream(&buf).unwrap() {
+                    buf.drain(..n);
+                    break f;
+                }
+                let n = conn.read(&mut tmp_buf).await.unwrap();
+                if n == 0 {
+                    return;
+                }
+                buf.extend_from_slice(&tmp_buf[..n]);
+            };
+            assert_eq!(cancel_frame.header.msg_type, MsgType::ExecCancel);
+        });
+
+        let console = Arc::new(
+            ConsoleClient::connect_with_retry(&sock, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
+        console.advance_epoch(1).await;
+
+        mgr.register_managed_sandbox("sb-fork".into(), "cp-base".into(), None, Some(console))
+            .unwrap();
+
+        assert!(matches!(
+            mgr.checkpoints().remove("cp-base", false),
+            Err(CheckpointError::InUse { ref_count: 1, .. })
+        ));
+
+        let mut stream = mgr
+            .run_command(RunCommandParams {
+                sandbox_id: "sb-fork".into(),
+                argv: vec!["sleep".into(), "60".into()],
+                env: HashMap::new(),
+                cwd: "/".into(),
+                timeout_ms: 10_000,
+            })
+            .await
+            .unwrap();
+
+        let first = stream.recv().await.unwrap().unwrap();
+        assert!(matches!(
+            first.event,
+            Some(run_command_event::Event::Stdout(_))
+        ));
+        assert_eq!(
+            mgr.get_sandbox("sb-fork").unwrap().state,
+            SandboxState::Running as i32
+        );
+
+        let outcome = mgr.rollback_sandbox("sb-fork").await.unwrap();
+        assert_eq!(outcome.epoch_id, 2);
+        assert_eq!(outcome.sandbox.state, SandboxState::Ready as i32);
+        assert_eq!(outcome.sandbox.rollback_count, 1);
+
+        let aborted = stream.recv().await.unwrap().unwrap_err();
+        assert_eq!(aborted.code(), tonic::Code::Aborted);
+
+        mgr.remove_sandbox("sb-fork", false).await.unwrap();
+        mgr.checkpoints().remove("cp-base", false).unwrap();
+
+        server.await.unwrap();
+    }
+}
