@@ -1,0 +1,456 @@
+"""End-to-end UDS gRPC tests for `pumice-py` (sync & async) against an in-process mock server."""
+
+from __future__ import annotations
+
+import io
+import tarfile
+import threading
+from concurrent import futures
+from pathlib import Path
+
+import grpc
+import pytest
+
+from pumice import (
+    AsyncPumiceClient,
+    CommandExitStatus,
+    InvalidArgumentError,
+    PreconditionError,
+    PumiceClient,
+    SandboxNotFoundError,
+    SandboxState,
+    resolve_image_assets_dir,
+    resolve_socket_path,
+)
+from pumice._proto.pumice.v1 import sandbox_pb2 as pb
+from pumice._proto.pumice.v1 import sandbox_pb2_grpc as pb_grpc
+from pumice.archive import extract_tar_safely
+
+
+class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
+    """Thread-safe stateful in-memory `SandboxService` for UDS gRPC testing."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_sb = 0
+        self._next_cp = 0
+        self.sandboxes: dict[str, pb.SandboxInfo] = {}
+        self.checkpoints: dict[str, pb.CheckpointInfo] = {}
+        self.files: dict[str, dict[str, tuple[int, int, bytes]]] = {}
+        self.rollback_calls: dict[str, int] = {}
+        self.last_assets_dir: str = ""
+        self.fail_fork_after: int | None = None
+        self.fork_count = 0
+
+    def GetCapabilities(self, request, context):
+        return pb.GetCapabilitiesResponse(
+            daemon_version="0.1.0-mock",
+            wire_protocol_version=1,
+            api_version="pumice.v1",
+            host_arch="x86_64",
+            kvm_available=True,
+            asset_version="mock-v1",
+            assets_ready=True,
+            default_vcpu_count=2,
+            default_mem_size_mib=512,
+            default_command_timeout_ms=60_000,
+            capabilities=pb.CapabilityFlags(
+                warm_base_fork=True,
+                in_place_rollback=True,
+                virtio_console_shm=True,
+                pure_ram_overlay=True,
+                file_copy=True,
+                mcp_server=True,
+            ),
+        )
+
+    def CreateSandbox(self, request, context):
+        with self._lock:
+            self._next_sb += 1
+            sb_id = f"sb-{self._next_sb}"
+            self.last_assets_dir = request.assets_dir
+            info = pb.SandboxInfo(
+                id=sb_id,
+                name=request.name or sb_id,
+                state=pb.SANDBOX_STATE_READY,
+                vcpu_count=request.vcpu_count or 2,
+                mem_size_mib=request.mem_size_mib or 512,
+                labels=dict(request.labels),
+            )
+            self.sandboxes[sb_id] = info
+            self.files[sb_id] = {}
+            return pb.CreateSandboxResponse(sandbox=info, boot_us=12_345)
+
+    def GetSandbox(self, request, context):
+        with self._lock:
+            info = self.sandboxes.get(request.sandbox_id)
+            if info is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            return pb.GetSandboxResponse(sandbox=info)
+
+    def ListSandboxes(self, request, context):
+        with self._lock:
+            out = []
+            for info in self.sandboxes.values():
+                if request.states and info.state not in request.states:
+                    continue
+                if request.parent_checkpoint_id and info.parent_checkpoint_id != request.parent_checkpoint_id:
+                    continue
+                if any(info.labels.get(k) != v for k, v in request.label_selector.items()):
+                    continue
+                out.append(info)
+            return pb.ListSandboxesResponse(sandboxes=out)
+
+    def RemoveSandbox(self, request, context):
+        with self._lock:
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            del self.sandboxes[request.sandbox_id]
+            self.files.pop(request.sandbox_id, None)
+            return pb.RemoveSandboxResponse(sandbox_id=request.sandbox_id)
+
+    def CreateCheckpoint(self, request, context):
+        with self._lock:
+            sb = self.sandboxes.get(request.sandbox_id)
+            if sb is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            self._next_cp += 1
+            cp_id = f"cp-{self._next_cp}"
+            cp = pb.CheckpointInfo(
+                id=cp_id,
+                name=request.name or cp_id,
+                source_sandbox_id=sb.id,
+                vcpu_count=sb.vcpu_count,
+                mem_size_mib=sb.mem_size_mib,
+                memory_file_bytes=64 * 1024 * 1024,
+                labels=dict(request.labels),
+                asset_version="mock-v1",
+            )
+            self.checkpoints[cp_id] = cp
+            return pb.CreateCheckpointResponse(checkpoint=cp, checkpoint_us=9_000)
+
+    def ListCheckpoints(self, request, context):
+        with self._lock:
+            cps = [
+                cp
+                for cp in self.checkpoints.values()
+                if all(cp.labels.get(k) == v for k, v in request.label_selector.items())
+            ]
+            return pb.ListCheckpointsResponse(checkpoints=cps)
+
+    def RemoveCheckpoint(self, request, context):
+        with self._lock:
+            if request.checkpoint_id not in self.checkpoints:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown checkpoint {request.checkpoint_id}")
+            del self.checkpoints[request.checkpoint_id]
+            return pb.RemoveCheckpointResponse(checkpoint_id=request.checkpoint_id)
+
+    def ForkSandbox(self, request, context):
+        with self._lock:
+            cp = self.checkpoints.get(request.checkpoint_id)
+            if cp is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown checkpoint {request.checkpoint_id}")
+            if self.fail_fork_after is not None and self.fork_count >= self.fail_fork_after:
+                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "simulated fork capacity failure")
+            self.fork_count += 1
+            self._next_sb += 1
+            sb_id = f"sb-fork-{self._next_sb}"
+            info = pb.SandboxInfo(
+                id=sb_id,
+                name=request.name or sb_id,
+                state=pb.SANDBOX_STATE_READY,
+                parent_checkpoint_id=cp.id,
+                epoch_id=0,
+                vcpu_count=cp.vcpu_count,
+                mem_size_mib=cp.mem_size_mib,
+                labels=dict(request.labels),
+            )
+            self.sandboxes[sb_id] = info
+            self.files[sb_id] = {}
+            return pb.ForkSandboxResponse(sandbox=info, fork_us=1_500)
+
+    def RollbackSandbox(self, request, context):
+        with self._lock:
+            info = self.sandboxes.get(request.sandbox_id)
+            if info is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            if not info.parent_checkpoint_id:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "cannot rollback cold sandbox without parent checkpoint",
+                )
+            updated = pb.SandboxInfo()
+            updated.CopyFrom(info)
+            updated.epoch_id += 1
+            updated.rollback_count += 1
+            updated.last_rollback_us = 650
+            self.sandboxes[request.sandbox_id] = updated
+            self.files[request.sandbox_id] = {}
+            self.rollback_calls[request.sandbox_id] = self.rollback_calls.get(request.sandbox_id, 0) + 1
+            return pb.RollbackSandboxResponse(
+                sandbox=updated,
+                epoch_id=updated.epoch_id,
+                dirty_pages_discarded=128,
+                rollback_us=650,
+            )
+
+    def RunCommand(self, request, context):
+        with self._lock:
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            if not request.argv:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
+            file_count = len(self.files.get(request.sandbox_id, {}))
+
+        joined = " ".join(request.argv)
+        env_part = ",".join(f"{k}={v}" for k, v in sorted(request.env.items()))
+        out = f"sb={request.sandbox_id};cwd={request.cwd};env={env_part};files={file_count};cmd={joined}\n"
+        yield pb.RunCommandEvent(seq=1, stdout=out.encode("utf-8"))
+        if request.argv[0] == "fail":
+            yield pb.RunCommandEvent(seq=2, stderr=b"boom\n")
+            yield pb.RunCommandEvent(
+                seq=3,
+                exit=pb.CommandExit(
+                    exit_code=42,
+                    status=pb.COMMAND_EXIT_STATUS_EXITED,
+                    duration_ms=2,
+                ),
+            )
+        else:
+            yield pb.RunCommandEvent(
+                seq=2,
+                exit=pb.CommandExit(
+                    exit_code=0,
+                    status=pb.COMMAND_EXIT_STATUS_EXITED,
+                    duration_ms=1,
+                ),
+            )
+
+    def CopyToSandbox(self, request_iterator, context):
+        header = None
+        buf = bytearray()
+        for msg in request_iterator:
+            which = msg.WhichOneof("payload")
+            if which == "header":
+                header = msg.header
+            elif which == "chunk":
+                buf.extend(msg.chunk)
+        if header is None:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "missing header")
+        with self._lock:
+            if header.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {header.sandbox_id}")
+            self.files[header.sandbox_id][header.guest_path] = (
+                int(header.format),
+                int(header.mode),
+                bytes(buf),
+            )
+        return pb.CopyToSandboxResponse(bytes_transferred=len(buf), files_transferred=1)
+
+    def CopyFromSandbox(self, request, context):
+        with self._lock:
+            sb_files = self.files.get(request.sandbox_id)
+            if sb_files is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            entry = sb_files.get(request.guest_path)
+            if entry is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"missing guest file {request.guest_path}")
+            fmt, mode, data = entry
+        yield pb.CopyFromSandboxResponse(
+            header=pb.CopyFromSandboxHeader(format=fmt, total_bytes=len(data), mode=mode)
+        )
+        for i in range(0, len(data), 16):
+            yield pb.CopyFromSandboxResponse(chunk=data[i : i + 16])
+        yield pb.CopyFromSandboxResponse(
+            trailer=pb.CopyFromSandboxTrailer(bytes_transferred=len(data), files_transferred=1)
+        )
+
+
+@pytest.fixture()
+def mock_uds_server(tmp_path: Path):
+    sock_path = tmp_path / "pumiced.sock"
+    servicer = MockSandboxServicer()
+    server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
+    pb_grpc.add_SandboxServiceServicer_to_server(servicer, server)
+    server.add_insecure_port(f"unix://{sock_path}")
+    server.start()
+    try:
+        yield sock_path, servicer
+    finally:
+        server.stop(grace=0)
+
+
+def test_sync_client_full_lifecycle_and_copy(mock_uds_server, tmp_path: Path):
+    sock_path, servicer = mock_uds_server
+    # Create a fake imported image directory to verify `image=` resolution.
+    images_dir = tmp_path / "images"
+    img_dir = images_dir / "py312"
+    img_dir.mkdir(parents=True)
+    (img_dir / "manifest.json").write_text("{}", encoding="utf-8")
+
+    with PumiceClient(sock_path) as client:
+        caps = client.capabilities()
+        assert caps.kvm_available is True
+        assert caps.capabilities.in_place_rollback is True
+
+        with client.create(name="base", image="py312", images_dir=images_dir) as base:
+            assert servicer.last_assets_dir == str(img_dir)
+            assert base.boot_us == 12_345
+
+            # Cold sandbox rollback should map to PreconditionError.
+            with pytest.raises(PreconditionError):
+                base.rollback()
+
+            cp = base.checkpoint(name="base-c0", labels={"suite": "swe"})
+            assert cp.id == "cp-1"
+            assert len(client.list_checkpoints(labels={"suite": "swe"})) == 1
+
+            with client.fork(cp.id, name="worker-1") as sb:
+                res = sb.run(["echo", "hello"], cwd="/testbed", env={"K": "V"})
+                assert res.ok
+                assert "cwd=/testbed" in res.stdout
+                assert "env=K=V" in res.stdout
+
+                fail_res = sb.run(["fail"])
+                assert not fail_res.ok
+                assert fail_res.exit_code == 42
+                assert fail_res.stderr == "boom\n"
+                assert fail_res.status == CommandExitStatus.EXITED
+
+                # Copy bytes in & out.
+                sb.copy_in_bytes(b"patch-data-123", "/testbed/patch.diff", mode=0o640)
+                assert sb.copy_out_bytes("/testbed/patch.diff") == b"patch-data-123"
+
+                # Copy directory in & out via tar.gz roundtrip.
+                src_dir = tmp_path / "upload_dir"
+                (src_dir / "sub").mkdir(parents=True)
+                (src_dir / "sub" / "a.txt").write_text("alpha", encoding="utf-8")
+                sb.copy_in(src_dir, "/testbed/pkg")
+
+                dst_dir = tmp_path / "download_dir"
+                sb.copy_out("/testbed/pkg", dst_dir)
+                assert (dst_dir / "sub" / "a.txt").read_text(encoding="utf-8") == "alpha"
+
+                # In-place rollback discards guest files and increments epoch.
+                rb = sb.rollback()
+                assert rb.epoch_id == 1
+                assert rb.rollback_us == 650
+                assert sb.info.rollback_count == 1
+                with pytest.raises(SandboxNotFoundError):
+                    sb.copy_out_bytes("/testbed/patch.diff")
+
+        assert client.list() == []
+        client.remove_checkpoint(cp.id)
+        assert client.list_checkpoints() == []
+
+        with pytest.raises(SandboxNotFoundError):
+            client.get("sb-does-not-exist")
+
+
+def test_sync_rollout_pool_and_partial_fork_cleanup(mock_uds_server):
+    sock_path, servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        base = client.create(name="base")
+        cp = base.checkpoint(name="c0")
+        base.remove()
+
+        with client.rollout_pool(cp.id, size=3) as pool:
+            assert len(pool.sandboxes) == 3
+
+            def run_task(sb, idx: int) -> tuple[int, str]:
+                sb.copy_in_bytes(f"item-{idx}".encode(), "/tmp/state")
+                res = sb.run(["task", str(idx)])
+                return idx, res.stdout.strip()
+
+            results = pool.map(run_task, range(9), rollback_between=True)
+            assert [r[0] for r in results] == list(range(9))
+            # Every task ran on a clean sandbox (rolled back after previous task).
+            assert all("files=1;" in r[1] for r in results)
+            assert sum(servicer.rollback_calls.values()) == 9
+
+        # Pool exit tore down all siblings cleanly.
+        assert client.list() == []
+
+        # Partial fork failure tears down siblings already created in that batch.
+        servicer.fork_count = 0
+        servicer.fail_fork_after = 2
+        with pytest.raises(PreconditionError):
+            client.fork_batch(cp.id, 4)
+        assert client.list() == []
+
+
+@pytest.mark.asyncio
+async def test_async_client_and_rollout_pool(mock_uds_server):
+    sock_path, servicer = mock_uds_server
+    async with AsyncPumiceClient(sock_path) as client:
+        caps = await client.capabilities()
+        assert caps.api_version == "pumice.v1"
+
+        async with await client.create(name="async-base") as base:
+            cp = await base.checkpoint(name="async-c0")
+
+        async with client.rollout_pool(cp.id, size=4) as pool:
+            async def rollout(sb, idx: int) -> tuple[int, str]:
+                await sb.copy_in_bytes(f"async-{idx}".encode(), "/tmp/in")
+                res = await sb.run(["eval", str(idx)])
+                return idx, res.stdout.strip()
+
+            out = await pool.map(rollout, range(12), rollback_between=True)
+            assert [r[0] for r in out] == list(range(12))
+            assert all("files=1;" in r[1] for r in out)
+            assert sum(servicer.rollback_calls.values()) == 12
+
+        assert await client.list() == []
+
+
+def test_archive_extract_rejects_traversal_and_escaping_symlinks(tmp_path: Path):
+    def build_tar(members: list[tuple[str, bytes | None, str | None]]) -> bytes:
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, content, sym_target in members:
+                ti = tarfile.TarInfo(name=name)
+                if sym_target is not None:
+                    ti.type = tarfile.SYMTYPE
+                    ti.linkname = sym_target
+                    tf.addfile(ti)
+                else:
+                    assert content is not None
+                    ti.size = len(content)
+                    tf.addfile(ti, io.BytesIO(content))
+        return buf.getvalue()
+
+    bad_traversal = build_tar([("../escape.txt", b"evil", None)])
+    with pytest.raises(ValueError, match="traversal"):
+        extract_tar_safely(
+            bad_traversal,
+            tmp_path / "out1",
+            tar_mode="r:gz",
+            max_bytes=1024 * 1024,
+            max_files=100,
+        )
+
+    bad_symlink = build_tar([("link", None, "../../etc/passwd")])
+    with pytest.raises(ValueError, match="escapes"):
+        extract_tar_safely(
+            bad_symlink,
+            tmp_path / "out2",
+            tar_mode="r:gz",
+            max_bytes=1024 * 1024,
+            max_files=100,
+        )
+
+
+def test_path_resolution_precedence(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("PUMICE_SOCKET", str(tmp_path / "env.sock"))
+    assert resolve_socket_path() == tmp_path / "env.sock"
+    assert resolve_socket_path(tmp_path / "explicit.sock") == tmp_path / "explicit.sock"
+
+    images_dir = tmp_path / "imgs"
+    (images_dir / "alpine").mkdir(parents=True)
+    (images_dir / "alpine" / "manifest.json").write_text("{}", encoding="utf-8")
+    assert resolve_image_assets_dir("alpine", images_dir=images_dir) == images_dir / "alpine"
+
+    with pytest.raises(ValueError):
+        resolve_image_assets_dir("../escape", images_dir=images_dir)
+    with pytest.raises(FileNotFoundError):
+        resolve_image_assets_dir("missing", images_dir=images_dir)
