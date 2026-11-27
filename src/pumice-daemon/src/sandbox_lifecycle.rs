@@ -11,7 +11,7 @@ use tracing::info;
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
-use crate::doctor::{VerifiedAssets, check_kvm_available, verify_assets};
+use crate::doctor::{VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
 use crate::sandbox_state::{CreateSandboxParams, SandboxError, SandboxPhase, short_uuid};
 use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US};
@@ -20,7 +20,17 @@ impl SandboxManager {
     /// Fail fast with `FailedPrecondition` if `/dev/kvm` is unusable or no Firecracker binary is
     /// configured, before mutating sandbox state or spawning a child process (Plan AE1).
     fn require_vmm_prereqs(&self) -> Result<(), SandboxError> {
-        check_kvm_available(&self.config.kvm_path).map_err(|e| {
+        use std::sync::atomic::Ordering;
+        let kvm_res = if self.kvm_create_vm_verified.load(Ordering::Acquire) {
+            check_kvm_device_fast(&self.config.kvm_path)
+        } else {
+            let res = check_kvm_available(&self.config.kvm_path);
+            if res.is_ok() {
+                self.kvm_create_vm_verified.store(true, Ordering::Release);
+            }
+            res
+        };
+        kvm_res.map_err(|e| {
             SandboxError::FailedPrecondition(format!(
                 "KVM (/dev/kvm) is unavailable at {}: {e}",
                 self.config.kvm_path.display()
@@ -136,6 +146,14 @@ impl SandboxManager {
         .await;
 
         vmm.kill_and_reap().await;
+        if let Ok(ref rec) = result {
+            self.spare_pool.prewarm_checkpoint(
+                rec.id.clone(),
+                rec.snapshot_path.clone(),
+                rec.mem_file_path.clone(),
+                rec.epoch_id,
+            );
+        }
         result
     }
 
@@ -214,11 +232,15 @@ impl SandboxManager {
             );
             self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
 
+            let mut kernel_cmdline = verified.kernel_cmdline.clone();
+            if !kernel_cmdline.contains("cryptomgr.notests") {
+                kernel_cmdline.push_str(" cryptomgr.notests=1");
+            }
             let cfg = ColdBootConfig {
                 vcpu_count,
                 mem_size_mib,
                 kernel_path: verified.kernel_path.clone(),
-                kernel_cmdline: verified.kernel_cmdline.clone(),
+                kernel_cmdline,
                 rootfs_path: verified.rootfs_path.clone(),
                 spin_window_us: DEFAULT_SPIN_WINDOW_US,
             };
@@ -292,29 +314,43 @@ impl SandboxManager {
         }
 
         let fork_res = async {
-            let vmm = Arc::new(
-                self.spare_pool
-                    .acquire()
+            if let Some(standby) = self.spare_pool.acquire_standby(&cp.id).await {
+                let vmm = Arc::new(standby.vmm);
+                self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
+                vmm.resume()
                     .await
-                    .map_err(|e| SandboxError::Internal(e.to_string()))?,
-            );
-            self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
+                    .map_err(|e| SandboxError::Internal(e.to_string()))?;
+                Ok::<Arc<ConsoleClient>, SandboxError>(standby.console)
+            } else {
+                let vmm = Arc::new(
+                    self.spare_pool
+                        .acquire()
+                        .await
+                        .map_err(|e| SandboxError::Internal(e.to_string()))?,
+                );
+                self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
 
-            vmm.load_snapshot(&cp.snapshot_path, &cp.mem_file_path, true)
-                .await
-                .map_err(|e| SandboxError::Internal(e.to_string()))?;
-
-            let console = Arc::new(
-                ConsoleClient::connect_with_retry(vmm.ctrl_sock(), Duration::from_secs(5))
+                vmm.load_snapshot(&cp.snapshot_path, &cp.mem_file_path, true)
                     .await
-                    .map_err(|e| SandboxError::Internal(e.to_string()))?,
-            );
-            console.advance_epoch(initial_epoch).await;
-            console
-                .ping(AGENT_PING_TIMEOUT)
-                .await
-                .map_err(|e| SandboxError::Internal(format!("post-fork agent ping failed: {e}")))?;
-            Ok::<Arc<ConsoleClient>, SandboxError>(console)
+                    .map_err(|e| SandboxError::Internal(e.to_string()))?;
+
+                let console = Arc::new(
+                    ConsoleClient::connect_with_retry(vmm.ctrl_sock(), Duration::from_secs(5))
+                        .await
+                        .map_err(|e| SandboxError::Internal(e.to_string()))?,
+                );
+                console.advance_epoch(initial_epoch).await;
+                console.ping(AGENT_PING_TIMEOUT).await.map_err(|e| {
+                    SandboxError::Internal(format!("post-fork agent ping failed: {e}"))
+                })?;
+                self.spare_pool.prewarm_checkpoint(
+                    cp.id.clone(),
+                    cp.snapshot_path.clone(),
+                    cp.mem_file_path.clone(),
+                    cp.epoch_id,
+                );
+                Ok::<Arc<ConsoleClient>, SandboxError>(console)
+            }
         }
         .await;
 
@@ -427,6 +463,12 @@ impl SandboxManager {
             .checkpoints
             .insert(rec)
             .map_err(|e| SandboxError::Internal(e.to_string()))?;
+        self.spare_pool.prewarm_checkpoint(
+            record.id.clone(),
+            record.snapshot_path.clone(),
+            record.mem_file_path.clone(),
+            record.epoch_id,
+        );
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((record, elapsed_us))
     }

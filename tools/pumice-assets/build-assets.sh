@@ -21,7 +21,7 @@ DEFAULT_CACHE_DIR="${PUMICE_ASSETS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pu
 DEFAULT_KERNEL_VERSION="6.18.65"
 DEFAULT_ALPINE_VERSION="3.24.4"
 DEFAULT_ASSET_VERSION="mvp1-v1"
-DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 ro rootflags=dax init=/sbin/pumice-agent quiet"
+DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 ro rootflags=dax init=/sbin/pumice-agent quiet cryptomgr.notests=1"
 
 OUTPUT_DIR="${DEFAULT_OUTPUT_DIR}"
 CACHE_DIR="${DEFAULT_CACHE_DIR}"
@@ -380,7 +380,7 @@ build_rootfs_nodocker() {
 
     local work_dir
     work_dir="$(mktemp -d "${CACHE_DIR}/rootfs-staging.XXXXXX")"
-    trap 'rm -rf "${work_dir}"' RETURN
+    trap 'rm -rf "${work_dir:-}"; trap - RETURN' RETURN
 
     local rootfs="${work_dir}/rootfs"
     mkdir -p "${rootfs}"

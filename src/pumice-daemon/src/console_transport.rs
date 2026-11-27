@@ -35,6 +35,8 @@ pub enum ConsoleClientError {
 pub enum ExecWireEvent {
     Stdout(Vec<u8>),
     Stderr(Vec<u8>),
+    StdoutEof,
+    StderrEof,
     Exit(ExecExit),
     Error(ErrorCode, String),
 }
@@ -177,6 +179,7 @@ async fn dispatch_frame(
         MsgType::ExecStdout | MsgType::ExecStderr => {
             let chunk_len = u32::try_from(frame.payload.len()).unwrap_or(u32::MAX);
             let is_empty = frame.payload.is_empty();
+            let is_eof = frame.header.is_eof();
             let ev = if msg_type == MsgType::ExecStdout {
                 ExecWireEvent::Stdout(frame.payload)
             } else {
@@ -187,7 +190,14 @@ async fn dispatch_frame(
                 if !is_empty {
                     let _ = tx.send(ev).await;
                 }
-                if !frame.header.is_eof() {
+                if is_eof {
+                    let eof_ev = if msg_type == MsgType::ExecStdout {
+                        ExecWireEvent::StdoutEof
+                    } else {
+                        ExecWireEvent::StderrEof
+                    };
+                    let _ = tx.send(eof_ev).await;
+                } else {
                     let acc = exec_uncredited.entry(req_id).or_insert(0);
                     *acc = acc.saturating_add(chunk_len);
                     if *acc >= CREDIT_REPLENISH_THRESHOLD {
@@ -212,7 +222,10 @@ async fn dispatch_frame(
         MsgType::ExecExit => match ExecExit::decode(&frame.payload) {
             Ok(exit) => {
                 exec_uncredited.remove(&req_id);
-                if let Some(tx) = shared.pending.lock().await.execs.remove(&req_id) {
+                // Keep the exec entry registered until `sandbox_io` unregisters it so Port 1
+                // stdout/stderr chunks that arrive slightly after Port 0 `ExecExit` are never
+                // dropped across the two VirtioConsole queues.
+                if let Some(tx) = shared.pending.lock().await.execs.get(&req_id).cloned() {
                     let _ = tx.send(ExecWireEvent::Exit(exit)).await;
                 }
             }
@@ -246,7 +259,10 @@ async fn dispatch_frame(
         },
         MsgType::CopyDone => match CopyDone::decode(&frame.payload) {
             Ok(done) => {
-                if let Some(tx) = shared.pending.lock().await.copies.remove(&req_id) {
+                // Keep the copy entry registered until `copy_to_guest`/`copy_from_guest` removes
+                // it on completion so Port 1 `CopyChunk` frames arriving behind Port 0 `CopyDone`
+                // are delivered cleanly.
+                if let Some(tx) = shared.pending.lock().await.copies.get(&req_id).cloned() {
                     let _ = tx.send(CopyWireEvent::Done(done)).await;
                 }
             }

@@ -1,6 +1,7 @@
 //! Central sandbox registry, rollback coordination, and VMM crash supervision (`SandboxManager`).
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -94,6 +95,7 @@ pub struct SandboxManager {
     pub(crate) checkpoints: Arc<CheckpointStore>,
     pub(crate) spare_pool: Arc<SpareVmmPool>,
     pub(crate) baseline_build_lock: AsyncMutex<()>,
+    pub(crate) kvm_create_vm_verified: AtomicBool,
 }
 
 impl SandboxManager {
@@ -111,6 +113,7 @@ impl SandboxManager {
             checkpoints,
             spare_pool,
             baseline_build_lock: AsyncMutex::new(()),
+            kvm_create_vm_verified: AtomicBool::new(false),
         }))
     }
 

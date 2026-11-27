@@ -174,8 +174,14 @@ impl VmmProcess {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
+        // On hybrid x86 CPUs (e.g. Intel P+E+LP-E), compute an optional affinity mask excluding
+        // no-L3-cache low-power island cores (`max_freq < 60%` of host peak) while strictly
+        // respecting the process's existing cgroup/taskset affinity mask.
+        let perf_cpu_mask = compute_non_lpe_cpu_mask();
+
         // SAFETY: `pre_exec` runs between `fork` and `exec` and invokes only async-signal-safe
-        // syscalls (`prctl`, `getppid`, `_exit`) to enforce Invariant I3 (zero orphan VMMs).
+        // syscalls (`prctl`, `getppid`, `sched_setaffinity`, `_exit`) to enforce Invariant I3
+        // (zero orphan VMMs) and avoid low-power island core latency spikes on hybrid hosts.
         unsafe {
             cmd.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
@@ -184,6 +190,9 @@ impl VmmProcess {
                 let current_ppid = u32::try_from(libc::getppid()).unwrap_or(0);
                 if current_ppid != parent_pid {
                     libc::_exit(1);
+                }
+                if let Some(ref set) = perf_cpu_mask {
+                    let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
                 }
                 Ok(())
             });
@@ -438,6 +447,18 @@ impl VmmProcess {
         mem_file_path: &Path,
         resume_vm: bool,
     ) -> Result<()> {
+        self.load_snapshot_with_options(snapshot_path, mem_file_path, resume_vm, false)
+            .await
+    }
+
+    /// Load a snapshot into an idle VMM (`PUT /snapshot/load`) with explicit EPT pre-fault control.
+    pub async fn load_snapshot_with_options(
+        &self,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+        resume_vm: bool,
+        prefault_memory: bool,
+    ) -> Result<()> {
         self.api_request(
             "PUT",
             "/snapshot/load",
@@ -449,7 +470,8 @@ impl VmmProcess {
                 },
                 "track_dirty_pages": true,
                 "resume_vm": resume_vm,
-                "clock_realtime": true,
+                "clock_realtime": false,
+                "prefault_memory": prefault_memory,
             }),
         )
         .await
@@ -522,6 +544,76 @@ impl Drop for VmmProcess {
             task.abort();
         }
     }
+}
+
+/// On hybrid x86 CPUs (e.g. Intel P-cores + E-cores + no-L3-cache LP-E island cores), returns a
+/// `cpu_set_t` that excludes low-power island cores (`cpuinfo_max_freq < 60%` of host peak) while
+/// strictly intersecting with the daemon's current affinity mask. Returns `None` on homogeneous
+/// hosts, when cpufreq sysfs is absent, or when fewer than 4 high-performance cores are available.
+fn compute_non_lpe_cpu_mask() -> Option<libc::cpu_set_t> {
+    static CACHED: std::sync::OnceLock<Option<libc::cpu_set_t>> = std::sync::OnceLock::new();
+    *CACHED.get_or_init(|| {
+        // SAFETY: zero-initializing POD `libc::cpu_set_t`.
+        let mut current: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `current` is a valid, properly sized `libc::cpu_set_t` pointer for pid 0.
+        let rc = unsafe {
+            libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &raw mut current)
+        };
+        if rc != 0 {
+            return None;
+        }
+
+        let mut freqs: Vec<(usize, u64)> = Vec::new();
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            // SAFETY: `cpu` is strictly `< CPU_SETSIZE`.
+            if !unsafe { libc::CPU_ISSET(cpu, &current) } {
+                continue;
+            }
+            let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/cpuinfo_max_freq");
+            let Ok(raw) = fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Ok(khz) = raw.trim().parse::<u64>() {
+                freqs.push((cpu, khz));
+            }
+        }
+        let max_khz = freqs.iter().map(|&(_, f)| f).max()?;
+        let min_khz = freqs.iter().map(|&(_, f)| f).min()?;
+        // Homogeneous host: leave OS scheduler affinity untouched.
+        if min_khz * 100 >= max_khz * 95 {
+            return None;
+        }
+
+        // On hybrid x86 CPUs (e.g. Intel P-cores + E-cores + LP-E island cores), prefer full
+        // performance cores (`>= 95%` of host peak frequency) when at least 4 P-cores exist in the
+        // current affinity mask; otherwise exclude only low-power island cores (`< 60%`).
+        let p_threshold = (max_khz * 95) / 100;
+        let p_cpus: Vec<usize> = freqs
+            .iter()
+            .filter_map(|&(cpu, f)| (f >= p_threshold).then_some(cpu))
+            .collect();
+        let fast_cpus = if p_cpus.len() >= 4 {
+            p_cpus
+        } else {
+            let lpe_threshold = (max_khz * 60) / 100;
+            let non_lpe: Vec<usize> = freqs
+                .iter()
+                .filter_map(|&(cpu, f)| (f >= lpe_threshold).then_some(cpu))
+                .collect();
+            if non_lpe.len() < 4 || non_lpe.len() == freqs.len() {
+                return None;
+            }
+            non_lpe
+        };
+
+        // SAFETY: zero-initializing POD `libc::cpu_set_t`.
+        let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+        for cpu in fast_cpus {
+            // SAFETY: `cpu` was collected from `< CPU_SETSIZE` indices above.
+            unsafe { libc::CPU_SET(cpu, &mut mask) };
+        }
+        Some(mask)
+    })
 }
 
 async fn pump_serial_stream<R: AsyncRead + Unpin>(

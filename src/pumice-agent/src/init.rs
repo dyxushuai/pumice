@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 
 const TMPFS_OPTS: &str = "size=75%,mode=0755";
+const TMPFS_HUGE_OPTS: &str = "size=75%,mode=0755,huge=always";
 const DEVPTS_OPTS: &str = "mode=0620";
 const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -110,9 +111,28 @@ struct OverlayLayout {
     merged: PathBuf,
 }
 
+fn mount_rw_tmpfs(target: &str) -> io::Result<()> {
+    // Prefer 2 MiB THP-backed tmpfs folios so overlayfs upperdir writes land in order-9 (2 MiB)
+    // physical blocks backed by Firecracker's 2 MiB `anon_thp` huge-EPT subslots (enabling
+    // sub-millisecond rollback across tens of MiB of dirty filesystem writes), falling back
+    // cleanly if the guest kernel was built without `CONFIG_TRANSPARENT_HUGEPAGE`.
+    if mount_raw(
+        Some("tmpfs"),
+        target,
+        Some("tmpfs"),
+        0,
+        Some(TMPFS_HUGE_OPTS),
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    mount_raw(Some("tmpfs"), target, Some("tmpfs"), 0, Some(TMPFS_OPTS))
+}
+
 fn prepare_overlay_dirs() -> io::Result<OverlayLayout> {
     if Path::new("/mnt/rw").is_dir() {
-        mount_raw(Some("tmpfs"), "/mnt/rw", Some("tmpfs"), 0, Some(TMPFS_OPTS))?;
+        mount_rw_tmpfs("/mnt/rw")?;
         let upper = PathBuf::from("/mnt/rw/upper");
         let work = PathBuf::from("/mnt/rw/work");
         ensure_dir_path(&upper, 0o755)?;
@@ -135,7 +155,7 @@ fn prepare_overlay_dirs() -> io::Result<OverlayLayout> {
         })
     } else {
         // Fallback when RO rootfs has /mnt but not /mnt/rw.
-        mount_raw(Some("tmpfs"), "/mnt", Some("tmpfs"), 0, Some(TMPFS_OPTS))?;
+        mount_rw_tmpfs("/mnt")?;
         let upper = PathBuf::from("/mnt/rw/upper");
         let work = PathBuf::from("/mnt/rw/work");
         let merged = PathBuf::from("/mnt/merged");

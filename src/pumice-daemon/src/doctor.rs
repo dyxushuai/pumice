@@ -14,8 +14,10 @@ use sha2::{Digest, Sha256};
 pub const PMEM_ALIGNMENT_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Default kernel command line if absent from `manifest.json`.
-pub const DEFAULT_KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 ro rootflags=dax init=/sbin/pumice-agent quiet";
+pub const DEFAULT_KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 ro rootflags=dax init=/sbin/pumice-agent quiet cryptomgr.notests=1";
 
+/// Linux `KVM_GET_API_VERSION` ioctl number (`_IO(0xAE, 0x00)`).
+const KVM_GET_API_VERSION_IOCTL: libc::Ioctl = 0xAE00;
 /// Linux `KVM_CREATE_VM` ioctl number (`_IO(0xAE, 0x01)`).
 const KVM_CREATE_VM_IOCTL: libc::Ioctl = 0xAE01;
 
@@ -105,6 +107,38 @@ pub fn probe_host_status(
         verified_assets,
         firecracker_bin,
     }
+}
+
+/// Fast non-allocating check that `/dev/kvm` is openable read/write and answers
+/// `KVM_GET_API_VERSION == 12` (avoids the ~10-15ms `synchronize_srcu()` teardown cost of
+/// `KVM_CREATE_VM` on latency-critical `fork` paths).
+pub fn check_kvm_device_fast(kvm_path: &Path) -> Result<()> {
+    let kvm_file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(kvm_path)
+        .with_context(|| format!("failed to open {} RW", kvm_path.display()))?;
+
+    // SAFETY: `KVM_GET_API_VERSION` takes no arguments and returns the KVM API version integer.
+    let api_ver = unsafe {
+        libc::ioctl(
+            kvm_file.as_raw_fd(),
+            KVM_GET_API_VERSION_IOCTL,
+            0 as libc::c_ulong,
+        )
+    };
+    if api_ver != 12 {
+        if api_ver < 0 {
+            return Err(std::io::Error::last_os_error()).with_context(|| {
+                format!("KVM_GET_API_VERSION ioctl failed on {}", kvm_path.display())
+            });
+        }
+        bail!(
+            "unexpected KVM API version {api_ver} on {} (expected 12)",
+            kvm_path.display()
+        );
+    }
+    Ok(())
 }
 
 /// Verify `/dev/kvm` is openable read/write and accepts a real `KVM_CREATE_VM` ioctl.

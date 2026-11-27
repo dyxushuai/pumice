@@ -4,22 +4,46 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Result, bail};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::console_client::ConsoleClient;
 use crate::vmm_proc::VmmProcess;
 
+/// A checkpoint-preloaded, paused standby Firecracker VMM with EPTs pre-faulted and `ctrl.sock`
+/// already connected, ready to be resumed in sub-millisecond time on `ForkSandbox`.
+#[derive(Debug)]
+pub struct StandbyVmm {
+    pub checkpoint_id: String,
+    pub vmm: VmmProcess,
+    pub console: Arc<ConsoleClient>,
+    pub epoch_id: u64,
+}
+
+#[derive(Debug, Clone)]
+struct StandbySpec {
+    checkpoint_id: String,
+    snapshot_path: PathBuf,
+    mem_file_path: PathBuf,
+    epoch_id: u64,
+}
+
 /// Maintains up to `target_size` pre-spawned idle `firecracker` processes, each already bound
-/// to its own isolated working directory and ready to receive `PUT /snapshot/load`.
+/// to its own isolated working directory and ready to receive `PUT /snapshot/load`, plus up to
+/// `target_size` paused, EPT-prefaulted standby VMMs for the active warm checkpoint.
 #[derive(Debug)]
 pub struct SpareVmmPool {
     firecracker_bin: Option<PathBuf>,
     sandboxes_dir: PathBuf,
     target_size: usize,
     idle: Arc<Mutex<VecDeque<VmmProcess>>>,
+    standby_spec: Arc<Mutex<Option<StandbySpec>>>,
+    standby: Arc<Mutex<VecDeque<StandbyVmm>>>,
+    standby_replenishing: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -37,6 +61,9 @@ impl SpareVmmPool {
             sandboxes_dir,
             target_size,
             idle: Arc::new(Mutex::new(VecDeque::with_capacity(target_size))),
+            standby_spec: Arc::new(Mutex::new(None)),
+            standby: Arc::new(Mutex::new(VecDeque::with_capacity(target_size))),
+            standby_replenishing: Arc::new(AtomicBool::new(false)),
             shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -153,9 +180,251 @@ impl SpareVmmPool {
         VmmProcess::spawn_idle(bin, workdir).await
     }
 
-    /// Stop replenishment and terminate all idle VMM processes in the pool.
+    /// Begin background prewarming of paused, EPT-prefaulted standby VMMs for a checkpoint so
+    /// subsequent `ForkSandbox` calls resume in sub-millisecond time.
+    pub fn prewarm_checkpoint(
+        self: &Arc<Self>,
+        checkpoint_id: String,
+        snapshot_path: PathBuf,
+        mem_file_path: PathBuf,
+        epoch_id: u64,
+    ) {
+        if self.target_size == 0
+            || self.firecracker_bin.is_none()
+            || self.shutdown.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            let switched = {
+                let mut spec_guard = pool.standby_spec.lock().await;
+                let same = spec_guard
+                    .as_ref()
+                    .is_some_and(|s| s.checkpoint_id == checkpoint_id);
+                if !same {
+                    *spec_guard = Some(StandbySpec {
+                        checkpoint_id,
+                        snapshot_path,
+                        mem_file_path,
+                        epoch_id,
+                    });
+                }
+                !same
+            };
+            if switched {
+                let old: Vec<StandbyVmm> = pool.standby.lock().await.drain(..).collect();
+                for sb in old {
+                    drop(sb.console);
+                    sb.vmm.kill_and_reap().await;
+                }
+            }
+            pool.trigger_standby_replenish();
+        });
+    }
+
+    /// Pop a live paused standby VMM preloaded for `checkpoint_id` (triggering async
+    /// replenishment), or return `None` when none is ready.
+    pub async fn acquire_standby(self: &Arc<Self>, checkpoint_id: &str) -> Option<StandbyVmm> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        loop {
+            let popped = {
+                let mut guard = self.standby.lock().await;
+                if guard
+                    .front()
+                    .is_some_and(|s| s.checkpoint_id == checkpoint_id)
+                {
+                    guard.pop_front()
+                } else {
+                    None
+                }
+            };
+            match popped {
+                Some(sb) if sb.vmm.is_alive() => {
+                    // Defer background replenishment briefly so spawning/prefaulting the next
+                    // standby VMM never contends with the newly forked sandbox's first exec.
+                    let pool = Arc::clone(self);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        pool.trigger_standby_replenish();
+                    });
+                    return Some(sb);
+                }
+                Some(dead) => {
+                    drop(dead.console);
+                    dead.vmm.kill_and_reap().await;
+                }
+                None => return None,
+            }
+        }
+    }
+
+    /// Evict and terminate any paused standby VMMs holding files for `checkpoint_id`.
+    pub async fn evict_checkpoint(&self, checkpoint_id: &str) {
+        {
+            let mut spec_guard = self.standby_spec.lock().await;
+            if spec_guard
+                .as_ref()
+                .is_some_and(|s| s.checkpoint_id == checkpoint_id)
+            {
+                *spec_guard = None;
+            }
+        }
+        let evicted: Vec<StandbyVmm> = {
+            let mut guard = self.standby.lock().await;
+            let mut removed = Vec::new();
+            let mut keep = VecDeque::with_capacity(guard.len());
+            while let Some(sb) = guard.pop_front() {
+                if sb.checkpoint_id == checkpoint_id {
+                    removed.push(sb);
+                } else {
+                    keep.push_back(sb);
+                }
+            }
+            *guard = keep;
+            removed
+        };
+        for sb in evicted {
+            drop(sb.console);
+            sb.vmm.kill_and_reap().await;
+        }
+    }
+
+    fn trigger_standby_replenish(self: &Arc<Self>) {
+        if self.target_size == 0
+            || self.firecracker_bin.is_none()
+            || self.shutdown.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if self
+            .standby_replenishing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let pool = Arc::clone(self);
+        tokio::spawn(async move {
+            pool.replenish_standby_loop().await;
+            pool.standby_replenishing.store(false, Ordering::Release);
+            // Re-check once after clearing the flag in case an acquire/prewarm raced with exit.
+            let need_more = !pool.shutdown.load(Ordering::Acquire)
+                && pool.standby_spec.lock().await.is_some()
+                && pool.standby.lock().await.len() < pool.target_size;
+            if need_more {
+                pool.trigger_standby_replenish();
+            }
+        });
+    }
+
+    async fn replenish_standby_loop(self: &Arc<Self>) {
+        while !self.shutdown.load(Ordering::Acquire) {
+            let Some(spec) = self.standby_spec.lock().await.clone() else {
+                break;
+            };
+            let current = {
+                let mut guard = self.standby.lock().await;
+                guard.retain(|s| s.checkpoint_id == spec.checkpoint_id && s.vmm.is_alive());
+                guard.len()
+            };
+            if current >= self.target_size {
+                break;
+            }
+
+            let vmm = match self.acquire().await {
+                Ok(v) => v,
+                Err(err) => {
+                    warn!(error = %err, "failed to acquire idle VMM for checkpoint standby");
+                    break;
+                }
+            };
+
+            let load_res = async {
+                // Resume briefly with EPTs prefaulted so `ctrl.sock` is accepted, `VmGenId` ACPI
+                // GED + CRNG reseed runs with this VMM's unique 128-bit generation ID, and hot
+                // guest agent pages settle, then pause immediately so the standby consumes zero
+                // CPU and advances no guest timers while waiting in the pool.
+                vmm.load_snapshot_with_options(
+                    &spec.snapshot_path,
+                    &spec.mem_file_path,
+                    true,
+                    true,
+                )
+                .await?;
+                let console = Arc::new(
+                    ConsoleClient::connect_with_retry(vmm.ctrl_sock(), Duration::from_secs(5))
+                        .await?,
+                );
+                console.advance_epoch(spec.epoch_id).await;
+                console.ping(Duration::from_secs(5)).await?;
+                vmm.pause().await?;
+                Ok::<Arc<ConsoleClient>, anyhow::Error>(console)
+            }
+            .await;
+
+            match load_res {
+                Ok(console) => {
+                    let still_active = !self.shutdown.load(Ordering::Acquire)
+                        && self
+                            .standby_spec
+                            .lock()
+                            .await
+                            .as_ref()
+                            .is_some_and(|s| s.checkpoint_id == spec.checkpoint_id);
+                    if !still_active {
+                        drop(console);
+                        vmm.kill_and_reap().await;
+                        continue;
+                    }
+                    let mut guard = self.standby.lock().await;
+                    if guard.len() < self.target_size {
+                        debug!(
+                            pid = vmm.pid(),
+                            checkpoint_id = %spec.checkpoint_id,
+                            standby_len = guard.len() + 1,
+                            "added pre-warmed checkpoint standby VMM"
+                        );
+                        guard.push_back(StandbyVmm {
+                            checkpoint_id: spec.checkpoint_id,
+                            vmm,
+                            console,
+                            epoch_id: spec.epoch_id,
+                        });
+                    } else {
+                        drop(guard);
+                        drop(console);
+                        vmm.kill_and_reap().await;
+                        break;
+                    }
+                }
+                Err(err) => {
+                    warn!(
+                        checkpoint_id = %spec.checkpoint_id,
+                        error = %err,
+                        "failed to preload standby VMM for checkpoint"
+                    );
+                    vmm.kill_and_reap().await;
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Stop replenishment and terminate all idle and standby VMM processes in the pool.
     pub async fn shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
+        *self.standby_spec.lock().await = None;
+        let drained_standby: Vec<StandbyVmm> = {
+            let mut guard = self.standby.lock().await;
+            guard.drain(..).collect()
+        };
+        for sb in drained_standby {
+            drop(sb.console);
+            sb.vmm.kill_and_reap().await;
+        }
         let drained: Vec<VmmProcess> = {
             let mut guard = self.idle.lock().await;
             guard.drain(..).collect()

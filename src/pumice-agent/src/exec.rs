@@ -665,7 +665,9 @@ fn send_error(ctrl: &mut PortChannel, epoch_id: u64, req_id: u64, code: ErrorCod
     }
 }
 
-/// Spawn a child in its own process group (`setpgid(0, 0)`) with non-blocking stdout/stderr pipes.
+/// Spawn a child in its own process group (`setpgid(0, 0)`) with non-blocking stdout/stderr pipes
+/// using `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` to avoid page-table duplication and CoW faults
+/// on the agent's address space.
 fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), String> {
     let c_argv: Vec<CString> = req
         .argv
@@ -677,33 +679,78 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
     } else {
         Some(CString::new(req.cwd.as_str()).map_err(|_| "cwd contains NUL byte".to_string())?)
     };
-    let c_env: Vec<(CString, CString)> = req
-        .env
+
+    // Merge current process environment with per-command overrides in the parent BEFORE `vfork`,
+    // so the `CLONE_VM` child never mutates parent `environ`.
+    let mut merged_env: HashMap<String, String> = std::env::vars().collect();
+    for (k, v) in &req.env {
+        if k.contains('\0') || k.contains('=') || v.contains('\0') {
+            return Err("env key/value contains invalid byte".to_string());
+        }
+        merged_env.insert(k.clone(), v.clone());
+    }
+    let c_env_entries: Vec<CString> = merged_env
         .iter()
-        .map(|(k, v)| {
-            let ck = CString::new(k.as_str()).map_err(|_| "env key contains NUL".to_string())?;
-            let cv = CString::new(v.as_str()).map_err(|_| "env value contains NUL".to_string())?;
-            Ok((ck, cv))
-        })
-        .collect::<Result<_, String>>()?;
+        .map(|(k, v)| CString::new(format!("{k}={v}")).map_err(|_| "env contains NUL".to_string()))
+        .collect::<Result<_, _>>()?;
+    let mut envp_ptrs: Vec<*const libc::c_char> =
+        c_env_entries.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(ptr::null());
+
+    // Resolve `argv[0]` against `PATH` in the parent when it contains no `/`.
+    let prog_path: CString = if req.argv[0].contains('/') {
+        c_argv[0].clone()
+    } else {
+        let path_val = merged_env
+            .get("PATH")
+            .map(String::as_str)
+            .unwrap_or("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        let mut resolved = None;
+        for dir in path_val.split(':') {
+            let candidate = if dir.is_empty() {
+                req.argv[0].clone()
+            } else {
+                format!("{dir}/{}", req.argv[0])
+            };
+            if let Ok(c_cand) = CString::new(candidate) {
+                // SAFETY: `c_cand` is a valid NUL-terminated path string.
+                let ok = unsafe { libc::access(c_cand.as_ptr(), libc::X_OK) == 0 };
+                if ok {
+                    resolved = Some(c_cand);
+                    break;
+                }
+            }
+        }
+        resolved.unwrap_or_else(|| c_argv[0].clone())
+    };
 
     let mut argv_ptrs: Vec<*const libc::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(ptr::null());
 
-    let (out_r, out_w) = make_pipe(libc::O_NONBLOCK | libc::O_CLOEXEC)?;
-    let (err_r, err_w) = make_pipe(libc::O_NONBLOCK | libc::O_CLOEXEC)?;
-    let (exec_err_r, exec_err_w) = make_pipe(libc::O_CLOEXEC)?;
+    let (out_r, out_w) = make_pipe(libc::O_CLOEXEC)?;
+    let (err_r, err_w) = make_pipe(libc::O_CLOEXEC)?;
+    let _ = set_nonblock_cloexec(out_r.as_raw_fd());
+    let _ = set_nonblock_cloexec(err_r.as_raw_fd());
 
-    // SAFETY: single-threaded process; child performs only async-signal-safe setup + execvp.
-    let pid = unsafe { libc::fork() };
-    if pid < 0 {
-        return Err(format!("fork failed: {}", io::Error::last_os_error()));
+    struct CloneChildArgs {
+        prog: *const libc::c_char,
+        argv: *const *const libc::c_char,
+        envp: *const *const libc::c_char,
+        cwd: *const libc::c_char,
+        out_r: RawFd,
+        out_w: RawFd,
+        err_r: RawFd,
+        err_w: RawFd,
+        child_errno: std::sync::atomic::AtomicI32,
     }
 
-    if pid == 0 {
-        // --- Child process ---
-        // Restore default signal mask and SIGPIPE so child doesn't inherit blocked SIGCHLD / ignored SIGPIPE.
-        // SAFETY: standard POSIX signal reset in forked child.
+    extern "C" fn child_entry(raw_arg: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `raw_arg` points to the parent's stack-allocated `CloneChildArgs`, which stays
+        // alive until this `CLONE_VFORK` child calls `execve` or `_exit`.
+        let args = unsafe { &*(raw_arg.cast::<CloneChildArgs>()) };
+        // SAFETY: `child_entry` runs inside a `CLONE_VM | CLONE_VFORK` child with only
+        // async-signal-safe syscalls on valid parent-prepared pointers and fds, ending in
+        // `execve` or `_exit`.
         unsafe {
             let mut empty: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&raw mut empty);
@@ -711,15 +758,11 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
             libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             libc::signal(libc::SIGCHLD, libc::SIG_DFL);
 
-            // Put child in its own process group so cancel can kill(-pgid, SIGKILL).
             let _ = libc::setpgid(0, 0);
 
-            // Close read ends.
-            libc::close(out_r.as_raw_fd());
-            libc::close(err_r.as_raw_fd());
-            libc::close(exec_err_r.as_raw_fd());
+            libc::close(args.out_r);
+            libc::close(args.err_r);
 
-            // Redirect stdin to /dev/null.
             let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
             if devnull >= 0 {
                 libc::dup2(devnull, libc::STDIN_FILENO);
@@ -728,103 +771,96 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
                 }
             }
 
-            // Redirect stdout/stderr to pipe write ends and ensure FD_CLOEXEC is clear on fd 1/2.
-            // Clear O_NONBLOCK on child's stdout/stderr so standard programs don't hit EAGAIN.
-            clear_nonblock(out_w.as_raw_fd());
-            clear_nonblock(err_w.as_raw_fd());
-            libc::dup2(out_w.as_raw_fd(), libc::STDOUT_FILENO);
-            libc::dup2(err_w.as_raw_fd(), libc::STDERR_FILENO);
+            libc::dup2(args.out_w, libc::STDOUT_FILENO);
+            libc::dup2(args.err_w, libc::STDERR_FILENO);
             libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0);
             libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, 0);
 
-            if let Some(ref cwd) = c_cwd
-                && libc::chdir(cwd.as_ptr()) != 0
-            {
-                write_errno_and_exit(exec_err_w.as_raw_fd());
+            if !args.cwd.is_null() && libc::chdir(args.cwd) != 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT);
+                args.child_errno
+                    .store(err, std::sync::atomic::Ordering::Release);
+                libc::_exit(127);
             }
 
-            for (k, v) in &c_env {
-                libc::setenv(k.as_ptr(), v.as_ptr(), 1);
-            }
-
-            libc::execvp(argv_ptrs[0], argv_ptrs.as_ptr());
-            write_errno_and_exit(exec_err_w.as_raw_fd());
+            libc::execve(args.prog, args.argv, args.envp);
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOENT);
+            args.child_errno
+                .store(err, std::sync::atomic::Ordering::Release);
+            libc::_exit(127);
         }
     }
 
-    // --- Parent process ---
-    // Race-free setpgid from parent as well.
+    let mut args = CloneChildArgs {
+        prog: prog_path.as_ptr(),
+        argv: argv_ptrs.as_ptr(),
+        envp: envp_ptrs.as_ptr(),
+        cwd: c_cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        out_r: out_r.as_raw_fd(),
+        out_w: out_w.as_raw_fd(),
+        err_r: err_r.as_raw_fd(),
+        err_w: err_w.as_raw_fd(),
+        child_errno: std::sync::atomic::AtomicI32::new(0),
+    };
+
+    // Dedicated 16-byte-aligned child stack for `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+    #[repr(align(16))]
+    struct ChildStack([u8; 32 * 1024]);
+    let mut stack = ChildStack([0u8; 32 * 1024]);
+    // SAFETY: stack grows downward on x86_64/aarch64; top pointer is 16-byte aligned.
+    let stack_top = unsafe {
+        stack
+            .0
+            .as_mut_ptr()
+            .add(stack.0.len())
+            .cast::<libc::c_void>()
+    };
+
+    // SAFETY: single-threaded process; child runs `child_entry` on `stack` with `CLONE_VFORK`
+    // suspending the parent until `execve` or `_exit`, without mutating parent memory other than
+    // `args.child_errno`.
+    let pid = unsafe {
+        libc::clone(
+            child_entry,
+            stack_top,
+            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+            (&raw mut args).cast::<libc::c_void>(),
+        )
+    };
+    if pid < 0 {
+        return Err(format!(
+            "clone(vfork) failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    // --- Parent process (resumes only after child `execve` or `_exit`) ---
     // SAFETY: valid child pid.
     unsafe {
         let _ = libc::setpgid(pid, pid);
     }
     drop(out_w);
     drop(err_w);
-    drop(exec_err_w);
 
-    // Wait for exec_err_r to either close (execvp succeeded) or deliver an errno.
-    let mut err_buf = [0u8; 4];
-    let mut read_total = 0usize;
-    while read_total < 4 {
-        // SAFETY: valid pipe read fd and stack buffer.
-        let n = unsafe {
-            libc::read(
-                exec_err_r.as_raw_fd(),
-                err_buf[read_total..].as_mut_ptr().cast::<libc::c_void>(),
-                4 - read_total,
-            )
-        };
-        if n > 0 {
-            read_total += usize::try_from(n).unwrap_or(0);
-        } else if n == 0 {
-            break;
-        } else if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
-        }
-    }
-    drop(exec_err_r);
-
-    if read_total == 4 {
-        let errno = i32::from_le_bytes(err_buf);
+    let child_err = args.child_errno.load(std::sync::atomic::Ordering::Acquire);
+    if child_err != 0 {
         // Reap the failed child synchronously so it never leaks.
-        // SAFETY: valid child pid we just forked.
+        // SAFETY: valid child pid we just spawned.
         unsafe {
             let mut st = 0;
             libc::waitpid(pid, &raw mut st, 0);
         }
         return Err(format!(
             "exec failed: {}",
-            io::Error::from_raw_os_error(errno)
+            io::Error::from_raw_os_error(child_err)
         ));
     }
 
-    let _ = set_nonblock_cloexec(out_r.as_raw_fd());
-    let _ = set_nonblock_cloexec(err_r.as_raw_fd());
     Ok((pid, out_r, err_r))
-}
-
-unsafe fn clear_nonblock(fd: RawFd) {
-    // SAFETY: caller ensures fd is valid in forked child.
-    unsafe {
-        let fl = libc::fcntl(fd, libc::F_GETFL);
-        if fl >= 0 {
-            libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK);
-        }
-    }
-}
-
-unsafe fn write_errno_and_exit(fd: RawFd) -> ! {
-    let errno = io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO);
-    let bytes = errno.to_le_bytes();
-    // SAFETY: best-effort 4-byte errno report before _exit.
-    unsafe {
-        let _ = libc::write(fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len());
-        libc::_exit(127);
-    }
 }
 
 fn make_pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd), String> {

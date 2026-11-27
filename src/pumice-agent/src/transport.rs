@@ -10,7 +10,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -31,6 +31,52 @@ pub struct PortChannel {
 }
 
 impl PortChannel {
+    /// Open a named Linux `virtio_console` port (e.g. `"pumice.ctrl"` -> `/dev/vport<N>p0`)
+    /// by resolving `/sys/class/virtio-ports/*/name`, falling back to `fallback_path`.
+    ///
+    /// Linux assigns the `virtio` device index `N` dynamically based on probe order across all
+    /// virtio devices (e.g., `pmem0` = `virtio0`, `rng` = `virtio1`, `console` = `virtio2` ->
+    /// `/dev/vport2p0`), so scanning sysfs by port name is authoritative.
+    pub fn open_virtio_port(
+        port_name: &str,
+        fallback_path: &Path,
+        wait_for_device: bool,
+    ) -> io::Result<Self> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(dev_path) = discover_virtio_port_in(
+                Path::new("/sys/class/virtio-ports"),
+                Path::new("/dev"),
+                port_name,
+            ) {
+                match open_nonblock_rw(&dev_path) {
+                    Ok(fd) => return Ok(Self::from_owned_fd(fd)),
+                    Err(e)
+                        if wait_for_device
+                            && e.kind() == io::ErrorKind::NotFound
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+
+            match std::fs::metadata(fallback_path) {
+                Ok(_) => return Self::open_path(fallback_path, wait_for_device),
+                Err(e)
+                    if wait_for_device
+                        && e.kind() == io::ErrorKind::NotFound
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// Open a `VirtioConsole` character device (or connect to a Unix domain socket for host tests).
     ///
     /// When `wait_for_device` is `true`, retries briefly on `ENOENT` while `devtmpfs` finishes
@@ -235,6 +281,19 @@ impl PortChannel {
     }
 }
 
+fn discover_virtio_port_in(sysfs_dir: &Path, dev_dir: &Path, port_name: &str) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(sysfs_dir).ok()?;
+    for entry in entries.flatten() {
+        let name_path = entry.path().join("name");
+        if let Ok(raw) = std::fs::read_to_string(&name_path)
+            && raw.trim_matches(['\n', '\r', '\0']) == port_name
+        {
+            return Some(dev_dir.join(entry.file_name()));
+        }
+    }
+    None
+}
+
 fn find_magic(buf: &[u8]) -> Option<usize> {
     let needle = WIRE_MAGIC.to_le_bytes();
     buf.windows(2).position(|w| w == needle)
@@ -320,5 +379,29 @@ mod tests {
         let (frames, errs) = ch.read_frames();
         assert_eq!(frames, vec![f1, f2]);
         assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn discovers_virtio_port_by_sysfs_name() {
+        let base =
+            std::env::temp_dir().join(format!("pumice-agent-sysfs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sysfs = base.join("sys");
+        let dev = base.join("dev");
+        std::fs::create_dir_all(sysfs.join("vport2p0")).unwrap();
+        std::fs::create_dir_all(sysfs.join("vport2p1")).unwrap();
+        std::fs::write(sysfs.join("vport2p0/name"), "pumice.ctrl\n").unwrap();
+        std::fs::write(sysfs.join("vport2p1/name"), "pumice.data\n").unwrap();
+
+        assert_eq!(
+            discover_virtio_port_in(&sysfs, &dev, "pumice.ctrl"),
+            Some(dev.join("vport2p0"))
+        );
+        assert_eq!(
+            discover_virtio_port_in(&sysfs, &dev, "pumice.data"),
+            Some(dev.join("vport2p1"))
+        );
+        assert_eq!(discover_virtio_port_in(&sysfs, &dev, "missing"), None);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

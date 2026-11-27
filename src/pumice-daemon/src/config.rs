@@ -233,14 +233,15 @@ pub fn resolve_state_dir(explicit: Option<&Path>) -> PathBuf {
 #[must_use]
 pub fn resolve_firecracker_bin(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(path) = explicit {
-        return is_executable_file(path).then(|| path.to_path_buf());
+        return is_executable_file(path)
+            .then(|| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()));
     }
     if let Ok(from_env) = env::var("PUMICE_FIRECRACKER_BIN")
         && !from_env.is_empty()
     {
         let p = PathBuf::from(from_env);
         if is_executable_file(&p) {
-            return Some(p);
+            return Some(fs::canonicalize(&p).unwrap_or(p));
         }
     }
     if let Ok(exe) = env::current_exe()

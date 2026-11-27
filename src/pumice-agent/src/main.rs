@@ -26,28 +26,17 @@ use crate::transport::PortChannel;
 
 const DEFAULT_CTRL_PATH: &str = "/dev/vport0p0";
 const DEFAULT_DATA_PATH: &str = "/dev/vport0p1";
+const CTRL_PORT_NAME: &str = "pumice.ctrl";
+const DATA_PORT_NAME: &str = "pumice.data";
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Config {
     no_init: bool,
     subreaper: bool,
-    ctrl_path: PathBuf,
-    data_path: PathBuf,
+    ctrl_path: Option<PathBuf>,
+    data_path: Option<PathBuf>,
     ctrl_fd: Option<RawFd>,
     data_fd: Option<RawFd>,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            no_init: false,
-            subreaper: false,
-            ctrl_path: PathBuf::from(DEFAULT_CTRL_PATH),
-            data_path: PathBuf::from(DEFAULT_DATA_PATH),
-            ctrl_fd: None,
-            data_fd: None,
-        }
-    }
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -59,11 +48,11 @@ fn parse_args() -> Result<Config, String> {
             "--subreaper" => cfg.subreaper = true,
             "--ctrl-path" => {
                 let v = args.next().ok_or("--ctrl-path requires a value")?;
-                cfg.ctrl_path = PathBuf::from(v);
+                cfg.ctrl_path = Some(PathBuf::from(v));
             }
             "--data-path" => {
                 let v = args.next().ok_or("--data-path requires a value")?;
-                cfg.data_path = PathBuf::from(v);
+                cfg.data_path = Some(PathBuf::from(v));
             }
             "--ctrl-fd" => {
                 let v = args.next().ok_or("--ctrl-fd requires an integer fd")?;
@@ -128,14 +117,28 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
             // SAFETY: caller passed an open inherited fd via --ctrl-fd.
             unsafe { PortChannel::from_raw_fd(fd)? }
         }
-        None => PortChannel::open_path(&cfg.ctrl_path, is_pid1)?,
+        None => match cfg.ctrl_path.as_deref() {
+            Some(path) => PortChannel::open_path(path, is_pid1)?,
+            None => PortChannel::open_virtio_port(
+                CTRL_PORT_NAME,
+                std::path::Path::new(DEFAULT_CTRL_PATH),
+                is_pid1,
+            )?,
+        },
     };
     let mut data = match cfg.data_fd {
         Some(fd) => {
             // SAFETY: caller passed an open inherited fd via --data-fd.
             unsafe { PortChannel::from_raw_fd(fd)? }
         }
-        None => PortChannel::open_path(&cfg.data_path, is_pid1)?,
+        None => match cfg.data_path.as_deref() {
+            Some(path) => PortChannel::open_path(path, is_pid1)?,
+            None => PortChannel::open_virtio_port(
+                DATA_PORT_NAME,
+                std::path::Path::new(DEFAULT_DATA_PATH),
+                is_pid1,
+            )?,
+        },
     };
 
     let sig_raw = sig_fd.as_raw_fd();
@@ -164,6 +167,11 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
     let mut copy_mgr = CopyManager::new();
     let mut current_epoch: u64 = 0;
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+    // Adaptive guest-side spin-then-park window (Plan R8): stay hot for 150 us after
+    // control-plane activity to avoid HLT VMEXITs on bursty Ping/RPC loops, then park in
+    // blocking `epoll_wait(-1)` for ~0% idle CPU.
+    const GUEST_SPIN_WINDOW: std::time::Duration = std::time::Duration::from_micros(150);
+    let mut last_ctrl_activity: Option<std::time::Instant> = None;
 
     loop {
         // Update EPOLLOUT registrations only when needed.
@@ -179,15 +187,45 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
             -1
         };
 
-        // SAFETY: valid epoll fd and initialized events array.
-        let n = unsafe {
-            libc::epoll_wait(
-                ep_raw,
-                events.as_mut_ptr(),
-                i32::try_from(events.len()).unwrap_or(64),
-                timeout_ms,
-            )
-        };
+        // Adaptive spin before blocking epoll_wait when recently active on Port 0.
+        let mut n: libc::c_int = 0;
+        if timeout_ms != 0
+            && let Some(last) = last_ctrl_activity
+        {
+            while last.elapsed() < GUEST_SPIN_WINDOW {
+                // SAFETY: valid epoll fd and initialized events array (non-blocking timeout=0).
+                let ready = unsafe {
+                    libc::epoll_wait(
+                        ep_raw,
+                        events.as_mut_ptr(),
+                        i32::try_from(events.len()).unwrap_or(64),
+                        0,
+                    )
+                };
+                if ready != 0 {
+                    n = ready;
+                    break;
+                }
+                for _ in 0..16 {
+                    std::hint::spin_loop();
+                }
+            }
+            if n == 0 {
+                last_ctrl_activity = None;
+            }
+        }
+
+        if n == 0 {
+            // SAFETY: valid epoll fd and initialized events array.
+            n = unsafe {
+                libc::epoll_wait(
+                    ep_raw,
+                    events.as_mut_ptr(),
+                    i32::try_from(events.len()).unwrap_or(64),
+                    timeout_ms,
+                )
+            };
+        }
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {
@@ -206,6 +244,7 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
                     let _ = ctrl.flush_tx();
                 }
                 if (ev.events & ((libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32)) != 0 {
+                    last_ctrl_activity = Some(std::time::Instant::now());
                     let (frames, errors) = ctrl.read_frames();
                     for err in errors {
                         send_wire_error(

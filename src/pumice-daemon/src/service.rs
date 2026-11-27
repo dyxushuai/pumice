@@ -369,6 +369,10 @@ impl SandboxService for SandboxServiceImpl {
             return Err(Status::invalid_argument("checkpoint_id must not be empty"));
         }
         self.manager
+            .spare_pool()
+            .evict_checkpoint(&req.checkpoint_id)
+            .await;
+        self.manager
             .checkpoints()
             .remove(&req.checkpoint_id, req.force)
             .map_err(|e| map_sandbox_error(SandboxError::Checkpoint(e)))?;

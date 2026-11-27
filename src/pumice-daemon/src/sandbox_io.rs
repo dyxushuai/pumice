@@ -119,8 +119,37 @@ impl SandboxManager {
         tokio::spawn(async move {
             let mut seq: u64 = 0;
             let mut vmm_exit_rx = vmm_exit_rx;
+            let mut stdout_eof = false;
+            let mut stderr_eof = false;
+            let mut pending_exit: Option<pumice_proto::wire::ExecExit> = None;
+            let mut exit_drain_deadline: Option<tokio::time::Instant> = None;
 
             loop {
+                if pending_exit.is_some() && stdout_eof && stderr_eof {
+                    let exit = pending_exit.take().unwrap();
+                    seq = seq.saturating_add(1);
+                    let ev = RunCommandEvent {
+                        event: Some(run_command_event::Event::Exit(CommandExit {
+                            exit_code: exit.exit_code,
+                            signal: exit.signal,
+                            status: map_exit_status(exit.status) as i32,
+                            duration_ms: exit.duration_ms,
+                            error_message: exit.error_message,
+                        })),
+                        seq,
+                    };
+                    let _ = out_tx.send(Ok(ev)).await;
+                    break;
+                }
+
+                let drain_sleep = async {
+                    if let Some(deadline) = exit_drain_deadline {
+                        tokio::time::sleep_until(deadline).await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                };
+
                 tokio::select! {
                     biased;
                     abort_reason = &mut abort_rx => {
@@ -170,34 +199,84 @@ impl SandboxManager {
                                     break;
                                 }
                             }
+                            Some(ExecWireEvent::StdoutEof) => {
+                                stdout_eof = true;
+                            }
+                            Some(ExecWireEvent::StderrEof) => {
+                                stderr_eof = true;
+                            }
                             Some(ExecWireEvent::Exit(exit)) => {
-                                seq = seq.saturating_add(1);
-                                let ev = RunCommandEvent {
-                                    event: Some(run_command_event::Event::Exit(CommandExit {
-                                        exit_code: exit.exit_code,
-                                        signal: exit.signal,
-                                        status: map_exit_status(exit.status) as i32,
-                                        duration_ms: exit.duration_ms,
-                                        error_message: exit.error_message,
-                                    })),
-                                    seq,
-                                };
-                                let _ = out_tx.send(Ok(ev)).await;
-                                break;
+                                let expect_eofs = matches!(
+                                    exit.status,
+                                    pumice_proto::wire::ExecExitStatus::Exited
+                                        | pumice_proto::wire::ExecExitStatus::Signaled
+                                );
+                                if !expect_eofs || (stdout_eof && stderr_eof) {
+                                    seq = seq.saturating_add(1);
+                                    let ev = RunCommandEvent {
+                                        event: Some(run_command_event::Event::Exit(CommandExit {
+                                            exit_code: exit.exit_code,
+                                            signal: exit.signal,
+                                            status: map_exit_status(exit.status) as i32,
+                                            duration_ms: exit.duration_ms,
+                                            error_message: exit.error_message,
+                                        })),
+                                        seq,
+                                    };
+                                    let _ = out_tx.send(Ok(ev)).await;
+                                    break;
+                                }
+                                // Port 0 `ExecExit` raced ahead of Port 1 stdout/stderr EOFs;
+                                // wait briefly for Port 1 to drain cleanly before emitting Exit.
+                                pending_exit = Some(exit);
+                                exit_drain_deadline =
+                                    Some(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
                             Some(ExecWireEvent::Error(code, msg)) => {
                                 let _ = out_tx.send(Err(map_wire_error_to_status(code, msg))).await;
                                 break;
                             }
                             None => {
-                                let _ = out_tx
-                                    .send(Err(tonic::Status::aborted(
-                                        "console stream closed before CommandExit",
-                                    )))
-                                    .await;
+                                if let Some(exit) = pending_exit.take() {
+                                    seq = seq.saturating_add(1);
+                                    let ev = RunCommandEvent {
+                                        event: Some(run_command_event::Event::Exit(CommandExit {
+                                            exit_code: exit.exit_code,
+                                            signal: exit.signal,
+                                            status: map_exit_status(exit.status) as i32,
+                                            duration_ms: exit.duration_ms,
+                                            error_message: exit.error_message,
+                                        })),
+                                        seq,
+                                    };
+                                    let _ = out_tx.send(Ok(ev)).await;
+                                } else {
+                                    let _ = out_tx
+                                        .send(Err(tonic::Status::aborted(
+                                            "console stream closed before CommandExit",
+                                        )))
+                                        .await;
+                                }
                                 break;
                             }
                         }
+                    }
+                    () = drain_sleep => {
+                        if let Some(exit) = pending_exit.take() {
+                            seq = seq.saturating_add(1);
+                            let ev = RunCommandEvent {
+                                event: Some(run_command_event::Event::Exit(CommandExit {
+                                    exit_code: exit.exit_code,
+                                    signal: exit.signal,
+                                    status: map_exit_status(exit.status) as i32,
+                                    duration_ms: exit.duration_ms,
+                                    error_message: exit.error_message,
+                                })),
+                                seq,
+                            };
+                            let _ = out_tx.send(Ok(ev)).await;
+                        }
+                        break;
                     }
                 }
             }

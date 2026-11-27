@@ -376,33 +376,32 @@ impl ConsoleClient {
         self.send_frame(MsgType::CopyStart, FLAG_NONE, req_id, start.encode()?)
             .await?;
 
-        let ack = match recv_copy_event(events_rx, timeout).await? {
-            CopyWireEvent::Ack(ack) => ack,
-            CopyWireEvent::Error(code, message) => {
-                return Err(ConsoleClientError::Guest { code, message });
-            }
-            other => {
-                return Err(ConsoleClientError::Other(format!(
-                    "expected CopyAck, got {other:?}"
-                )));
-            }
-        };
-
-        if ack.accepted_size > max_bytes {
-            return Err(ConsoleClientError::Guest {
-                code: ErrorCode::ResourceExhausted,
-                message: format!(
-                    "guest payload ({} bytes) exceeds max_bytes ({max_bytes})",
-                    ack.accepted_size
-                ),
-            });
-        }
-
+        let mut ack: Option<CopyAck> = None;
         let mut payload = Vec::new();
         let mut uncredited: u32 = 0;
+        let mut saw_eof = false;
+        let mut pending_done: Option<CopyDone> = None;
 
+        // Port 0 (`CopyAck`, `CopyDone`) and Port 1 (`CopyChunk`, `CopyChunk(FLAG_EOF)`) travel
+        // over independent virtqueues and can arrive in any relative order; buffer chunks until
+        // all three terminal markers (`CopyAck`, `CopyChunk(FLAG_EOF)`, `CopyDone`) have arrived.
         loop {
             match recv_copy_event(events_rx, timeout).await? {
+                CopyWireEvent::Ack(a) => {
+                    if a.accepted_size > max_bytes {
+                        return Err(ConsoleClientError::Guest {
+                            code: ErrorCode::ResourceExhausted,
+                            message: format!(
+                                "guest payload ({} bytes) exceeds max_bytes ({max_bytes})",
+                                a.accepted_size
+                            ),
+                        });
+                    }
+                    ack = Some(a);
+                    if saw_eof && let (Some(a), Some(done)) = (ack, pending_done.take()) {
+                        return Ok((a, payload, done));
+                    }
+                }
                 CopyWireEvent::Chunk { data, eof } => {
                     let new_len =
                         u64::try_from(payload.len().saturating_add(data.len())).unwrap_or(u64::MAX);
@@ -417,7 +416,12 @@ impl ConsoleClient {
                     let chunk_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
                     payload.extend_from_slice(&data);
                     uncredited = uncredited.saturating_add(chunk_u32);
-                    if !eof && uncredited >= CREDIT_REPLENISH_THRESHOLD {
+                    if eof {
+                        saw_eof = true;
+                        if let (Some(a), Some(done)) = (ack, pending_done.take()) {
+                            return Ok((a, payload, done));
+                        }
+                    } else if uncredited >= CREDIT_REPLENISH_THRESHOLD {
                         let grant = std::mem::take(&mut uncredited);
                         let _ = self
                             .send_frame(
@@ -432,11 +436,16 @@ impl ConsoleClient {
                             .await;
                     }
                 }
-                CopyWireEvent::Done(done) => return Ok((ack, payload, done)),
+                CopyWireEvent::Done(done) => {
+                    if saw_eof && let Some(a) = ack {
+                        return Ok((a, payload, done));
+                    }
+                    pending_done = Some(done);
+                }
                 CopyWireEvent::Error(code, message) => {
                     return Err(ConsoleClientError::Guest { code, message });
                 }
-                CopyWireEvent::FlowCredit(_) | CopyWireEvent::Ack(_) => {}
+                CopyWireEvent::FlowCredit(_) => {}
             }
         }
     }
@@ -738,6 +747,7 @@ mod tests {
             match ev {
                 ExecWireEvent::Stdout(b) => stdout.extend_from_slice(&b),
                 ExecWireEvent::Stderr(b) => stderr.extend_from_slice(&b),
+                ExecWireEvent::StdoutEof | ExecWireEvent::StderrEof => {}
                 ExecWireEvent::Exit(ex) => {
                     exit_seen = Some(ex);
                     break;
@@ -788,6 +798,145 @@ mod tests {
         client.advance_epoch(5).await;
         assert_eq!(client.epoch_id(), 5);
         client.ping(Duration::from_secs(2)).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_from_guest_handles_port0_done_before_port1_chunks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("ctrl.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut rx_buf = Vec::new();
+            let start = read_one_frame(&mut conn, &mut rx_buf).await;
+            let (ep, req_id) = (start.header.epoch_id, start.header.req_id);
+
+            let ack = CopyAck {
+                initial_credit: 0,
+                accepted_size: 12,
+                mode: 0o644,
+            };
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode()).unwrap(),
+            )
+            .await;
+
+            // Simulate Port 0 `CopyDone` arriving BEFORE Port 1 `CopyChunk` + `CopyChunk(FLAG_EOF)`.
+            let done = CopyDone {
+                bytes_transferred: 12,
+                files_transferred: 1,
+            };
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode()).unwrap(),
+            )
+            .await;
+            write_frame(
+                &mut conn,
+                Frame::new(
+                    MsgType::CopyChunk,
+                    FLAG_NONE,
+                    ep,
+                    req_id,
+                    b"hello-world!".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await;
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyChunk, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+            )
+            .await;
+        });
+
+        let client = ConsoleClient::connect_with_retry(&sock_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (_ack, data, done) = client
+            .copy_from_guest(
+                "/workspace/out.txt".to_string(),
+                CopyFormat::SingleFile,
+                1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(data, b"hello-world!");
+        assert_eq!(done.bytes_transferred, 12);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn copy_from_guest_handles_port1_chunks_before_port0_ack() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("ctrl.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut rx_buf = Vec::new();
+            let start = read_one_frame(&mut conn, &mut rx_buf).await;
+            let (ep, req_id) = (start.header.epoch_id, start.header.req_id);
+
+            // Simulate Port 1 `CopyChunk` + `CopyChunk(FLAG_EOF)` arriving BEFORE Port 0 `CopyAck`
+            // and `CopyDone` across independent virtqueues.
+            write_frame(
+                &mut conn,
+                Frame::new(
+                    MsgType::CopyChunk,
+                    FLAG_NONE,
+                    ep,
+                    req_id,
+                    b"chunk-before-ack".to_vec(),
+                )
+                .unwrap(),
+            )
+            .await;
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyChunk, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+            )
+            .await;
+            let ack = CopyAck {
+                initial_credit: 0,
+                accepted_size: 16,
+                mode: 0o644,
+            };
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode()).unwrap(),
+            )
+            .await;
+            let done = CopyDone {
+                bytes_transferred: 16,
+                files_transferred: 1,
+            };
+            write_frame(
+                &mut conn,
+                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode()).unwrap(),
+            )
+            .await;
+        });
+
+        let client = ConsoleClient::connect_with_retry(&sock_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let (ack, data, done) = client
+            .copy_from_guest(
+                "/workspace/out.txt".to_string(),
+                CopyFormat::SingleFile,
+                1024,
+                Duration::from_secs(2),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ack.accepted_size, 16);
+        assert_eq!(data, b"chunk-before-ack");
+        assert_eq!(done.bytes_transferred, 16);
         server.await.unwrap();
     }
 }
