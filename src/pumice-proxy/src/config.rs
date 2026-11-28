@@ -8,11 +8,15 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::error::ProxyError;
-use crate::policy::{ConnectMode, EgressPolicy, HostPattern, PrivateIpPolicy};
+use crate::policy::{AllowRule, ConnectMode, EgressPolicy, HostPattern, PrivateIpPolicy};
 use crate::sandbox::{SandboxId, SandboxProfile};
 use crate::secret::{
     InjectionTargets, PlaceholderMismatchAction, PlaceholderToken, SecretBinding, SecretValue,
     SecretVault,
+};
+use crate::tls::{
+    EphemeralMitmCa, MitmCaConfig, MitmPolicy, RootTrustPolicy, SandboxTlsPolicy,
+    UpstreamTlsConfig, UpstreamTlsPolicy, UpstreamTlsRule,
 };
 
 /// Default maximum buffered HTTP request body size (16 MiB).
@@ -155,6 +159,148 @@ pub struct SecretSpec {
     pub targets: InjectionTargets,
 }
 
+/// Declarative Mode 1 HTTP -> HTTPS upstream upgrade mode in [`ProxyTlsFileConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamTlsFileMode {
+    /// Disable HTTP -> HTTPS upstream upgrade.
+    Disabled,
+    /// Upgrade only plain HTTP requests matching `upstream_upgrade_hosts`.
+    MatchedHosts,
+    /// Upgrade all allowlisted plain HTTP requests to HTTPS (`443` unless overridden in
+    /// `upstream_upgrade_hosts`).
+    AllAllowlisted,
+}
+
+/// JSON-serializable TLS upgrade (Mode 1), custom root CA, and opt-in MITM (Mode 2) settings.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyTlsFileConfig {
+    /// Mode 1 upgrade mode (`disabled`, `matched_hosts`, or `all_allowlisted`).
+    ///
+    /// When omitted, defaults to `matched_hosts` if `upstream_upgrade_hosts` is non-empty, or
+    /// `disabled` otherwise.
+    #[serde(default)]
+    pub upstream_upgrade_mode: Option<UpstreamTlsFileMode>,
+    /// Mode 1 host specs (for example `"api.openai.com"` or `"api.example.com:8443"`).
+    #[serde(default)]
+    pub upstream_upgrade_hosts: Vec<String>,
+    /// Upstream server certificate trust policy (defaults to `webpki_and_custom`).
+    #[serde(default)]
+    pub upstream_root_trust: RootTrustPolicy,
+    /// Host paths to PEM root CA files appended to the upstream TLS trust store.
+    #[serde(default)]
+    pub upstream_ca_certs: Vec<PathBuf>,
+    /// Mode 2: generate an ephemeral host-only root CA for opt-in `CONNECT` MITM.
+    #[serde(default)]
+    pub mitm_enabled: bool,
+    /// Mode 2: host/port specs (for example `"api.openai.com:443"`) opted into `CONNECT` MITM.
+    #[serde(default)]
+    pub mitm_hosts: Vec<String>,
+    /// Optional Common Name for the generated ephemeral MITM root CA.
+    #[serde(default)]
+    pub mitm_ca_common_name: Option<String>,
+    /// Optional host path where the generated ephemeral MITM root CA PEM certificate is exported.
+    #[serde(default)]
+    pub mitm_ca_export_pem_path: Option<PathBuf>,
+}
+
+impl ProxyTlsFileConfig {
+    fn build_sandbox_tls_policy(&self) -> Result<SandboxTlsPolicy, ProxyError> {
+        let mut upgrade_rules = Vec::with_capacity(self.upstream_upgrade_hosts.len());
+        for spec in &self.upstream_upgrade_hosts {
+            upgrade_rules.push(UpstreamTlsRule::parse_spec(spec)?);
+        }
+
+        let upstream_tls = match self.upstream_upgrade_mode {
+            None => {
+                if upgrade_rules.is_empty() {
+                    UpstreamTlsPolicy::Disabled
+                } else {
+                    UpstreamTlsPolicy::MatchedHosts {
+                        rules: upgrade_rules,
+                    }
+                }
+            }
+            Some(UpstreamTlsFileMode::Disabled) => {
+                if !upgrade_rules.is_empty() {
+                    return Err(ProxyError::Config(
+                        "tls.upstream_upgrade_hosts cannot be set when tls.upstream_upgrade_mode \
+                         is `disabled`"
+                            .to_owned(),
+                    ));
+                }
+                UpstreamTlsPolicy::Disabled
+            }
+            Some(UpstreamTlsFileMode::MatchedHosts) => UpstreamTlsPolicy::MatchedHosts {
+                rules: upgrade_rules,
+            },
+            Some(UpstreamTlsFileMode::AllAllowlisted) => UpstreamTlsPolicy::AllAllowlisted {
+                overrides: upgrade_rules,
+            },
+        };
+
+        if !self.mitm_enabled && !self.mitm_hosts.is_empty() {
+            return Err(ProxyError::Config(
+                "tls.mitm_hosts requires tls.mitm_enabled = true".to_owned(),
+            ));
+        }
+        if !self.mitm_enabled && self.mitm_ca_export_pem_path.is_some() {
+            return Err(ProxyError::Config(
+                "tls.mitm_ca_export_pem_path requires tls.mitm_enabled = true".to_owned(),
+            ));
+        }
+
+        let mitm = if self.mitm_enabled {
+            let mut mitm_rules = Vec::with_capacity(self.mitm_hosts.len());
+            for spec in &self.mitm_hosts {
+                mitm_rules.push(AllowRule::parse_spec(spec)?);
+            }
+            MitmPolicy::AllowlistedHosts { rules: mitm_rules }
+        } else {
+            MitmPolicy::Disabled
+        };
+
+        Ok(SandboxTlsPolicy::new(upstream_tls, mitm))
+    }
+
+    fn build_runtime(&self) -> Result<(UpstreamTlsConfig, Option<EphemeralMitmCa>), ProxyError> {
+        let mut upstream_builder = UpstreamTlsConfig::builder();
+        upstream_builder.root_policy(self.upstream_root_trust);
+        for path in &self.upstream_ca_certs {
+            upstream_builder.add_custom_ca_pem_file(path)?;
+        }
+        let upstream_tls = upstream_builder.build()?;
+
+        let mitm_ca = if self.mitm_enabled {
+            let mut ca_cfg = MitmCaConfig::default();
+            if let Some(cn) = &self.mitm_ca_common_name {
+                ca_cfg.common_name = cn.clone();
+            }
+            Some(EphemeralMitmCa::generate(ca_cfg)?)
+        } else {
+            None
+        };
+
+        Ok((upstream_tls, mitm_ca))
+    }
+}
+
+/// Materialized runtime configuration produced from a [`ProxyFileConfig`].
+#[derive(Debug)]
+pub struct ProxyRuntimeConfig {
+    /// Validated sandbox identifier.
+    pub sandbox_id: SandboxId,
+    /// Complete sandbox policy, secret vault, and per-host TLS/MITM rules.
+    pub profile: SandboxProfile,
+    /// Upstream TLS verification configuration.
+    pub upstream_tls: UpstreamTlsConfig,
+    /// Optional host-only ephemeral MITM CA when `tls.mitm_enabled` is `true`.
+    pub mitm_ca: Option<EphemeralMitmCa>,
+    /// Optional path to export the public MITM CA PEM certificate on startup.
+    pub mitm_ca_export_pem_path: Option<PathBuf>,
+}
+
 /// JSON-serializable configuration file for standalone `pumice-proxy` execution.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +323,9 @@ pub struct ProxyFileConfig {
     /// Host-side secret bindings.
     #[serde(default)]
     pub secrets: Vec<SecretSpec>,
+    /// Optional Mode 1 TLS upgrade, custom CA, and Mode 2 opt-in MITM settings.
+    #[serde(default)]
+    pub tls: ProxyTlsFileConfig,
 }
 
 impl ProxyFileConfig {
@@ -204,10 +353,12 @@ impl ProxyFileConfig {
     /// Materialize this declarative configuration into a [`SandboxId`] and [`SandboxProfile`].
     ///
     /// # Errors
-    /// Returns [`ProxyError`] if any allowlist spec, sandbox ID, or secret source is invalid.
+    /// Returns [`ProxyError`] if any allowlist spec, TLS rule, sandbox ID, or secret source is
+    /// invalid.
     pub fn into_profile(self) -> Result<(SandboxId, SandboxProfile), ProxyError> {
         let sandbox_id =
             SandboxId::try_new(self.sandbox_id.unwrap_or_else(|| "default".to_owned()))?;
+        let tls_policy = self.tls.build_sandbox_tls_policy()?;
 
         let mut policy_builder = EgressPolicy::builder();
         policy_builder
@@ -232,7 +383,30 @@ impl ProxyFileConfig {
         }
         let vault = vault_builder.build()?;
 
-        Ok((sandbox_id, SandboxProfile::new(policy, vault)))
+        Ok((
+            sandbox_id,
+            SandboxProfile::with_tls(policy, vault, tls_policy),
+        ))
+    }
+
+    /// Materialize this declarative configuration into a complete [`ProxyRuntimeConfig`],
+    /// including custom upstream CA trust roots and an optional ephemeral MITM CA.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] if any policy, secret, CA file, or TLS option is invalid.
+    pub fn into_runtime_config(self) -> Result<ProxyRuntimeConfig, ProxyError> {
+        let tls_cfg = self.tls.clone();
+        let (upstream_tls, mitm_ca) = tls_cfg.build_runtime()?;
+        let mitm_ca_export_pem_path = tls_cfg.mitm_ca_export_pem_path;
+        let (sandbox_id, profile) = self.into_profile()?;
+
+        Ok(ProxyRuntimeConfig {
+            sandbox_id,
+            profile,
+            upstream_tls,
+            mitm_ca,
+            mitm_ca_export_pem_path,
+        })
     }
 }
 
@@ -275,5 +449,78 @@ mod tests {
         let placeholder = env.get("OPENAI_API_KEY").expect("placeholder exists");
         assert!(placeholder.starts_with("pumice_secret_"));
         assert!(!placeholder.contains("sk-from-file"));
+    }
+
+    #[test]
+    fn tls_config_validates_mode1_mode2_and_rejects_contradictions() {
+        let ca = EphemeralMitmCa::generate_default().expect("ephemeral ca");
+        let ca_pem_file = NamedTempFile::new().expect("temp ca pem");
+        fs::write(ca_pem_file.path(), ca.root_cert_pem()).expect("write ca pem");
+
+        let valid_json = serde_json::json!({
+            "sandbox_id": "sb-tls",
+            "allowed_hosts": ["api.openai.com:443", "github.com:443"],
+            "tls": {
+                "upstream_upgrade_hosts": ["api.openai.com"],
+                "upstream_root_trust": "custom_only",
+                "upstream_ca_certs": [ca_pem_file.path()],
+                "mitm_enabled": true,
+                "mitm_hosts": ["api.openai.com:443"],
+                "mitm_ca_common_name": "Test Sandbox CA"
+            }
+        });
+
+        let cfg: ProxyFileConfig =
+            serde_json::from_value(valid_json).expect("valid tls config parses");
+        let runtime = cfg.into_runtime_config().expect("materialize runtime");
+        assert_eq!(
+            runtime.upstream_tls.root_policy(),
+            RootTrustPolicy::CustomOnly
+        );
+        assert_eq!(runtime.upstream_tls.custom_root_count(), 1);
+        assert!(runtime.mitm_ca.is_some());
+        assert_eq!(
+            runtime
+                .profile
+                .tls()
+                .upstream_tls
+                .resolve_upgrade("api.openai.com", 80),
+            Some(443)
+        );
+        assert!(
+            runtime
+                .profile
+                .tls()
+                .mitm
+                .matches_target("api.openai.com", 443)
+        );
+        assert!(!runtime.profile.tls().mitm.matches_target("github.com", 443));
+
+        // Contradiction: mitm_hosts set while mitm_enabled = false.
+        let bad_mitm = serde_json::json!({
+            "allowed_hosts": ["api.openai.com:443"],
+            "tls": {
+                "mitm_enabled": false,
+                "mitm_hosts": ["api.openai.com:443"]
+            }
+        });
+        let cfg: ProxyFileConfig = serde_json::from_value(bad_mitm).expect("json");
+        cfg.into_runtime_config()
+            .expect_err("mitm_hosts without mitm_enabled must fail");
+
+        // Contradiction: custom_only with zero CA certs.
+        let empty_custom = serde_json::json!({
+            "tls": {
+                "upstream_root_trust": "custom_only"
+            }
+        });
+        let cfg: ProxyFileConfig = serde_json::from_value(empty_custom).expect("json");
+        cfg.into_runtime_config()
+            .expect_err("custom_only with empty CA list must fail");
+
+        // Unknown TLS field rejected.
+        let unknown_tls = r#"{"tls": {"unknown_tls_flag": true}}"#;
+        serde_json::from_str::<ProxyFileConfig>(unknown_tls)
+            .expect_err("unknown tls field must be rejected");
     }
 }

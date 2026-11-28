@@ -4,6 +4,7 @@
 //! HTTP error responses, or stack traces.
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use thiserror::Error;
 
@@ -195,6 +196,42 @@ pub enum ValidationError {
     Resolve(#[from] ResolveError),
 }
 
+/// Errors returned when configuring upstream TLS trust stores or generating MITM certificates.
+#[derive(Debug, Error)]
+pub enum TlsError {
+    /// Failed to read a custom root CA certificate file.
+    #[error("failed to read CA certificate file `{path}`: {source}")]
+    Io {
+        /// Filesystem path that failed to read.
+        path: PathBuf,
+        /// Underlying I/O error.
+        source: std::io::Error,
+    },
+
+    /// Failed to parse PEM or DER X.509 certificate material.
+    #[error("invalid X.509 certificate data: {0}")]
+    InvalidCertificate(String),
+
+    /// Upstream TLS root trust store ended up empty.
+    #[error("upstream TLS root certificate store cannot be empty")]
+    EmptyRootStore,
+
+    /// Failed to construct rustls client or server configuration.
+    #[error("failed to build TLS configuration: {0}")]
+    RustlsConfig(String),
+
+    /// Failed to generate or sign an ephemeral CA or leaf X.509 certificate.
+    #[error("certificate generation failed: {0}")]
+    CertGeneration(String),
+
+    /// Target host could not be represented as a valid TLS SNI/SAN server name.
+    #[error("invalid TLS server name `{host}`")]
+    InvalidServerName {
+        /// Normalized host string.
+        host: String,
+    },
+}
+
 /// Top-level errors for proxy configuration, startup, and lifecycle operations.
 #[derive(Debug, Error)]
 pub enum ProxyError {
@@ -205,6 +242,10 @@ pub enum ProxyError {
     /// Secret vault configuration error.
     #[error(transparent)]
     Secret(#[from] SecretError),
+
+    /// TLS or certificate authority configuration error.
+    #[error(transparent)]
+    Tls(#[from] TlsError),
 
     /// Configuration file or secret source loading error.
     #[error("configuration error: {0}")]

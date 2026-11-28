@@ -14,9 +14,9 @@
 //! - **Zero-trust secret injection**: Real credentials wrapped in [`SecretValue`] stay strictly in
 //!   host memory (zeroized on drop, redacted in `Debug`). Guests only receive opaque
 //!   [`PlaceholderToken`] values. The proxy substitutes placeholders in-flight strictly on
-//!   per-secret allowlisted hosts (including transparent `Authorization: Basic` rewriting),
-//!   blocks cross-host exfiltration attempts with `403 Forbidden`, and scrubs echoed real secrets
-//!   from upstream HTTP responses before bytes return to the guest.
+//!   per-secret allowlisted hosts (including transparent `Authorization: Basic` rewriting), blocks
+//!   cross-host exfiltration attempts with `403 Forbidden`, and scrubs echoed real secrets from
+//!   upstream HTTP responses before bytes return to the guest.
 
 pub mod audit;
 pub mod config;
@@ -27,13 +27,18 @@ pub mod sandbox;
 pub mod secret;
 pub mod server;
 pub mod ssrf;
+pub mod tls;
 
 pub use audit::{
     AuditDecision, AuditEvent, AuditSink, MemoryAuditSink, MetricsSnapshot, TracingAuditSink,
 };
-pub use config::{ProxyFileConfig, ProxyLimits, SecretSource, SecretSpec};
+pub use config::{
+    ProxyFileConfig, ProxyLimits, ProxyRuntimeConfig, ProxyTlsFileConfig, SecretSource, SecretSpec,
+    UpstreamTlsFileMode,
+};
 pub use error::{
-    PolicyError, ProxyError, ResolveError, SecretError, SecretInjectionError, ValidationError,
+    PolicyError, ProxyError, ResolveError, SecretError, SecretInjectionError, TlsError,
+    ValidationError,
 };
 pub use policy::{
     AllowRule, ConnectMode, EgressPolicy, EgressPolicyBuilder, HostPattern, IpNet, PolicyDecision,
@@ -47,6 +52,11 @@ pub use secret::{
 };
 pub use server::{ProxyServer, ProxyServerBuilder, TcpProxyHandle, UnixProxyHandle};
 pub use ssrf::{ForbiddenIpReason, classify_forbidden_ip};
+pub use tls::{
+    EphemeralMitmCa, MitmCaConfig, MitmCaInfo, MitmPolicy, ProxyTlsInspector, RootTrustPolicy,
+    SandboxTlsPolicy, UpstreamTlsConfig, UpstreamTlsConfigBuilder, UpstreamTlsPolicy,
+    UpstreamTlsPort, UpstreamTlsRule,
+};
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
@@ -56,4 +66,8 @@ const _: () = {
     assert_send_sync::<SandboxRegistry>();
     assert_send_sync::<ProxyServer>();
     assert_send_sync::<MemoryAuditSink>();
+    assert_send_sync::<UpstreamTlsConfig>();
+    assert_send_sync::<EphemeralMitmCa>();
+    assert_send_sync::<ProxyTlsInspector>();
+    assert_send_sync::<SandboxTlsPolicy>();
 };

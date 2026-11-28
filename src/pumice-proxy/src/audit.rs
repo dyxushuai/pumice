@@ -26,10 +26,24 @@ pub enum AuditDecision {
         /// Names of secrets scrubbed out of the upstream response.
         scrubbed_secrets: Vec<String>,
     },
-    /// HTTPS `CONNECT` tunnel was allowed and established.
+    /// HTTPS `CONNECT` tunnel was allowed and established as opaque TCP passthrough.
     AllowedConnect {
         /// Pinned upstream IP address dialed for the tunnel.
         resolved_ip: IpAddr,
+    },
+    /// HTTPS `CONNECT` tunnel was allowed and established with opt-in local-CA TLS MITM.
+    AllowedMitmConnect {
+        /// Pinned upstream IP address dialed for the MITM tunnel.
+        resolved_ip: IpAddr,
+    },
+    /// Inner HTTPS request inside an opt-in MITM tunnel was allowed and forwarded upstream.
+    AllowedMitmHttp {
+        /// Upstream HTTP status code returned to the guest.
+        status_code: u16,
+        /// Names of secrets substituted in-flight (never values).
+        injected_secrets: Vec<String>,
+        /// Names of secrets scrubbed out of the upstream response.
+        scrubbed_secrets: Vec<String>,
     },
     /// Request or tunnel was denied by the default-deny egress policy.
     DeniedPolicy {
@@ -142,6 +156,31 @@ impl AuditSink for TracingAuditSink {
                     "proxy established CONNECT tunnel"
                 );
             }
+            AuditDecision::AllowedMitmConnect { resolved_ip } => {
+                info!(
+                    sandbox_id = %event.sandbox_id,
+                    target_host = %event.target_host,
+                    target_port = event.target_port,
+                    resolved_ip = %resolved_ip,
+                    "proxy established opt-in MITM CONNECT tunnel"
+                );
+            }
+            AuditDecision::AllowedMitmHttp {
+                status_code,
+                injected_secrets,
+                scrubbed_secrets,
+            } => {
+                info!(
+                    sandbox_id = %event.sandbox_id,
+                    method = %event.method,
+                    target_host = %event.target_host,
+                    target_port = event.target_port,
+                    status_code,
+                    injected_secrets = ?injected_secrets,
+                    scrubbed_secrets = ?scrubbed_secrets,
+                    "proxy allowed MITM HTTPS request"
+                );
+            }
             AuditDecision::DeniedPolicy { reason } => {
                 warn!(
                     sandbox_id = %event.sandbox_id,
@@ -250,6 +289,10 @@ pub struct ProxyMetrics {
     pub(crate) upstream_errors: AtomicU64,
     pub(crate) secrets_injected: AtomicU64,
     pub(crate) responses_scrubbed: AtomicU64,
+    pub(crate) tls_upgrades: AtomicU64,
+    pub(crate) mitm_connects: AtomicU64,
+    pub(crate) mitm_requests: AtomicU64,
+    pub(crate) tls_errors: AtomicU64,
 }
 
 impl ProxyMetrics {
@@ -267,6 +310,10 @@ impl ProxyMetrics {
             upstream_errors: self.upstream_errors.load(Ordering::Relaxed),
             secrets_injected: self.secrets_injected.load(Ordering::Relaxed),
             responses_scrubbed: self.responses_scrubbed.load(Ordering::Relaxed),
+            tls_upgrades: self.tls_upgrades.load(Ordering::Relaxed),
+            mitm_connects: self.mitm_connects.load(Ordering::Relaxed),
+            mitm_requests: self.mitm_requests.load(Ordering::Relaxed),
+            tls_errors: self.tls_errors.load(Ordering::Relaxed),
         }
     }
 }
@@ -294,4 +341,12 @@ pub struct MetricsSnapshot {
     pub secrets_injected: u64,
     /// Total count of responses where leaked real secrets were scrubbed back to placeholders.
     pub responses_scrubbed: u64,
+    /// Plain HTTP requests upgraded transparently to upstream HTTPS (Mode 1).
+    pub tls_upgrades: u64,
+    /// `CONNECT` tunnels handled via opt-in local-CA TLS MITM (Mode 2).
+    pub mitm_connects: u64,
+    /// Inner HTTPS requests inspected and forwarded inside Mode 2 MITM tunnels.
+    pub mitm_requests: u64,
+    /// Upstream or guest TLS handshake / verification errors.
+    pub tls_errors: u64,
 }

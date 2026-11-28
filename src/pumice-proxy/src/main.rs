@@ -38,6 +38,11 @@ struct CliArgs {
     /// Print the guest-safe `{ secret_name -> placeholder }` JSON map to stdout on startup.
     #[arg(long)]
     print_guest_env: bool,
+
+    /// Optional host path to write the ephemeral MITM root CA PEM certificate (requires
+    /// `tls.mitm_enabled = true` in `--config`).
+    #[arg(long, value_name = "FILE")]
+    export_mitm_ca: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -64,7 +69,9 @@ async fn run(args: CliArgs) -> Result<(), pumice_proxy::ProxyError> {
         Some(path) => ProxyFileConfig::from_json_file(&path)?,
         None => ProxyFileConfig::default(),
     };
-    let (sandbox_id, profile) = file_cfg.into_profile()?;
+    let runtime = file_cfg.into_runtime_config()?;
+    let sandbox_id = runtime.sandbox_id;
+    let profile = runtime.profile;
 
     let guest_env_json = if args.print_guest_env {
         Some(
@@ -75,7 +82,22 @@ async fn run(args: CliArgs) -> Result<(), pumice_proxy::ProxyError> {
         None
     };
 
-    let server = ProxyServer::builder(sandbox_id.clone(), profile).build();
+    let export_path = args.export_mitm_ca.or(runtime.mitm_ca_export_pem_path);
+    if let Some(ref path) = export_path {
+        let Some(ref ca) = runtime.mitm_ca else {
+            return Err(pumice_proxy::ProxyError::Config(
+                "--export-mitm-ca requires `tls.mitm_enabled = true`".to_owned(),
+            ));
+        };
+        std::fs::write(path, ca.root_cert_pem())?;
+    }
+
+    let mut builder = ProxyServer::builder(sandbox_id.clone(), profile);
+    builder.upstream_tls(runtime.upstream_tls);
+    if let Some(ca) = runtime.mitm_ca {
+        builder.mitm_ca(ca);
+    }
+    let server = builder.build();
 
     if let Some(addr) = args.listen {
         let handle = server.spawn_tcp(addr).await?;

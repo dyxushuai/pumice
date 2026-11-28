@@ -23,9 +23,10 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, copy_bidirectional};
 use tokio::net::{TcpListener, TcpStream, UnixListener};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_rustls::client::TlsStream as ClientTlsStream;
 use tracing::{debug, warn};
 
 use crate::audit::{
@@ -33,9 +34,10 @@ use crate::audit::{
 };
 use crate::config::ProxyLimits;
 use crate::error::{ProxyError, SecretInjectionError, ValidationError};
-use crate::policy::{ConnectMode, normalize_host};
+use crate::policy::{ConnectMode, PolicyDecision, normalize_host};
 use crate::resolver::{DnsResolver, SystemResolver, resolve_and_validate};
 use crate::sandbox::{SandboxId, SandboxProfile, SandboxRegistry};
+use crate::tls::{EphemeralMitmCa, ProxyTlsInspector, UpstreamTlsConfig};
 
 const HOP_BY_HOP_HEADERS: &[&str] = &[
     "connection",
@@ -72,6 +74,8 @@ struct ProxyState {
     resolver: Arc<dyn DnsResolver>,
     audit_sink: Arc<dyn AuditSink>,
     metrics: Arc<ProxyMetrics>,
+    upstream_tls: UpstreamTlsConfig,
+    mitm_ca: Option<EphemeralMitmCa>,
 }
 
 impl ProxyState {
@@ -102,6 +106,8 @@ impl ProxyServer {
             limits: ProxyLimits::default(),
             resolver: Arc::new(SystemResolver::default()),
             audit_sink: Arc::new(TracingAuditSink),
+            upstream_tls: None,
+            mitm_ca: None,
         }
     }
 
@@ -120,7 +126,15 @@ impl ProxyServer {
             limits: ProxyLimits::default(),
             resolver: Arc::new(SystemResolver::default()),
             audit_sink: Arc::new(TracingAuditSink),
+            upstream_tls: None,
+            mitm_ca: None,
         }
+    }
+
+    /// Inspect the active upstream TLS and opt-in MITM CA state on this server.
+    #[must_use]
+    pub fn tls_inspector(&self) -> ProxyTlsInspector {
+        ProxyTlsInspector::new(&self.state.upstream_tls, self.state.mitm_ca.as_ref())
     }
 
     /// Bind a TCP listener at `bind_addr` and spawn the proxy accept loop on the current Tokio
@@ -133,6 +147,7 @@ impl ProxyServer {
         let local_addr = listener.local_addr()?;
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = Arc::clone(&self.state.metrics);
+        let tls_inspector = self.tls_inspector();
         let state = self.state;
 
         let task = tokio::spawn(async move {
@@ -142,6 +157,7 @@ impl ProxyServer {
         Ok(TcpProxyHandle {
             local_addr,
             metrics,
+            tls_inspector,
             shutdown_tx,
             task: Some(task),
         })
@@ -174,6 +190,7 @@ impl ProxyServer {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = Arc::clone(&self.state.metrics);
+        let tls_inspector = self.tls_inspector();
         let state = self.state;
 
         let task = tokio::spawn(async move {
@@ -183,6 +200,7 @@ impl ProxyServer {
         Ok(UnixProxyHandle {
             socket_path: path,
             metrics,
+            tls_inspector,
             shutdown_tx,
             task: Some(task),
             socket_removed: false,
@@ -198,6 +216,8 @@ pub struct ProxyServerBuilder {
     limits: ProxyLimits,
     resolver: Arc<dyn DnsResolver>,
     audit_sink: Arc<dyn AuditSink>,
+    upstream_tls: Option<UpstreamTlsConfig>,
+    mitm_ca: Option<EphemeralMitmCa>,
 }
 
 impl ProxyServerBuilder {
@@ -219,10 +239,28 @@ impl ProxyServerBuilder {
         self
     }
 
-    /// Finalize the [`ProxyServer`].
-    #[must_use]
-    pub fn build(self) -> ProxyServer {
-        ProxyServer {
+    /// Override upstream TLS root verification configuration (for custom test/enterprise CAs).
+    pub fn upstream_tls(&mut self, config: UpstreamTlsConfig) -> &mut Self {
+        self.upstream_tls = Some(config);
+        self
+    }
+
+    /// Enable opt-in `CONNECT` TLS MITM using the supplied host-only [`EphemeralMitmCa`].
+    pub fn mitm_ca(&mut self, ca: EphemeralMitmCa) -> &mut Self {
+        self.mitm_ca = Some(ca);
+        self
+    }
+
+    /// Finalize the [`ProxyServer`], defaulting upstream TLS trust to `webpki-roots`.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::Tls`] if initializing the default `rustls` TLS config fails.
+    pub fn try_build(self) -> Result<ProxyServer, ProxyError> {
+        let upstream_tls = match self.upstream_tls {
+            Some(cfg) => cfg,
+            None => UpstreamTlsConfig::webpki_default()?,
+        };
+        Ok(ProxyServer {
             state: Arc::new(ProxyState {
                 sandbox_id: self.sandbox_id,
                 profile_source: self.profile_source,
@@ -230,8 +268,20 @@ impl ProxyServerBuilder {
                 resolver: self.resolver,
                 audit_sink: self.audit_sink,
                 metrics: Arc::new(ProxyMetrics::default()),
+                upstream_tls,
+                mitm_ca: self.mitm_ca,
             }),
-        }
+        })
+    }
+
+    /// Finalize the [`ProxyServer`].
+    ///
+    /// # Panics
+    /// Panics only if initializing the embedded `webpki-roots` + `aws-lc-rs` TLS config fails.
+    #[must_use]
+    pub fn build(self) -> ProxyServer {
+        self.try_build()
+            .expect("embedded webpki-roots and aws-lc-rs initialize")
     }
 }
 
@@ -240,6 +290,7 @@ impl ProxyServerBuilder {
 pub struct TcpProxyHandle {
     local_addr: SocketAddr,
     metrics: Arc<ProxyMetrics>,
+    tls_inspector: ProxyTlsInspector,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
 }
@@ -255,6 +306,12 @@ impl TcpProxyHandle {
     #[must_use]
     pub fn metrics(&self) -> MetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// Inspect runtime TLS trust roots and opt-in MITM CA metadata (including exportable PEM).
+    #[must_use]
+    pub const fn tls_inspector(&self) -> &ProxyTlsInspector {
+        &self.tls_inspector
     }
 
     /// Signal graceful shutdown and wait for the accept loop task to terminate.
@@ -277,6 +334,7 @@ impl Drop for TcpProxyHandle {
 pub struct UnixProxyHandle {
     socket_path: PathBuf,
     metrics: Arc<ProxyMetrics>,
+    tls_inspector: ProxyTlsInspector,
     shutdown_tx: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
     socket_removed: bool,
@@ -293,6 +351,12 @@ impl UnixProxyHandle {
     #[must_use]
     pub fn metrics(&self) -> MetricsSnapshot {
         self.metrics.snapshot()
+    }
+
+    /// Inspect runtime TLS trust roots and opt-in MITM CA metadata (including exportable PEM).
+    #[must_use]
+    pub const fn tls_inspector(&self) -> &ProxyTlsInspector {
+        &self.tls_inspector
     }
 
     /// Signal graceful shutdown, wait for the accept loop to finish, and remove the socket file.
@@ -500,6 +564,53 @@ async fn handle_connect(
         }
     };
 
+    // Enforce pre-DNS policy check before checking whether MITM is opted in for this host, so
+    // non-allowlisted domains never probe MITM capability or touch DNS.
+    match profile.policy().evaluate_host(&host, port) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::DenyPolicy { reason } => {
+            return validation_error_response(
+                &state,
+                req.method(),
+                &host,
+                port,
+                ValidationError::PolicyDenied {
+                    host: host.clone(),
+                    port,
+                    reason,
+                },
+            );
+        }
+        PolicyDecision::DenySsrf { ip, reason } => {
+            return validation_error_response(
+                &state,
+                req.method(),
+                &host,
+                port,
+                ValidationError::SsrfBlocked {
+                    host: host.clone(),
+                    ip,
+                    reason,
+                },
+            );
+        }
+    }
+
+    let mitm_requested = profile.tls().mitm.matches_target(&host, port);
+    if mitm_requested && state.mitm_ca.is_none() {
+        state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+        state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            &Method::CONNECT,
+            &host,
+            port,
+            AuditDecision::DeniedPolicy {
+                reason: "MITM enabled for host but proxy MITM CA is not configured".to_owned(),
+            },
+        );
+        return text_response(StatusCode::FORBIDDEN, "MITM policy requires proxy CA");
+    }
+
     let validated_addrs =
         match resolve_and_validate(state.resolver.as_ref(), profile.policy(), &host, port).await {
             Ok(addrs) => addrs,
@@ -523,6 +634,21 @@ async fn handle_connect(
                 return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
             }
         };
+
+    if mitm_requested && let Some(mitm_ca) = state.mitm_ca.clone() {
+        return handle_connect_mitm(
+            req,
+            state,
+            mitm_ca,
+            host,
+            port,
+            upstream,
+            connected_addr,
+            permit,
+            shutdown_rx,
+        )
+        .await;
+    }
 
     let idle_timeout = state.limits.tunnel_idle_timeout;
     let connect_timeout = state.limits.connect_timeout;
@@ -569,13 +695,336 @@ async fn handle_connect(
         .expect("valid empty 200 CONNECT response")
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_connect_mitm(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    mitm_ca: EphemeralMitmCa,
+    host: String,
+    port: u16,
+    upstream_tcp: TcpStream,
+    connected_addr: SocketAddr,
+    permit: Arc<OwnedSemaphorePermit>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Response<Full<Bytes>> {
+    let connect_timeout = state.limits.connect_timeout;
+    let upstream_tls = match state
+        .upstream_tls
+        .connect_stream(upstream_tcp, &host, connect_timeout)
+        .await
+    {
+        Ok(stream) => stream,
+        Err(err) => {
+            state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .upstream_errors
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &Method::CONNECT,
+                &host,
+                port,
+                AuditDecision::UpstreamError {
+                    reason: err.to_string(),
+                },
+            );
+            return text_response(StatusCode::BAD_GATEWAY, "upstream TLS handshake failed");
+        }
+    };
+
+    let server_config = match mitm_ca.server_config_for_host(&host) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+            state
+                .metrics
+                .upstream_errors
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &Method::CONNECT,
+                &host,
+                port,
+                AuditDecision::UpstreamError {
+                    reason: err.to_string(),
+                },
+            );
+            return text_response(StatusCode::BAD_GATEWAY, "MITM certificate setup failed");
+        }
+    };
+
+    let idle_timeout = state.limits.tunnel_idle_timeout;
+    let tunnel_permit = Arc::clone(&permit);
+    let task_state = Arc::clone(&state);
+    let task_host = host.clone();
+    tokio::spawn(async move {
+        // Hold the connection concurrency permit for the full lifetime of the MITM tunnel.
+        let _permit = tunnel_permit;
+        if *shutdown_rx.borrow() || idle_timeout.is_zero() {
+            return;
+        }
+        let upgraded = match timeout(connect_timeout, hyper::upgrade::on(req)).await {
+            Ok(Ok(upgraded)) => upgraded,
+            Ok(Err(err)) => {
+                debug!(error = %err, "CONNECT MITM upgrade failed");
+                return;
+            }
+            Err(_) => {
+                debug!("CONNECT MITM upgrade timed out");
+                return;
+            }
+        };
+
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+        let guest_tls =
+            match timeout(connect_timeout, acceptor.accept(TokioIo::new(upgraded))).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(err)) => {
+                    task_state
+                        .metrics
+                        .tls_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!(error = %err, host = %task_host, "guest MITM TLS handshake failed");
+                    return;
+                }
+                Err(_) => {
+                    task_state
+                        .metrics
+                        .tls_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    debug!(host = %task_host, "guest MITM TLS handshake timed out");
+                    return;
+                }
+            };
+
+        serve_mitm_http_connection(
+            guest_tls,
+            upstream_tls,
+            task_host,
+            port,
+            task_state,
+            idle_timeout,
+            shutdown_rx,
+        )
+        .await;
+    });
+
+    state
+        .metrics
+        .connect_allowed
+        .fetch_add(1, Ordering::Relaxed);
+    state.metrics.mitm_connects.fetch_add(1, Ordering::Relaxed);
+    state.record_audit(
+        &Method::CONNECT,
+        &host,
+        port,
+        AuditDecision::AllowedMitmConnect {
+            resolved_ip: connected_addr.ip(),
+        },
+    );
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::new()))
+        .expect("valid empty 200 CONNECT response")
+}
+
+async fn serve_mitm_http_connection<S>(
+    guest_tls: tokio_rustls::server::TlsStream<S>,
+    first_upstream: ClientTlsStream<TcpStream>,
+    connect_host: String,
+    connect_port: u16,
+    state: Arc<ProxyState>,
+    idle_timeout: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let start = Instant::now();
+    let last_activity_ms = Arc::new(AtomicU64::new(0));
+    let tracked_guest = ActivityTrackIo {
+        inner: guest_tls,
+        start,
+        last_activity_ms: Arc::clone(&last_activity_ms),
+    };
+
+    let first_upstream = Arc::new(Mutex::new(Some(first_upstream)));
+    let header_timeout = state.limits.request_timeout;
+    let service = service_fn(move |inner_req: Request<Incoming>| {
+        let req_state = Arc::clone(&state);
+        let req_first = Arc::clone(&first_upstream);
+        let req_host = connect_host.clone();
+        async move {
+            Ok::<_, std::convert::Infallible>(
+                handle_mitm_http_request(inner_req, req_state, req_first, req_host, connect_port)
+                    .await,
+            )
+        }
+    });
+
+    let conn = server_http1::Builder::new()
+        .half_close(true)
+        .preserve_header_case(true)
+        .title_case_headers(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(header_timeout)
+        .serve_connection(TokioIo::new(tracked_guest), service);
+
+    let idle_ms = u64::try_from(idle_timeout.as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    let idle_watchdog = async {
+        loop {
+            let last = last_activity_ms.load(Ordering::Relaxed);
+            let now = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let idle_for = now.saturating_sub(last);
+            if idle_for >= idle_ms {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(idle_ms - idle_for)).await;
+        }
+    };
+
+    tokio::select! {
+        res = conn => {
+            if let Err(err) = res {
+                debug!(error = %err, "MITM inner HTTP connection closed with error");
+            }
+        }
+        () = idle_watchdog => {}
+        _ = shutdown_rx.changed() => {}
+    }
+}
+
+async fn handle_mitm_http_request(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    first_upstream: Arc<Mutex<Option<ClientTlsStream<TcpStream>>>>,
+    connect_host: String,
+    connect_port: u16,
+) -> Response<Full<Bytes>> {
+    state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
+    let method = req.method().clone();
+
+    let Some(profile) = state.profile_source.resolve(&state.sandbox_id) else {
+        state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            &method,
+            &connect_host,
+            connect_port,
+            AuditDecision::DeniedPolicy {
+                reason: "sandbox profile revoked or missing".to_owned(),
+            },
+        );
+        return text_response(StatusCode::FORBIDDEN, "sandbox egress profile not active");
+    };
+
+    match profile.policy().evaluate_host(&connect_host, connect_port) {
+        PolicyDecision::Allow => {}
+        PolicyDecision::DenyPolicy { reason } => {
+            return validation_error_response(
+                &state,
+                &method,
+                &connect_host,
+                connect_port,
+                ValidationError::PolicyDenied {
+                    host: connect_host.clone(),
+                    port: connect_port,
+                    reason,
+                },
+            );
+        }
+        PolicyDecision::DenySsrf { ip, reason } => {
+            return validation_error_response(
+                &state,
+                &method,
+                &connect_host,
+                connect_port,
+                ValidationError::SsrfBlocked {
+                    host: connect_host.clone(),
+                    ip,
+                    reason,
+                },
+            );
+        }
+    }
+
+    if !profile
+        .tls()
+        .mitm
+        .matches_target(&connect_host, connect_port)
+    {
+        state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            &method,
+            &connect_host,
+            connect_port,
+            AuditDecision::DeniedPolicy {
+                reason: "MITM policy revoked for host".to_owned(),
+            },
+        );
+        return text_response(StatusCode::FORBIDDEN, "egress denied by policy");
+    }
+
+    let origin_uri = match parse_mitm_inner_target(&req, &connect_host, connect_port) {
+        Ok(uri) => uri,
+        Err(reason) => {
+            state
+                .metrics
+                .rejected_malformed
+                .fetch_add(1, Ordering::Relaxed);
+            state.record_audit(
+                &method,
+                &connect_host,
+                connect_port,
+                AuditDecision::RejectedMalformed {
+                    reason: reason.to_owned(),
+                },
+            );
+            return text_response(StatusCode::BAD_REQUEST, reason);
+        }
+    };
+
+    let (parts, incoming_body) = req.into_parts();
+    let mut headers = parts.headers;
+    strip_hop_by_hop_headers(&mut headers);
+
+    let body = match read_limited_request_body(
+        incoming_body,
+        &state,
+        &method,
+        &connect_host,
+        connect_port,
+    )
+    .await
+    {
+        Ok(bytes) => bytes,
+        Err(resp) => return *resp,
+    };
+
+    let preconnected = first_upstream.lock().await.take();
+    execute_upstream_http_exchange(
+        &state,
+        &profile,
+        method,
+        connect_host,
+        connect_port,
+        origin_uri,
+        headers,
+        body,
+        true,
+        true,
+        preconnected,
+    )
+    .await
+}
+
 async fn handle_http_forward(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
     profile: Arc<SandboxProfile>,
 ) -> Response<Full<Bytes>> {
     let method = req.method().clone();
-    let (host, port, mut origin_uri) = match parse_http_target(&req) {
+    let (host, guest_port, origin_uri) = match parse_http_target(&req) {
         Ok(parsed) => parsed,
         Err(reason) => {
             state
@@ -594,10 +1043,19 @@ async fn handle_http_forward(
         }
     };
 
+    let (port, use_upstream_tls) = match profile
+        .tls()
+        .upstream_tls
+        .resolve_upgrade(&host, guest_port)
+    {
+        Some(tls_port) => (tls_port, true),
+        None => (guest_port, false),
+    };
+
     // Fast pre-DNS egress check so disallowed hosts never trigger DNS lookups or body reads.
     match profile.policy().evaluate_host(&host, port) {
-        crate::policy::PolicyDecision::Allow => {}
-        crate::policy::PolicyDecision::DenyPolicy { reason } => {
+        PolicyDecision::Allow => {}
+        PolicyDecision::DenyPolicy { reason } => {
             state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
             state.record_audit(
                 &method,
@@ -609,7 +1067,7 @@ async fn handle_http_forward(
             );
             return text_response(StatusCode::FORBIDDEN, "egress denied by policy");
         }
-        crate::policy::PolicyDecision::DenySsrf { ip, reason } => {
+        PolicyDecision::DenySsrf { ip, reason } => {
             state.metrics.denied_ssrf.fetch_add(1, Ordering::Relaxed);
             state.record_audit(
                 &method,
@@ -628,30 +1086,58 @@ async fn handle_http_forward(
     let mut headers = parts.headers;
     strip_hop_by_hop_headers(&mut headers);
 
-    let mut body = match timeout(
+    let body = match read_limited_request_body(incoming_body, &state, &method, &host, port).await {
+        Ok(bytes) => bytes,
+        Err(resp) => return *resp,
+    };
+
+    execute_upstream_http_exchange(
+        &state,
+        &profile,
+        method,
+        host,
+        port,
+        origin_uri,
+        headers,
+        body,
+        use_upstream_tls,
+        false,
+        None,
+    )
+    .await
+}
+
+async fn read_limited_request_body(
+    incoming_body: Incoming,
+    state: &ProxyState,
+    method: &Method,
+    host: &str,
+    port: u16,
+) -> Result<Bytes, Box<Response<Full<Bytes>>>> {
+    match timeout(
         state.limits.request_timeout,
         collect_limited_body(incoming_body, state.limits.max_request_body_bytes),
     )
     .await
     {
-        Ok(Ok(bytes)) => bytes,
+        Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(BodyLimitFailure::TooLarge)) => {
             state
                 .metrics
                 .rejected_malformed
                 .fetch_add(1, Ordering::Relaxed);
             state.record_audit(
-                &method,
-                &host,
+                method,
+                host,
                 port,
                 AuditDecision::RejectedMalformed {
                     reason: "request body exceeded proxy limit".to_owned(),
                 },
             );
-            return text_response(
+            Err(Box::new(text_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body exceeds proxy limit",
-            );
+            )))
         }
         Ok(Err(BodyLimitFailure::Transport(msg))) => {
             state
@@ -659,12 +1145,15 @@ async fn handle_http_forward(
                 .rejected_malformed
                 .fetch_add(1, Ordering::Relaxed);
             state.record_audit(
-                &method,
-                &host,
+                method,
+                host,
                 port,
                 AuditDecision::RejectedMalformed { reason: msg },
             );
-            return text_response(StatusCode::BAD_REQUEST, "failed to read request body");
+            Err(Box::new(text_response(
+                StatusCode::BAD_REQUEST,
+                "failed to read request body",
+            )))
         }
         Err(_) => {
             state
@@ -672,61 +1161,118 @@ async fn handle_http_forward(
                 .rejected_malformed
                 .fetch_add(1, Ordering::Relaxed);
             state.record_audit(
-                &method,
-                &host,
+                method,
+                host,
                 port,
                 AuditDecision::RejectedMalformed {
                     reason: "request body read timed out".to_owned(),
                 },
             );
-            return text_response(StatusCode::REQUEST_TIMEOUT, "request body read timed out");
+            Err(Box::new(text_response(
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            )))
         }
-    };
+    }
+}
 
+#[allow(clippy::too_many_arguments)]
+async fn execute_upstream_http_exchange(
+    state: &ProxyState,
+    profile: &SandboxProfile,
+    method: Method,
+    host: String,
+    port: u16,
+    mut origin_uri: Uri,
+    mut headers: HeaderMap,
+    mut body: Bytes,
+    use_tls: bool,
+    is_mitm: bool,
+    preconnected_tls: Option<ClientTlsStream<TcpStream>>,
+) -> Response<Full<Bytes>> {
     // Phase 1: block cross-host or disallowed-component placeholder exfiltration BEFORE DNS lookup
     // or opening any upstream socket, without materializing real secret bytes yet.
     if let Err(err) = profile
         .vault()
         .validate_request(&host, &headers, &origin_uri, body.as_ref())
     {
-        return secret_injection_error_response(&state, &method, &host, port, err);
+        return secret_injection_error_response(state, &method, &host, port, err);
     }
 
-    // Resolve DNS once and validate every IP against SSRF/private-IP guards.
-    let validated_addrs =
-        match resolve_and_validate(state.resolver.as_ref(), profile.policy(), &host, port).await {
+    let upstream_stream = if let Some(tls_stream) = preconnected_tls {
+        UpstreamStream::Tls(Box::new(tls_stream))
+    } else {
+        // Resolve DNS once and validate every IP against SSRF/private-IP guards.
+        let validated_addrs = match resolve_and_validate(
+            state.resolver.as_ref(),
+            profile.policy(),
+            &host,
+            port,
+        )
+        .await
+        {
             Ok(addrs) => addrs,
-            Err(err) => return validation_error_response(&state, &method, &host, port, err),
+            Err(err) => return validation_error_response(state, &method, &host, port, err),
         };
 
-    // Dial pinned upstream IP BEFORE materializing real credentials into request buffers or
-    // counting `secrets_injected`.
-    let (upstream_stream, _connected_addr) =
-        match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
-            Ok(pair) => pair,
-            Err(reason) => {
-                state
-                    .metrics
-                    .upstream_errors
-                    .fetch_add(1, Ordering::Relaxed);
-                state.record_audit(
-                    &method,
-                    &host,
-                    port,
-                    AuditDecision::UpstreamError { reason },
-                );
-                return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
+        // Dial pinned upstream IP (and complete TLS handshake when upgrading) BEFORE materializing
+        // real credentials into request buffers or counting `secrets_injected`.
+        let (tcp_stream, _connected_addr) =
+            match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
+                Ok(pair) => pair,
+                Err(reason) => {
+                    state
+                        .metrics
+                        .upstream_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.record_audit(
+                        &method,
+                        &host,
+                        port,
+                        AuditDecision::UpstreamError { reason },
+                    );
+                    return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
+                }
+            };
+
+        if use_tls {
+            match state
+                .upstream_tls
+                .connect_stream(tcp_stream, &host, state.limits.connect_timeout)
+                .await
+            {
+                Ok(tls_stream) => UpstreamStream::Tls(Box::new(tls_stream)),
+                Err(err) => {
+                    state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                    state
+                        .metrics
+                        .upstream_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    state.record_audit(
+                        &method,
+                        &host,
+                        port,
+                        AuditDecision::UpstreamError {
+                            reason: err.to_string(),
+                        },
+                    );
+                    return text_response(StatusCode::BAD_GATEWAY, "upstream TLS handshake failed");
+                }
             }
-        };
+        } else {
+            UpstreamStream::Plain(tcp_stream)
+        }
+    };
 
-    // Phase 2: inject real secrets in-flight strictly after policy, SSRF, and upstream dial pass.
+    // Phase 2: inject real secrets in-flight strictly after policy, SSRF, and upstream dial/TLS
+    // pass.
     let injection_report =
         match profile
             .vault()
             .inject_request(&host, &mut headers, &mut origin_uri, &mut body)
         {
             Ok(report) => report,
-            Err(err) => return secret_injection_error_response(&state, &method, &host, port, err),
+            Err(err) => return secret_injection_error_response(state, &method, &host, port, err),
         };
 
     if !injection_report.injected_secret_names.is_empty() {
@@ -737,7 +1283,7 @@ async fn handle_http_forward(
     }
 
     // Canonical Host header and single-use Connection: close for upstream isolation.
-    let host_header = format_host_header(&host, port);
+    let host_header = format_host_header(&host, port, use_tls);
     if let Ok(hv) = HeaderValue::from_str(&host_header) {
         headers.insert(HOST, hv);
     }
@@ -761,6 +1307,7 @@ async fn handle_http_forward(
     {
         Ok(resp) => resp,
         Err(reason) => {
+            let scrubbed_reason = profile.vault().scrub_text(&injection_report, &reason);
             state
                 .metrics
                 .upstream_errors
@@ -769,7 +1316,9 @@ async fn handle_http_forward(
                 &method,
                 &host,
                 port,
-                AuditDecision::UpstreamError { reason },
+                AuditDecision::UpstreamError {
+                    reason: scrubbed_reason,
+                },
             );
             return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP forwarding failed");
         }
@@ -804,16 +1353,33 @@ async fn handle_http_forward(
     }
 
     state.metrics.http_allowed.fetch_add(1, Ordering::Relaxed);
-    state.record_audit(
-        &method,
-        &host,
-        port,
-        AuditDecision::AllowedHttp {
-            status_code: status.as_u16(),
-            injected_secrets: injection_report.injected_secret_names,
-            scrubbed_secrets: scrub_report.scrubbed_secret_names,
-        },
-    );
+    if use_tls && !is_mitm {
+        state.metrics.tls_upgrades.fetch_add(1, Ordering::Relaxed);
+    }
+    if is_mitm {
+        state.metrics.mitm_requests.fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            &method,
+            &host,
+            port,
+            AuditDecision::AllowedMitmHttp {
+                status_code: status.as_u16(),
+                injected_secrets: injection_report.injected_secret_names,
+                scrubbed_secrets: scrub_report.scrubbed_secret_names,
+            },
+        );
+    } else {
+        state.record_audit(
+            &method,
+            &host,
+            port,
+            AuditDecision::AllowedHttp {
+                status_code: status.as_u16(),
+                injected_secrets: injection_report.injected_secret_names,
+                scrubbed_secrets: scrub_report.scrubbed_secret_names,
+            },
+        );
+    }
 
     let mut builder = Response::builder().status(status);
     if let Some(map) = builder.headers_mut() {
@@ -822,6 +1388,51 @@ async fn handle_http_forward(
     builder
         .body(Full::new(resp_body))
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "failed to encode response"))
+}
+
+enum UpstreamStream {
+    Plain(TcpStream),
+    Tls(Box<ClientTlsStream<TcpStream>>),
+}
+
+impl AsyncRead for UpstreamStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for UpstreamStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_flush(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tls(s) => Pin::new(s.as_mut()).poll_shutdown(cx),
+        }
+    }
 }
 
 struct AbortOnDrop(JoinHandle<()>);
@@ -961,15 +1572,18 @@ fn secret_injection_error_response(
     )
 }
 
-async fn forward_http1(
-    stream: TcpStream,
+async fn forward_http1<S>(
+    stream: S,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
     request_timeout: std::time::Duration,
     max_response_body_bytes: usize,
-) -> Result<(StatusCode, HeaderMap, Bytes), String> {
+) -> Result<(StatusCode, HeaderMap, Bytes), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let fut = async move {
         let io = TokioIo::new(stream);
         let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
@@ -1158,6 +1772,46 @@ fn parse_connect_target(req: &Request<Incoming>) -> Result<(String, u16), &'stat
     Ok((host, port))
 }
 
+fn parse_mitm_inner_target(
+    req: &Request<Incoming>,
+    expected_host: &str,
+    expected_port: u16,
+) -> Result<Uri, &'static str> {
+    if req.method() == Method::CONNECT {
+        return Err("nested CONNECT inside MITM tunnel is forbidden");
+    }
+    let uri = req.uri();
+    if let Some(scheme) = uri.scheme_str()
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return Err("MITM request URI scheme must be https when specified");
+    }
+    if let Some(authority) = uri.authority() {
+        if authority.as_str().contains('@') {
+            return Err("userinfo in MITM request URI is forbidden");
+        }
+        let host =
+            normalize_host(authority.host()).map_err(|_| "malformed host in MITM request URI")?;
+        if host != expected_host {
+            return Err("MITM request URI host does not match CONNECT target");
+        }
+        let port = authority.port_u16().unwrap_or(443);
+        if port != expected_port {
+            return Err("MITM request URI port does not match CONNECT target");
+        }
+    } else if uri.scheme_str().is_some() {
+        return Err("MITM request URI with scheme must include authority");
+    }
+
+    validate_host_header(req, expected_host, expected_port)?;
+
+    let pq = uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    pq.parse()
+        .map_err(|_| "failed to construct origin-form URI")
+}
+
 fn validate_host_header(
     req: &Request<Incoming>,
     expected_host: &str,
@@ -1221,13 +1875,14 @@ fn split_host_header(raw: &str) -> Result<(&str, Option<u16>), &'static str> {
     Ok((raw, None))
 }
 
-fn format_host_header(host: &str, port: u16) -> String {
+fn format_host_header(host: &str, port: u16, is_tls: bool) -> String {
+    let default_port = if is_tls { 443 } else { 80 };
     let needs_brackets = matches!(host.parse::<IpAddr>(), Ok(IpAddr::V6(_)));
-    match (needs_brackets, port) {
-        (true, 80) => format!("[{host}]"),
-        (true, p) => format!("[{host}]:{p}"),
-        (false, 80) => host.to_owned(),
-        (false, p) => format!("{host}:{p}"),
+    match (needs_brackets, port == default_port) {
+        (true, true) => format!("[{host}]"),
+        (true, false) => format!("[{host}]:{port}"),
+        (false, true) => host.to_owned(),
+        (false, false) => format!("{host}:{port}"),
     }
 }
 

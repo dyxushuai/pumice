@@ -536,8 +536,9 @@ impl SecretVault {
     /// # Errors
     /// Returns [`SecretInjectionError::HostMismatch`] or
     /// [`SecretInjectionError::TargetDisallowed`] when [`PlaceholderMismatchAction::RejectRequest`]
-    /// is active and a placeholder violates scope, or [`SecretInjectionError::InvalidRewrittenHttp`]
-    /// if substituting a secret produces invalid HTTP framing.
+    /// is active and a placeholder violates scope, or
+    /// [`SecretInjectionError::InvalidRewrittenHttp`] if substituting a secret produces invalid
+    /// HTTP framing.
     pub fn inject_request(
         &self,
         target_host: &str,
@@ -736,6 +737,34 @@ impl SecretVault {
             scrubbed_secret_names: scrubbed_names.into_iter().collect(),
             occurrences,
         }
+    }
+
+    /// Scrub any registered real secrets (and request-derived encoded credentials from `report`)
+    /// out of an arbitrary diagnostic or error string before it reaches audit logs.
+    #[must_use]
+    pub fn scrub_text(&self, report: &InjectionReport, text: &str) -> String {
+        let Some(matcher) = &self.secret_matcher else {
+            return text.to_owned();
+        };
+        let mut scrubbed_names = BTreeSet::new();
+        let mut current = Cow::Borrowed(text.as_bytes());
+
+        if let Some(ref enc_matcher) = build_encoded_scrub_matcher(&report.encoded_pairs)
+            && let Some((new_bytes, _)) = scrub_encoded_bytes(
+                enc_matcher,
+                &report.encoded_pairs,
+                &current,
+                &mut scrubbed_names,
+            )
+        {
+            current = Cow::Owned(new_bytes);
+        }
+
+        if let Some((new_bytes, _)) = self.scrub_bytes(matcher, &current, &mut scrubbed_names) {
+            current = Cow::Owned(new_bytes);
+        }
+
+        String::from_utf8_lossy(&current).into_owned()
     }
 
     fn validate_headers(

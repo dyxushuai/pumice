@@ -7,6 +7,7 @@ use std::sync::{Arc, RwLock};
 use crate::error::PolicyError;
 use crate::policy::EgressPolicy;
 use crate::secret::SecretVault;
+use crate::tls::SandboxTlsPolicy;
 
 /// Validated identifier for a sandbox managed by `pumiced` or a standalone proxy instance.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -57,27 +58,48 @@ impl AsRef<str> for SandboxId {
     }
 }
 
-/// Complete egress and secret-injection security profile for one sandbox.
+/// Complete egress, secret-injection, and TLS/MITM security profile for one sandbox.
 #[derive(Debug, Clone, Default)]
 pub struct SandboxProfile {
     policy: EgressPolicy,
     vault: SecretVault,
+    tls: SandboxTlsPolicy,
 }
 
 impl SandboxProfile {
-    /// Create a strict default-deny profile with zero allowlist rules and no secrets.
+    /// Create a strict default-deny profile with zero allowlist rules, no secrets, and no TLS
+    /// upgrade or MITM enabled.
     #[must_use]
     pub fn deny_all() -> Self {
         Self {
             policy: EgressPolicy::deny_all(),
             vault: SecretVault::empty(),
+            tls: SandboxTlsPolicy::disabled(),
         }
     }
 
     /// Construct a [`SandboxProfile`] from an [`EgressPolicy`] and a [`SecretVault`].
     #[must_use]
     pub fn new(policy: EgressPolicy, vault: SecretVault) -> Self {
-        Self { policy, vault }
+        Self {
+            policy,
+            vault,
+            tls: SandboxTlsPolicy::disabled(),
+        }
+    }
+
+    /// Construct a [`SandboxProfile`] with explicit [`SandboxTlsPolicy`] (Mode 1 TLS upgrade
+    /// and/or Mode 2 opt-in MITM).
+    #[must_use]
+    pub fn with_tls(policy: EgressPolicy, vault: SecretVault, tls: SandboxTlsPolicy) -> Self {
+        Self { policy, vault, tls }
+    }
+
+    /// Attach or replace the [`SandboxTlsPolicy`] on this profile.
+    #[must_use]
+    pub fn with_tls_policy(mut self, tls: SandboxTlsPolicy) -> Self {
+        self.tls = tls;
+        self
     }
 
     /// Borrow the egress policy.
@@ -90,6 +112,12 @@ impl SandboxProfile {
     #[must_use]
     pub fn vault(&self) -> &SecretVault {
         &self.vault
+    }
+
+    /// Borrow the TLS upgrade and opt-in MITM policy.
+    #[must_use]
+    pub fn tls(&self) -> &SandboxTlsPolicy {
+        &self.tls
     }
 
     /// Return the guest-safe `{ secret_name -> placeholder }` environment map.
