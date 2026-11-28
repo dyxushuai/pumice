@@ -635,25 +635,29 @@ pub fn print_sandbox_attachments(sb: &SandboxInfo) {
 }
 
 /// Format a human-readable detail view for one sandbox.
-pub fn print_sandbox_detail(sb: &SandboxInfo) {
-    println!("ID:            {}", sb.id);
+#[must_use]
+pub fn format_sandbox_detail(sb: &SandboxInfo) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "ID:            {}", sb.id);
     if !sb.name.is_empty() {
-        println!("Name:          {}", sb.name);
+        let _ = writeln!(out, "Name:          {}", sb.name);
     }
-    println!("State:         {}", sandbox_state_name(sb.state));
+    let _ = writeln!(out, "State:         {}", sandbox_state_name(sb.state));
     if !sb.parent_checkpoint_id.is_empty() {
-        println!("Parent Ckpt:   {}", sb.parent_checkpoint_id);
+        let _ = writeln!(out, "Parent Ckpt:   {}", sb.parent_checkpoint_id);
     }
-    println!("Epoch:         {}", sb.epoch_id);
-    println!(
+    let _ = writeln!(out, "Epoch:         {}", sb.epoch_id);
+    let _ = writeln!(
+        out,
         "Resources:     {} vCPU, {} MiB",
         sb.vcpu_count, sb.mem_size_mib
     );
     if sb.vmm_pid != 0 {
-        println!("VMM PID:       {}", sb.vmm_pid);
+        let _ = writeln!(out, "VMM PID:       {}", sb.vmm_pid);
     }
     if sb.rollback_count > 0 {
-        println!(
+        let _ = writeln!(
+            out,
             "Rollbacks:     {} (last {} us)",
             sb.rollback_count, sb.last_rollback_us
         );
@@ -661,8 +665,9 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
     if let Some(ref net) = sb.network
         && net.enabled
     {
-        println!("Proxy URL:     {}", net.proxy_url);
-        println!(
+        let _ = writeln!(out, "Proxy URL:     {}", net.proxy_url);
+        let _ = writeln!(
+            out,
             "Allowlist:     {}",
             if net.allowed_hosts.is_empty() {
                 "(default-deny)".to_string()
@@ -671,13 +676,18 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
             }
         );
         if !net.secret_names.is_empty() {
-            println!("Secrets:       {}", net.secret_names.join(", "));
+            let _ = writeln!(out, "Secrets:       {}", net.secret_names.join(", "));
         }
-        println!(
+        if net.deny_connect {
+            let _ = writeln!(out, "Deny CONNECT:  enabled");
+        }
+        let _ = writeln!(
+            out,
             "Upstream TLS:  {}",
             upstream_tls_mode_name(net.upstream_tls_mode)
         );
-        println!(
+        let _ = writeln!(
+            out,
             "MITM:          {}",
             if net.mitm_enabled {
                 "enabled"
@@ -686,14 +696,14 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
             }
         );
         if !net.mitm_hosts.is_empty() {
-            println!("MITM Hosts:    {}", net.mitm_hosts.join(", "));
+            let _ = writeln!(out, "MITM Hosts:    {}", net.mitm_hosts.join(", "));
         }
         if !net.mitm_ca_guest_path.is_empty() {
-            println!("MITM CA Path:  {}", net.mitm_ca_guest_path);
+            let _ = writeln!(out, "MITM CA Path:  {}", net.mitm_ca_guest_path);
         }
     }
     if let Some(ref ws) = sb.workspace {
-        println!("Workspace:     {} -> {}", ws.branch, ws.mount_path);
+        let _ = writeln!(out, "Workspace:     {} -> {}", ws.branch, ws.mount_path);
     }
     if let Some(ref disk) = sb.disk {
         let mode = if disk.read_only { "ro" } else { "rw" };
@@ -703,20 +713,27 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
             &disk.mount_path
         };
         if disk.device_path.is_empty() {
-            println!("Disk:          {} -> {} ({mode})", disk.disk_id, mount);
+            let _ = writeln!(out, "Disk:          {} -> {} ({mode})", disk.disk_id, mount);
         } else {
-            println!(
+            let _ = writeln!(
+                out,
                 "Disk:          {} -> {} ({mode}, {})",
                 disk.disk_id, mount, disk.device_path
             );
         }
     }
     if !sb.exit_reason.is_empty() {
-        println!("Exit Reason:   {}", sb.exit_reason);
+        let _ = writeln!(out, "Exit Reason:   {}", sb.exit_reason);
     }
     if !sb.serial_log_tail.is_empty() {
-        println!("Serial Tail:\n{}", sb.serial_log_tail);
+        let _ = writeln!(out, "Serial Tail:\n{}", sb.serial_log_tail);
     }
+    out
+}
+
+/// Print a human-readable detail view for one sandbox.
+pub fn print_sandbox_detail(sb: &SandboxInfo) {
+    print!("{}", format_sandbox_detail(sb));
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1186,5 +1203,59 @@ cp-c0 (c0) [depth=0, refs=0, desc_refs=1, children=2, 256 MiB]
         assert!(rendered.contains("cp-self"), "rendered={rendered}");
         assert!(rendered.contains("cp-a"), "rendered={rendered}");
         assert!(rendered.contains("cp-b"), "rendered={rendered}");
+    }
+
+    fn make_sandbox_with_network(enabled: bool, deny_connect: bool) -> SandboxInfo {
+        SandboxInfo {
+            id: "sb-parity".to_string(),
+            name: "parity".to_string(),
+            state: SandboxState::Ready as i32,
+            vcpu_count: 2,
+            mem_size_mib: 256,
+            network: Some(SandboxNetworkInfo {
+                enabled,
+                proxy_url: "http://127.0.0.1:3128".to_string(),
+                allowed_hosts: vec!["api.openai.com:443".to_string()],
+                secret_names: vec!["API_KEY".to_string()],
+                deny_connect,
+                upstream_tls_mode: ProxyUpstreamTlsMode::AllAllowlisted as i32,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn format_sandbox_detail_prints_deny_connect_when_enabled() {
+        let sb = make_sandbox_with_network(true, true);
+        let rendered = format_sandbox_detail(&sb);
+        assert!(
+            rendered.contains(
+                "Secrets:       API_KEY\nDeny CONNECT:  enabled\nUpstream TLS:  ALL_ALLOWLISTED"
+            ),
+            "rendered={rendered}"
+        );
+    }
+
+    #[test]
+    fn format_sandbox_detail_omits_deny_connect_when_disabled() {
+        let sb = make_sandbox_with_network(true, false);
+        let rendered = format_sandbox_detail(&sb);
+        assert!(
+            !rendered.contains("Deny CONNECT:"),
+            "unexpected Deny CONNECT line in rendered={rendered}"
+        );
+        assert!(
+            rendered.contains("Upstream TLS:  ALL_ALLOWLISTED"),
+            "rendered={rendered}"
+        );
+    }
+
+    #[test]
+    fn format_sandbox_detail_omits_network_section_when_disabled() {
+        let sb = make_sandbox_with_network(false, true);
+        let rendered = format_sandbox_detail(&sb);
+        assert!(!rendered.contains("Proxy URL:"), "rendered={rendered}");
+        assert!(!rendered.contains("Deny CONNECT:"), "rendered={rendered}");
     }
 }

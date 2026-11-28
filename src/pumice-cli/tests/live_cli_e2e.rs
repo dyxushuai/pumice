@@ -3,6 +3,9 @@
 //! Spawns a real `pumiced` daemon and exercises `pumice` CLI subcommands end-to-end:
 //! - Named persistent PTY sessions: `sandbox run -it --session --detach-on-disconnect`,
 //!   `sandbox sessions`, `sandbox attach --replay-bytes --cols --rows`, and `sandbox close-session`.
+//! - Live network & secret hot-reload across CLI (`sandbox update-network`, `sandbox reload-secrets`)
+//!   and stdio MCP (`sandbox_update_network`, `sandbox_reload_secrets`) with persistent PTY survival
+//!   and graceful `SIGTERM` teardown of `pumiced`.
 //! - Multi-image CAS & warm import lifecycle: `image import --warm`, `sandbox fork`,
 //!   `image ls`, `image inspect`, `image rm`, and `image gc`.
 //!
@@ -62,6 +65,14 @@ mod tests {
         find_in_path("pumiced")
     }
 
+    fn resolve_firecracker_bin_for_test() -> Option<PathBuf> {
+        if let Some(fc) = resolve_firecracker_bin(None) {
+            return Some(fc);
+        }
+        let sibling = Path::new(pumice_bin()).parent()?.join("firecracker");
+        sibling.is_file().then_some(sibling)
+    }
+
     fn require_live_cli_prereqs(test_name: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
         if let Err(err) = check_kvm_available(Path::new("/dev/kvm")) {
             eprintln!("skipping {test_name}: /dev/kvm unavailable ({err})");
@@ -75,7 +86,7 @@ mod tests {
             );
             return None;
         }
-        let Some(fc_bin) = resolve_firecracker_bin(None) else {
+        let Some(fc_bin) = resolve_firecracker_bin_for_test() else {
             eprintln!("skipping {test_name}: firecracker binary unavailable");
             return None;
         };
@@ -97,7 +108,7 @@ mod tests {
         _tmp: TempDir,
         socket_path: PathBuf,
         log_path: PathBuf,
-        child: Child,
+        child: Option<Child>,
     }
 
     impl LiveDaemonGuard {
@@ -164,29 +175,52 @@ mod tests {
                 _tmp: tmp,
                 socket_path,
                 log_path,
-                child,
+                child: Some(child),
+            }
+        }
+
+        async fn shutdown_gracefully(&mut self) -> std::process::ExitStatus {
+            let mut child = self.child.take().expect("pumiced child already waited");
+            let pid = i32::try_from(child.id()).expect("pumiced pid fits i32");
+            // SAFETY: `pid` is the exact `pumiced` child spawned by this guard.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = child.try_wait().expect("poll pumiced shutdown") {
+                    return status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let logs = fs::read_to_string(&self.log_path).unwrap_or_default();
+                    panic!("timed out waiting for graceful SIGTERM shutdown of pumiced:\n{logs}");
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
         }
     }
 
     impl Drop for LiveDaemonGuard {
         fn drop(&mut self) {
-            if let Ok(pid) = i32::try_from(self.child.id()) {
+            let Some(mut child) = self.child.take() else {
+                return;
+            };
+            if let Ok(pid) = i32::try_from(child.id()) {
                 // SAFETY: `pid` is the exact `pumiced` child spawned by this guard.
                 unsafe {
                     libc::kill(pid, libc::SIGTERM);
                 }
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
-                    match self.child.try_wait() {
+                    match child.try_wait() {
                         Ok(Some(_)) => return,
                         Ok(None) => std::thread::sleep(Duration::from_millis(25)),
                         Err(_) => break,
                     }
                 }
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 
@@ -695,6 +729,497 @@ mod tests {
 
         let rm_out = run_pumice(&daemon.socket_path, &["sandbox", "rm", &sb_id, "--force"]).await;
         assert!(rm_out.status.success());
+    }
+
+    #[tokio::test]
+    async fn live_kvm_cli_and_mcp_network_hot_reload_and_secret_rotation() {
+        let Some((assets_dir, fc_bin, pumiced_bin)) =
+            require_live_cli_prereqs("live_kvm_cli_and_mcp_network_hot_reload_and_secret_rotation")
+        else {
+            return;
+        };
+
+        let mut daemon = LiveDaemonGuard::spawn(&assets_dir, &fc_bin, &pumiced_bin).await;
+        let secret_dir = TempDir::new().expect("create secret tempdir");
+        let secret_path = secret_dir.path().join("api_key.secret");
+        fs::write(&secret_path, "sk-live-initial-secret-001\n").unwrap();
+        fs::set_permissions(&secret_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // 1. Create a baseline sandbox and warm checkpoint, then remove the base sandbox.
+        let base_out = run_pumice(
+            &daemon.socket_path,
+            &["--json", "sandbox", "create", "--name", "hotreload-base"],
+        )
+        .await;
+        assert!(
+            base_out.status.success(),
+            "base create failed: {}\nlogs:\n{}",
+            String::from_utf8_lossy(&base_out.stderr),
+            fs::read_to_string(&daemon.log_path).unwrap_or_default()
+        );
+        let base_json: Value = serde_json::from_slice(&base_out.stdout).unwrap();
+        let base_id = base_json["sandbox"]["id"].as_str().unwrap().to_string();
+
+        let ckpt_out = run_pumice(
+            &daemon.socket_path,
+            &[
+                "--json",
+                "checkpoint",
+                "create",
+                &base_id,
+                "--name",
+                "hotreload-ckpt",
+            ],
+        )
+        .await;
+        assert!(
+            ckpt_out.status.success(),
+            "checkpoint create failed: {}",
+            String::from_utf8_lossy(&ckpt_out.stderr)
+        );
+        let ckpt_json: Value = serde_json::from_slice(&ckpt_out.stdout).unwrap();
+        let ckpt_id = ckpt_json["checkpoint"]["id"].as_str().unwrap().to_string();
+
+        let rm_base =
+            run_pumice(&daemon.socket_path, &["sandbox", "rm", &base_id, "--force"]).await;
+        assert!(rm_base.status.success());
+
+        // 2. Fork a sandbox with initial networking and a host-side `file:` secret placeholder.
+        let initial_secret_spec = format!("API_KEY=file:{}@api.openai.com", secret_path.display());
+        let fork_out = run_pumice(
+            &daemon.socket_path,
+            &[
+                "--json",
+                "sandbox",
+                "fork",
+                &ckpt_id,
+                "--name",
+                "hotreload-sb",
+                "--allow-host",
+                "api.openai.com:443",
+                "--secret",
+                &initial_secret_spec,
+            ],
+        )
+        .await;
+        assert!(
+            fork_out.status.success(),
+            "sandbox fork failed: {}\nlogs:\n{}",
+            String::from_utf8_lossy(&fork_out.stderr),
+            fs::read_to_string(&daemon.log_path).unwrap_or_default()
+        );
+        let forked: Value = serde_json::from_slice(&fork_out.stdout).unwrap();
+        let sb_id = forked["sandbox"]["id"].as_str().unwrap().to_string();
+        assert_eq!(forked["sandbox"]["network"]["enabled"], true);
+        assert_eq!(
+            forked["sandbox"]["network"]["allowed_hosts"],
+            json!(["api.openai.com:443"])
+        );
+        assert_eq!(
+            forked["sandbox"]["network"]["secret_names"],
+            json!(["API_KEY"])
+        );
+        let placeholder = forked["sandbox"]["network"]["secret_placeholders"]["API_KEY"]
+            .as_str()
+            .expect("API_KEY placeholder missing")
+            .to_string();
+        assert!(
+            placeholder.starts_with("pumice_secret_"),
+            "unexpected placeholder format: {placeholder}"
+        );
+        assert_ne!(placeholder, "sk-live-initial-secret-001");
+
+        // 3. Launch detached named persistent PTY session `hotreload`, verify live command
+        //    execution (and zero-trust placeholder env), then detach via SIGINT.
+        let (master1, slave1) = open_host_pty(80, 24);
+        let mut child_run = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&daemon.socket_path)
+            .args([
+                "sandbox",
+                "run",
+                "-it",
+                "--session",
+                "hotreload",
+                "--detach-on-disconnect",
+                &sb_id,
+                "--",
+                "/bin/sh",
+            ])
+            .stdin(Stdio::from(slave1.try_clone().unwrap()))
+            .stdout(Stdio::from(slave1.try_clone().unwrap()))
+            .stderr(Stdio::from(slave1))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice sandbox run -it --session hotreload");
+        let run_pid = i32::try_from(child_run.id().expect("child_run pid")).unwrap();
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        write_pty_all(
+            &master1,
+            b"export HOTRELOAD_STATE=alive_across_reloads; echo KEY=$API_KEY; echo LIVE'_'PTY_READY\n",
+        )
+        .await;
+        let out1 = read_pty_until(&master1, "LIVE_PTY_READY", Duration::from_secs(10)).await;
+        assert!(out1.contains("LIVE_PTY_READY"), "out1={out1}");
+        assert!(
+            out1.contains(&placeholder),
+            "guest PTY must receive placeholder token; out1={out1}"
+        );
+        assert!(
+            !out1.contains("sk-live-initial-secret-001"),
+            "real secret leaked into guest PTY; out1={out1}"
+        );
+
+        // SAFETY: `run_pid` is the exact `pumice` child spawned above.
+        assert_eq!(unsafe { libc::kill(run_pid, libc::SIGINT) }, 0);
+        let run_status = tokio::time::timeout(Duration::from_secs(10), child_run.wait())
+            .await
+            .expect("wait detached run")
+            .unwrap();
+        assert_eq!(run_status.code(), Some(130));
+        let detach_banner = read_pty_until(
+            &master1,
+            "detached from PTY session 'hotreload'",
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(detach_banner.contains("detached from PTY session 'hotreload'"));
+        drop(master1);
+
+        let mut detached_ok = false;
+        for _ in 0..40 {
+            let sess_out = run_pumice(
+                &daemon.socket_path,
+                &["--json", "sandbox", "sessions", &sb_id],
+            )
+            .await;
+            assert!(sess_out.status.success());
+            let sess_json: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+            let sessions = sess_json["sessions"].as_array().unwrap();
+            if sessions.len() == 1 && sessions[0]["state"] == "DETACHED" {
+                assert_eq!(sessions[0]["session_id"], "hotreload");
+                detached_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            detached_ok,
+            "session 'hotreload' never reached DETACHED state"
+        );
+
+        // 4. CLI `pumice sandbox update-network` adds a second allowlist host (`--json` check).
+        let two_host_secret_spec = format!(
+            "API_KEY=file:{}@api.openai.com,api.anthropic.com",
+            secret_path.display()
+        );
+        let upd_cli_out = run_pumice(
+            &daemon.socket_path,
+            &[
+                "--json",
+                "sandbox",
+                "update-network",
+                &sb_id,
+                "--allow-host",
+                "api.openai.com:443",
+                "--allow-host",
+                "api.anthropic.com:443",
+                "--secret",
+                &two_host_secret_spec,
+            ],
+        )
+        .await;
+        assert!(
+            upd_cli_out.status.success(),
+            "update-network failed: {}",
+            String::from_utf8_lossy(&upd_cli_out.stderr)
+        );
+        let upd_cli: Value = serde_json::from_slice(&upd_cli_out.stdout).unwrap();
+        assert_eq!(upd_cli["network"]["enabled"], true);
+        assert_eq!(
+            upd_cli["network"]["allowed_hosts"],
+            json!(["api.openai.com:443", "api.anthropic.com:443"])
+        );
+        assert_eq!(upd_cli["network"]["secret_names"], json!(["API_KEY"]));
+        assert_eq!(
+            upd_cli["network"]["secret_placeholders"]["API_KEY"],
+            placeholder
+        );
+        assert_eq!(
+            upd_cli["sandbox"]["network"]["allowed_hosts"],
+            json!(["api.openai.com:443", "api.anthropic.com:443"])
+        );
+
+        // 5. CLI `pumice sandbox reload-secrets` with updated secret file content (`--json` check).
+        fs::write(&secret_path, "sk-live-rotated-cli-002\n").unwrap();
+        let reload_cli_out = run_pumice(
+            &daemon.socket_path,
+            &["--json", "sandbox", "reload-secrets", &sb_id],
+        )
+        .await;
+        assert!(
+            reload_cli_out.status.success(),
+            "reload-secrets failed: {}",
+            String::from_utf8_lossy(&reload_cli_out.stderr)
+        );
+        let reload_cli: Value = serde_json::from_slice(&reload_cli_out.stdout).unwrap();
+        assert_eq!(reload_cli["reloaded_secret_names"], json!(["API_KEY"]));
+        assert_eq!(reload_cli["network"]["secret_names"], json!(["API_KEY"]));
+        assert_eq!(
+            reload_cli["network"]["secret_placeholders"]["API_KEY"],
+            placeholder
+        );
+        assert_eq!(
+            reload_cli["network"]["allowed_hosts"],
+            json!(["api.openai.com:443", "api.anthropic.com:443"])
+        );
+
+        // 6. Spawn `pumice mcp` and invoke `sandbox_update_network` + `sandbox_reload_secrets`
+        //    over stdio JSON-RPC against the same live sandbox.
+        fs::write(&secret_path, "sk-live-rotated-mcp-003\n").unwrap();
+        let mut mcp_child = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&daemon.socket_path)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice mcp against live pumiced");
+        let mut mcp_in = mcp_child.stdin.take().unwrap();
+        let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap()).lines();
+
+        let mut mcp_resps = Vec::new();
+        for req in [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "sandbox_update_network",
+                    "arguments": {
+                        "sandbox_id": sb_id,
+                        "network": {
+                            "enabled": true,
+                            "allowed_hosts": [
+                                "api.openai.com:443",
+                                "api.anthropic.com:443",
+                                "generativelanguage.googleapis.com:443"
+                            ],
+                            "deny_connect": true,
+                            "secrets": [{
+                                "name": "API_KEY",
+                                "allowed_hosts": [
+                                    "api.openai.com",
+                                    "api.anthropic.com",
+                                    "generativelanguage.googleapis.com"
+                                ],
+                                "host_file_path": secret_path.to_string_lossy()
+                            }]
+                        }
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "sandbox_reload_secrets",
+                    "arguments": {
+                        "sandbox_id": sb_id
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "pumice_pty_session_list",
+                    "arguments": { "sandbox_id": sb_id }
+                }
+            }),
+        ] {
+            let mut line = serde_json::to_string(&req).unwrap();
+            line.push('\n');
+            mcp_in.write_all(line.as_bytes()).await.unwrap();
+            mcp_in.flush().await.unwrap();
+
+            let resp_line = tokio::time::timeout(Duration::from_secs(10), mcp_out.next_line())
+                .await
+                .expect("mcp stdout timeout")
+                .unwrap()
+                .expect("unexpected EOF from pumice mcp");
+            let parsed: Value = serde_json::from_str(&resp_line).unwrap_or_else(|e| {
+                panic!("non-JSON stdout from live pumice mcp `{resp_line}`: {e}")
+            });
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            mcp_resps.push(parsed);
+        }
+        drop(mcp_in);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), mcp_out.next_line())
+                .await
+                .expect("mcp EOF timeout")
+                .unwrap()
+                .is_none(),
+            "unexpected trailing stdout line from pumice mcp"
+        );
+        let mcp_status = tokio::time::timeout(Duration::from_secs(5), mcp_child.wait())
+            .await
+            .expect("wait pumice mcp")
+            .unwrap();
+        assert!(mcp_status.success(), "pumice mcp failed: {mcp_status}");
+
+        assert_eq!(mcp_resps.len(), 4);
+        assert_eq!(mcp_resps[1]["result"]["isError"], false);
+        assert_eq!(
+            mcp_resps[1]["result"]["structuredContent"]["network"]["allowed_hosts"],
+            json!([
+                "api.openai.com:443",
+                "api.anthropic.com:443",
+                "generativelanguage.googleapis.com:443"
+            ])
+        );
+        assert_eq!(
+            mcp_resps[1]["result"]["structuredContent"]["network"]["deny_connect"],
+            true
+        );
+        assert_eq!(
+            mcp_resps[1]["result"]["structuredContent"]["network"]["secret_placeholders"]["API_KEY"],
+            placeholder
+        );
+
+        assert_eq!(mcp_resps[2]["result"]["isError"], false);
+        assert_eq!(
+            mcp_resps[2]["result"]["structuredContent"]["reloaded_secret_names"],
+            json!(["API_KEY"])
+        );
+        assert_eq!(
+            mcp_resps[2]["result"]["structuredContent"]["network"]["secret_placeholders"]["API_KEY"],
+            placeholder
+        );
+        assert_eq!(
+            mcp_resps[2]["result"]["structuredContent"]["network"]["deny_connect"],
+            true
+        );
+
+        assert_eq!(mcp_resps[3]["result"]["isError"], false);
+        assert_eq!(
+            mcp_resps[3]["result"]["structuredContent"]["sessions"][0]["session_id"],
+            "hotreload"
+        );
+        assert_eq!(
+            mcp_resps[3]["result"]["structuredContent"]["sessions"][0]["state"],
+            "DETACHED"
+        );
+
+        let get_human = run_pumice(&daemon.socket_path, &["sandbox", "get", &sb_id]).await;
+        assert!(get_human.status.success());
+        let get_human_str = String::from_utf8_lossy(&get_human.stdout);
+        assert!(
+            get_human_str.contains("Deny CONNECT:  enabled"),
+            "get_human_str={get_human_str}"
+        );
+        assert!(
+            get_human_str.contains("generativelanguage.googleapis.com:443"),
+            "get_human_str={get_human_str}"
+        );
+
+        // 7. Reattach to `hotreload` via `pumice sandbox attach`, verify the PTY session
+        //    survived all CLI & MCP hot-reloads, and exit cleanly.
+        let (master2, slave2) = open_host_pty(110, 32);
+        let mut child_attach = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&daemon.socket_path)
+            .args([
+                "sandbox",
+                "attach",
+                &sb_id,
+                "hotreload",
+                "--replay-bytes",
+                "4096",
+                "--cols",
+                "110",
+                "--rows",
+                "32",
+            ])
+            .stdin(Stdio::from(slave2.try_clone().unwrap()))
+            .stdout(Stdio::from(slave2.try_clone().unwrap()))
+            .stderr(Stdio::from(slave2))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice sandbox attach");
+
+        let replayed = read_pty_until(&master2, "LIVE_PTY_READY", Duration::from_secs(10)).await;
+        assert!(replayed.contains("LIVE_PTY_READY"), "replayed={replayed}");
+
+        write_pty_all(
+            &master2,
+            b"stty size; echo STATE'_'$HOTRELOAD_STATE; exit 0\n",
+        )
+        .await;
+        let out2 = read_pty_until(
+            &master2,
+            "STATE_alive_across_reloads",
+            Duration::from_secs(10),
+        )
+        .await;
+        assert!(
+            out2.contains("32 110"),
+            "expected 32x110 resize in out2={out2}"
+        );
+        assert!(out2.contains("STATE_alive_across_reloads"), "out2={out2}");
+
+        let attach_status = tokio::time::timeout(Duration::from_secs(10), child_attach.wait())
+            .await
+            .expect("wait exited attach")
+            .unwrap();
+        assert!(
+            attach_status.success(),
+            "attach exited with {attach_status}"
+        );
+        drop(master2);
+
+        let mut exited_ok = false;
+        for _ in 0..40 {
+            let sess_out = run_pumice(
+                &daemon.socket_path,
+                &["--json", "sandbox", "sessions", &sb_id],
+            )
+            .await;
+            assert!(sess_out.status.success());
+            let sess_json: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+            let sessions = sess_json["sessions"].as_array().unwrap();
+            if sessions.len() == 1 && sessions[0]["state"] == "EXITED" {
+                assert_eq!(sessions[0]["exit"]["exit_code"], 0);
+                exited_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(exited_ok, "session 'hotreload' never reached EXITED state");
+
+        let rm_sb = run_pumice(&daemon.socket_path, &["sandbox", "rm", &sb_id, "--force"]).await;
+        assert!(rm_sb.status.success());
+        let rm_cp = run_pumice(
+            &daemon.socket_path,
+            &["checkpoint", "rm", &ckpt_id, "--force"],
+        )
+        .await;
+        assert!(rm_cp.status.success());
+
+        // 8. Verify graceful SIGTERM teardown of `pumiced`.
+        let term_status = daemon.shutdown_gracefully().await;
+        assert!(
+            term_status.success(),
+            "pumiced did not exit cleanly on SIGTERM: {term_status}\nlogs:\n{}",
+            fs::read_to_string(&daemon.log_path).unwrap_or_default()
+        );
     }
 
     fn make_tar(entries: &[(&str, EntryType, &[u8], Option<&str>)], gzip: bool) -> Vec<u8> {
