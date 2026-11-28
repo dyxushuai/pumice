@@ -72,13 +72,22 @@ require_cmd() {
 
 abs_path_lex() {
     local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m -- "${p}"
+        return 0
+    fi
     case "${p}" in
         /*) ;;
         *) p="$(pwd)/${p}" ;;
     esac
-    if [[ "${p}" != "/" ]]; then
+    while [[ "${p}" == *"//"* ]]; do
+        p="${p//\/\//\/}"
+    done
+    while [[ "${p}" != "/" && ( "${p}" == */ || "${p}" == */. ) ]]; do
         p="${p%/}"
-    fi
+        p="${p%/.}"
+        [[ -z "${p}" ]] && p="/"
+    done
     printf '%s' "${p}"
 }
 
@@ -92,14 +101,37 @@ run_or_dry() {
     fi
 }
 
+replace_literal() {
+    local haystack="$1"
+    local needle="$2"
+    local replacement="$3"
+    local out=""
+    while [[ "${haystack}" == *"${needle}"* ]]; do
+        out+="${haystack%%"${needle}"*}${replacement}"
+        haystack="${haystack#*"${needle}"}"
+    done
+    printf '%s%s' "${out}" "${haystack}"
+}
+
+escape_systemd_value() {
+    local s="$1"
+    local bs=$'\\'
+    s="$(replace_literal "${s}" "${bs}" "${bs}${bs}")"
+    s="$(replace_literal "${s}" '"' "${bs}\"")"
+    s="$(replace_literal "${s}" '%' '%%')"
+    printf '%s' "${s}"
+}
+
 render_systemd_unit() {
     local template_path="$1"
-    local bin_dir="$2"
-    local assets_dir="$3"
+    local bin_dir
+    local assets_dir
     local line
+    bin_dir="$(escape_systemd_value "$2")"
+    assets_dir="$(escape_systemd_value "$3")"
     while IFS= read -r line || [[ -n "${line}" ]]; do
-        line="${line//__BIN_DIR__/${bin_dir}}"
-        line="${line//__ASSETS_DIR__/${assets_dir}}"
+        line="$(replace_literal "${line}" "__BIN_DIR__" "${bin_dir}")"
+        line="$(replace_literal "${line}" "__ASSETS_DIR__" "${assets_dir}")"
         printf '%s\n' "${line}"
     done < "${template_path}"
 }
@@ -221,7 +253,7 @@ done
 # 5. Install optional assets (0644).
 ASSETS_INSTALLED=0
 if [[ -n "${ASSETS_SRC}" ]]; then
-    if [[ "${ASSETS_SRC}" == "${ASSETS_DEST}" ]]; then
+    if [[ "${ASSETS_SRC}" == "${ASSETS_DEST}" ]] || { [[ -d "${ASSETS_DEST}" ]] && [[ "${ASSETS_SRC}" -ef "${ASSETS_DEST}" ]]; }; then
         log "Offline assets already present at ${ASSETS_DEST}"
         ASSETS_INSTALLED=1
     else
@@ -288,10 +320,11 @@ if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
 
         if command -v systemctl >/dev/null 2>&1; then
             if systemctl --user daemon-reload >/dev/null 2>&1; then
-                if systemctl --user enable --now pumiced.service >/dev/null 2>&1; then
+                if enable_out="$(systemctl --user enable --now pumiced.service 2>&1)"; then
                     log "Enabled and started systemd --user unit: pumiced.service"
                 else
-                    warn "systemctl --user enable --now pumiced.service failed; run manually once user session is active"
+                    warn "systemctl --user enable --now pumiced.service failed: ${enable_out}"
+                    warn "Run manually once user session is active: systemctl --user enable --now pumiced.service"
                 fi
             else
                 warn "systemd --user bus unavailable; unit written to ${SYSTEMD_UNIT_PATH}. Run:"
@@ -308,11 +341,13 @@ log "Installation $( [[ "${DRY_RUN}" -eq 1 ]] && printf 'dry-run ' )complete."
 printf '\nNext steps:\n'
 if [[ ":${PATH}:" != *":${BIN_DIR}:"* ]]; then
     printf '  1. Add binaries to PATH:\n'
+    # shellcheck disable=SC2016
     printf '     export PATH="%s:$PATH"\n' "${BIN_DIR}"
 fi
-if [[ "${ASSETS_INSTALLED}" -eq 1 && "${ASSETS_DEST}" != "${HOME}/.local/share/pumice/assets/default" ]]; then
+DEFAULT_RUNTIME_ASSETS="${PUMICE_ASSETS_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/pumice/assets/default}"
+if [[ "${ASSETS_INSTALLED}" -eq 1 && "${ASSETS_DEST}" != "${DEFAULT_RUNTIME_ASSETS}" ]]; then
     printf '  - Verify host & custom assets:\n'
-    printf '    PUMICE_ASSETS_DIR="%s" pumice doctor\n' "${ASSETS_DEST}"
+    printf '    PUMICE_ASSETS_DIR=%q pumice doctor\n' "${ASSETS_DEST}"
 else
     printf '  - Verify host, KVM, Firecracker, and assets:\n'
     printf '    pumice doctor\n'

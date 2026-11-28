@@ -27,8 +27,12 @@ VERIFY=0
 
 STAGE_PARENT=""
 VERIFY_DIR=""
+TMP_TAR=""
 
 cleanup() {
+    if [[ -n "${TMP_TAR}" && -f "${TMP_TAR}" ]]; then
+        rm -f "${TMP_TAR}"
+    fi
     if [[ -n "${STAGE_PARENT}" && -d "${STAGE_PARENT}" ]]; then
         rm -rf "${STAGE_PARENT}"
     fi
@@ -136,7 +140,7 @@ find_musl_bin() {
         "${TARGET_BASE}/${MUSL_TARGET}/release/${name}"
         "${REPO_ROOT}/target/${MUSL_TARGET}/release/${name}"
     )
-    if [[ "${name}" == "pumice-agent" && -n "${PUMICE_AGENT_BIN:-}" ]]; then
+    if [[ "${name}" == "pumice-agent" && "${SKIP_BUILD}" -eq 1 && -n "${PUMICE_AGENT_BIN:-}" ]]; then
         candidates=("${PUMICE_AGENT_BIN}" "${candidates[@]}")
     fi
     for candidate in "${candidates[@]}"; do
@@ -219,7 +223,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-if [[ -z "${VERSION}" || "${VERSION}" == *"/"* || "${VERSION}" == *".."* || "${VERSION}" =~ [[:space:]] ]]; then
+if [[ ! "${VERSION}" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]*$ || "${VERSION}" == *".."* ]]; then
     die "Invalid --version value: '${VERSION}'"
 fi
 
@@ -288,7 +292,7 @@ else
 fi
 
 # 2. Locate and verify built binaries.
-FIRECRACKER_BIN="$(find_musl_bin firecracker 0)" || die "Could not locate release ${MUSL_TARGET} firecracker binary (run without --skip-build)"
+FIRECRACKER_BIN="$(find_musl_bin firecracker 1)" || die "Could not locate static musl release ${MUSL_TARGET} firecracker binary (run without --skip-build)"
 AGENT_BIN="$(find_musl_bin pumice-agent 1)" || die "Could not locate static musl release pumice-agent binary for ${TARGET_ARCH} (run without --skip-build)"
 PUMICED_BIN="$(find_release_bin pumiced)" || die "Could not locate release pumiced binary for ${TARGET_ARCH}"
 PUMICE_BIN="$(find_release_bin pumice)" || die "Could not locate release pumice binary for ${TARGET_ARCH}"
@@ -317,12 +321,20 @@ install -m 0755 "${INSTALLER_SRC}" "${BUNDLE_DIR}/install.sh"
 install -m 0644 "${LICENSE_SRC}" "${BUNDLE_DIR}/LICENSE"
 install -m 0644 "${PUMICE_DOC_SRC}" "${BUNDLE_DIR}/PUMICE.md"
 
+if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+    TAR_MTIME="${SOURCE_DATE_EPOCH}"
+elif command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+    TAR_MTIME="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || printf '0')"
+else
+    TAR_MTIME="0"
+fi
+
 # 4. Build Python SDK wheel + sdist unless --skip-python.
 if [[ "${SKIP_PYTHON}" -eq 0 ]]; then
     require_cmd uv
     install -d -m 0755 "${BUNDLE_DIR}/python"
     log "Building pumice-py wheel + sdist via uv build..."
-    uv build --no-create-gitignore --out-dir "${BUNDLE_DIR}/python" "${REPO_ROOT}/sdk/python"
+    SOURCE_DATE_EPOCH="${TAR_MTIME}" uv build --no-create-gitignore --out-dir "${BUNDLE_DIR}/python" "${REPO_ROOT}/sdk/python"
 else
     log "Skipping Python SDK build (--skip-python)"
 fi
@@ -355,14 +367,6 @@ OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 TARBALL_PATH="${OUTPUT_DIR}/${BUNDLE_NAME}.tar.gz"
 TARBALL_SHA_PATH="${TARBALL_PATH}.sha256"
 
-if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
-    TAR_MTIME="${SOURCE_DATE_EPOCH}"
-elif command -v git >/dev/null 2>&1 && git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
-    TAR_MTIME="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || printf '0')"
-else
-    TAR_MTIME="0"
-fi
-
 log "Creating deterministic archive: ${TARBALL_PATH}..."
 TMP_TAR="${TARBALL_PATH}.tmp.$$"
 tar -C "${STAGE_PARENT}" \
@@ -371,9 +375,10 @@ tar -C "${STAGE_PARENT}" \
     --owner=0 \
     --group=0 \
     --numeric-owner \
-    -cf - "${BUNDLE_NAME}" \
+    -cf - -- "${BUNDLE_NAME}" \
     | gzip -n > "${TMP_TAR}"
 mv "${TMP_TAR}" "${TARBALL_PATH}"
+TMP_TAR=""
 
 (
     cd "${OUTPUT_DIR}"
@@ -425,6 +430,7 @@ if [[ "${VERIFY}" -eq 1 ]]; then
     fi
 
     # Verify packaged binaries.
+    verify_static_elf "${EXTRACTED_BUNDLE}/bin/firecracker" || die "Packaged firecracker is not a static ELF"
     verify_static_elf "${EXTRACTED_BUNDLE}/bin/pumice-agent" || die "Packaged pumice-agent is not a static ELF"
     if [[ "${TARGET_ARCH}" == "${HOST_ARCH}" ]]; then
         "${EXTRACTED_BUNDLE}/bin/firecracker" --version >/dev/null

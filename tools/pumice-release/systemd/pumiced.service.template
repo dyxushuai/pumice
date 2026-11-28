@@ -5,7 +5,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=__BIN_DIR__/pumiced --assets-dir __ASSETS_DIR__ --firecracker-bin __BIN_DIR__/firecracker
+ExecStart="__BIN_DIR__/pumiced" --assets-dir "__ASSETS_DIR__" --firecracker-bin "__BIN_DIR__/firecracker"
 Restart=on-failure
 RestartSec=2s
 
