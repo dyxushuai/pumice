@@ -142,6 +142,46 @@ class SandboxServiceStub:
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.SerializeToString,
                 response_deserializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.FromString,
                 _registered_method=True)
+        self.RunInteractive = channel.stream_stream(
+                '/pumice.v1.SandboxService/RunInteractive',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.FromString,
+                _registered_method=True)
+        self.CreateDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/CreateDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.CreateDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.CreateDiskResponse.FromString,
+                _registered_method=True)
+        self.GetDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/GetDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.GetDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.GetDiskResponse.FromString,
+                _registered_method=True)
+        self.ListDisks = channel.unary_unary(
+                '/pumice.v1.SandboxService/ListDisks',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ListDisksRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListDisksResponse.FromString,
+                _registered_method=True)
+        self.DeleteDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/DeleteDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteDiskResponse.FromString,
+                _registered_method=True)
+        self.SnapshotDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/SnapshotDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskResponse.FromString,
+                _registered_method=True)
+        self.CloneDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/CloneDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.CloneDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.CloneDiskResponse.FromString,
+                _registered_method=True)
+        self.RollbackDisk = channel.unary_unary(
+                '/pumice.v1.SandboxService/RollbackDisk',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
+                _registered_method=True)
 
 
 class SandboxServiceServicer:
@@ -297,6 +337,62 @@ class SandboxServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def RunInteractive(self, request_iterator, context):
+        """Execute an interactive command inside a sandbox (with optional PTY resize and stdin stream).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateDisk(self, request, context):
+        """Create a sparse CoW persistent workspace disk (`pumice-disk`).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetDisk(self, request, context):
+        """Inspect a persistent disk and its snapshots.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListDisks(self, request, context):
+        """List all managed persistent disks.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteDisk(self, request, context):
+        """Delete an unattached persistent disk and all of its snapshots.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SnapshotDisk(self, request, context):
+        """Capture a CoW snapshot (FICLONE reflink or sparse-copy fallback) of a persistent disk.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CloneDisk(self, request, context):
+        """Clone a persistent disk (optionally from a named snapshot) into a new persistent disk.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RollbackDisk(self, request, context):
+        """Roll back a persistent disk in place to one of its snapshots.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SandboxServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -404,6 +500,46 @@ def add_SandboxServiceServicer_to_server(servicer, server):
                     servicer.MergeBackWorkspace,
                     request_deserializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.FromString,
                     response_serializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.SerializeToString,
+            ),
+            'RunInteractive': grpc.stream_stream_rpc_method_handler(
+                    servicer.RunInteractive,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.SerializeToString,
+            ),
+            'CreateDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.CreateDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.CreateDiskResponse.SerializeToString,
+            ),
+            'GetDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.GetDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.GetDiskResponse.SerializeToString,
+            ),
+            'ListDisks': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListDisks,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListDisksRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ListDisksResponse.SerializeToString,
+            ),
+            'DeleteDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteDiskResponse.SerializeToString,
+            ),
+            'SnapshotDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.SnapshotDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskResponse.SerializeToString,
+            ),
+            'CloneDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.CloneDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.CloneDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.CloneDiskResponse.SerializeToString,
+            ),
+            'RollbackDisk': grpc.unary_unary_rpc_method_handler(
+                    servicer.RollbackDisk,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -976,6 +1112,222 @@ class SandboxService:
             '/pumice.v1.SandboxService/MergeBackWorkspace',
             pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.SerializeToString,
             pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RunInteractive(request_iterator,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.stream_stream(
+            request_iterator,
+            target,
+            '/pumice.v1.SandboxService/RunInteractive',
+            pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/CreateDisk',
+            pumice_dot_v1_dot_sandbox__pb2.CreateDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.CreateDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/GetDisk',
+            pumice_dot_v1_dot_sandbox__pb2.GetDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.GetDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListDisks(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ListDisks',
+            pumice_dot_v1_dot_sandbox__pb2.ListDisksRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ListDisksResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/DeleteDisk',
+            pumice_dot_v1_dot_sandbox__pb2.DeleteDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.DeleteDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SnapshotDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/SnapshotDisk',
+            pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.SnapshotDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CloneDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/CloneDisk',
+            pumice_dot_v1_dot_sandbox__pb2.CloneDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.CloneDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RollbackDisk(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/RollbackDisk',
+            pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
             options,
             channel_credentials,
             insecure,

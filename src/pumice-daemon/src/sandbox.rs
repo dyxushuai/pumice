@@ -101,6 +101,7 @@ impl SandboxEntry {
             last_rollback_us: self.last_rollback_us,
             network: self.network_info.clone(),
             workspace: self.workspace_info.clone(),
+            ..Default::default()
         }
     }
 
@@ -992,6 +993,7 @@ mod tests {
                 ..Default::default()
             }],
             deny_connect: false,
+            ..Default::default()
         };
         let spec = mgr.proxies().validate_config(&net_cfg, None).unwrap().unwrap();
         let reg = mgr.proxies().register("sb-sec", spec).await.unwrap();

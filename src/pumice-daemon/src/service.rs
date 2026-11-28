@@ -6,20 +6,24 @@ use std::sync::Arc;
 
 use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
-    CapabilityFlags, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader, CopyFromSandboxRequest,
-    CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest, CopyToSandboxResponse,
-    CreateCheckpointRequest, CreateCheckpointResponse, CreateSandboxRequest, CreateSandboxResponse,
-    DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
-    DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse, ForkWorkspaceBranchRequest,
-    ForkWorkspaceBranchResponse, GetCapabilitiesRequest, GetCapabilitiesResponse,
+    CapabilityFlags, CloneDiskRequest, CloneDiskResponse, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader,
+    CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
+    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest,
+    CreateCheckpointResponse, CreateDiskRequest, CreateDiskResponse, CreateSandboxRequest,
+    CreateSandboxResponse, DeleteDiskRequest, DeleteDiskResponse, DeleteWorkspaceBranchRequest,
+    DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
+    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
+    GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
     GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse,
-    ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
-    ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
-    RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse,
+    ListDisksRequest, ListDisksResponse, ListSandboxesRequest, ListSandboxesResponse,
+    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
+    MergeBackWorkspaceResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
+    RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse,
     RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
-    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
-    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
-    SyncWorkspaceToSandboxResponse, copy_from_sandbox_response, copy_to_sandbox_request,
+    RunInteractiveRequest, SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest,
+    SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
+    copy_to_sandbox_request,
 };
 use pumice_proto::wire::{CopyFormat as WireCopyFormat, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -54,6 +58,7 @@ type BoxStream<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send + 'stati
 impl SandboxService for SandboxServiceImpl {
     type RunCommandStream = BoxStream<RunCommandEvent>;
     type CopyFromSandboxStream = BoxStream<CopyFromSandboxResponse>;
+    type RunInteractiveStream = BoxStream<RunCommandEvent>;
 
     async fn get_capabilities(
         &self,
@@ -562,6 +567,62 @@ impl SandboxService for SandboxServiceImpl {
             .await
             .map_err(map_sandbox_error)?;
         Ok(Response::new(resp))
+    }
+
+    async fn run_interactive(
+        &self,
+        _request: Request<Streaming<RunInteractiveRequest>>,
+    ) -> Result<Response<Self::RunInteractiveStream>, Status> {
+        Err(Status::unimplemented("RunInteractive is not wired yet"))
+    }
+
+    async fn create_disk(
+        &self,
+        _request: Request<CreateDiskRequest>,
+    ) -> Result<Response<CreateDiskResponse>, Status> {
+        Err(Status::unimplemented("CreateDisk is not wired yet"))
+    }
+
+    async fn get_disk(
+        &self,
+        _request: Request<GetDiskRequest>,
+    ) -> Result<Response<GetDiskResponse>, Status> {
+        Err(Status::unimplemented("GetDisk is not wired yet"))
+    }
+
+    async fn list_disks(
+        &self,
+        _request: Request<ListDisksRequest>,
+    ) -> Result<Response<ListDisksResponse>, Status> {
+        Err(Status::unimplemented("ListDisks is not wired yet"))
+    }
+
+    async fn delete_disk(
+        &self,
+        _request: Request<DeleteDiskRequest>,
+    ) -> Result<Response<DeleteDiskResponse>, Status> {
+        Err(Status::unimplemented("DeleteDisk is not wired yet"))
+    }
+
+    async fn snapshot_disk(
+        &self,
+        _request: Request<SnapshotDiskRequest>,
+    ) -> Result<Response<SnapshotDiskResponse>, Status> {
+        Err(Status::unimplemented("SnapshotDisk is not wired yet"))
+    }
+
+    async fn clone_disk(
+        &self,
+        _request: Request<CloneDiskRequest>,
+    ) -> Result<Response<CloneDiskResponse>, Status> {
+        Err(Status::unimplemented("CloneDisk is not wired yet"))
+    }
+
+    async fn rollback_disk(
+        &self,
+        _request: Request<RollbackDiskRequest>,
+    ) -> Result<Response<RollbackDiskResponse>, Status> {
+        Err(Status::unimplemented("RollbackDisk is not wired yet"))
     }
 }
 

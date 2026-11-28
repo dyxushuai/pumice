@@ -316,6 +316,7 @@ async fn grpc_network_proxy_validation_guest_env_secret_injection_and_revocation
             ..Default::default()
         }],
         deny_connect: false,
+        ..Default::default()
     };
     let spec = mgr
         .proxies()
@@ -1355,6 +1356,7 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
             ..Default::default()
         }],
         deny_connect: false,
+        ..Default::default()
     };
 
     // 1. Boot real microVM with NetworkConfig (default-deny + secret placeholder) +

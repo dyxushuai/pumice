@@ -498,6 +498,7 @@ pub async fn dispatch_tool_call(
                     boot_timeout_ms: opt_u64(&args, "boot_timeout_ms")?.unwrap_or(0),
                     network,
                     workspace,
+                    ..Default::default()
                 })
                 .await
                 .context("CreateSandbox RPC failed")?
@@ -653,6 +654,7 @@ pub async fn dispatch_tool_call(
                     prewarm_hot_pages: prewarm,
                     network,
                     workspace,
+                    ..Default::default()
                 })
                 .await
                 .context("ForkSandbox RPC failed")?
@@ -1020,6 +1022,7 @@ fn parse_network_config(
         allowed_hosts,
         secrets,
         deny_connect,
+        ..Default::default()
     }))
 }
 

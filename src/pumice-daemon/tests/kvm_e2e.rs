@@ -124,6 +124,7 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
             boot_timeout_ms: 15_000,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -179,6 +180,7 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -356,6 +358,7 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -398,6 +401,7 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -457,6 +461,7 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .unwrap()

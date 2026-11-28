@@ -421,6 +421,7 @@ async fn run_suite(
             boot_timeout_ms: 15_000,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await?
         .into_inner();

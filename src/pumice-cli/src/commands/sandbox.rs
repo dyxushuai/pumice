@@ -118,6 +118,7 @@ impl SandboxExtensionArgs {
             allowed_hosts: self.allow_hosts.clone(),
             secrets,
             deny_connect: self.deny_connect,
+            ..Default::default()
         }))
     }
 
@@ -332,6 +333,7 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             boot_timeout_ms: args.boot_timeout_ms.unwrap_or(0),
             network,
             workspace,
+            ..Default::default()
         })
         .await
         .context("CreateSandbox RPC failed")?
@@ -597,6 +599,7 @@ pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> 
             prewarm_hot_pages: args.prewarm_hot_pages,
             network,
             workspace,
+            ..Default::default()
         })
         .await
         .context("ForkSandbox RPC failed")?

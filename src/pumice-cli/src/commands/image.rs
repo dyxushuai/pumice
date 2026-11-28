@@ -214,6 +214,7 @@ async fn warm_capture_baseline(
             boot_timeout_ms: 0,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await
         .context("failed to boot imported image for --warm C0 capture")?

@@ -395,6 +395,7 @@ impl ProxyManager {
             secret_names: spec.secret_names,
             secret_placeholders: secret_placeholders.into_iter().collect(),
             deny_connect: spec.deny_connect,
+            ..Default::default()
         };
 
         let insert_res = {
@@ -701,6 +702,7 @@ mod tests {
                 ..Default::default()
             }],
             deny_connect: false,
+            ..Default::default()
         };
 
         let spec = mgr.validate_config(&cfg, None).unwrap().unwrap();

@@ -68,6 +68,30 @@ service SandboxService {
 
   // Drift-checked merge-back from a CAS workspace branch to a host directory or Git repo.
   rpc MergeBackWorkspace(MergeBackWorkspaceRequest) returns (MergeBackWorkspaceResponse);
+
+  // Execute an interactive command inside a sandbox (with optional PTY resize and stdin stream).
+  rpc RunInteractive(stream RunInteractiveRequest) returns (stream RunCommandEvent);
+
+  // Create a sparse CoW persistent workspace disk (`pumice-disk`).
+  rpc CreateDisk(CreateDiskRequest) returns (CreateDiskResponse);
+
+  // Inspect a persistent disk and its snapshots.
+  rpc GetDisk(GetDiskRequest) returns (GetDiskResponse);
+
+  // List all managed persistent disks.
+  rpc ListDisks(ListDisksRequest) returns (ListDisksResponse);
+
+  // Delete an unattached persistent disk and all of its snapshots.
+  rpc DeleteDisk(DeleteDiskRequest) returns (DeleteDiskResponse);
+
+  // Capture a CoW snapshot (FICLONE reflink or sparse-copy fallback) of a persistent disk.
+  rpc SnapshotDisk(SnapshotDiskRequest) returns (SnapshotDiskResponse);
+
+  // Clone a persistent disk (optionally from a named snapshot) into a new persistent disk.
+  rpc CloneDisk(CloneDiskRequest) returns (CloneDiskResponse);
+
+  // Roll back a persistent disk in place to one of its snapshots.
+  rpc RollbackDisk(RollbackDiskRequest) returns (RollbackDiskResponse);
 }
 
 enum SandboxState {
@@ -112,12 +136,23 @@ message SecretPlaceholderConfig {
   reserved 10 to 19;
 }
 
+enum ProxyUpstreamTlsMode {
+  PROXY_UPSTREAM_TLS_MODE_UNSPECIFIED = 0;
+  PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED = 1;
+  PROXY_UPSTREAM_TLS_MODE_MATCHED_HOSTS = 2;
+}
+
 // Host-side default-deny egress proxy and secret placeholder configuration (ADR-0001).
 message NetworkConfig {
   bool enabled = 1;
   repeated string allowed_hosts = 2;
   repeated SecretPlaceholderConfig secrets = 3;
   bool deny_connect = 4;
+  ProxyUpstreamTlsMode upstream_tls_mode = 5;
+  repeated string upstream_tls_hosts = 6;
+  bool enable_mitm = 7;
+  repeated string mitm_hosts = 8;
+  string mitm_ca_guest_path = 9;
   reserved 10 to 29;
 }
 
@@ -131,6 +166,14 @@ message WorkspaceConfig {
   reserved 10 to 29;
 }
 
+// Persistent CoW virtio-blk disk attachment configuration (`pumice-disk`).
+message PersistentDiskConfig {
+  string disk_id = 1;
+  string mount_path = 2;
+  bool read_only = 3;
+  reserved 10 to 19;
+}
+
 // Effective per-sandbox proxy endpoint and guest-safe placeholder metadata.
 // Contains ONLY opaque placeholder tokens, never real host credentials.
 message SandboxNetworkInfo {
@@ -140,7 +183,12 @@ message SandboxNetworkInfo {
   repeated string secret_names = 4;
   map<string, string> secret_placeholders = 5;
   bool deny_connect = 6;
+  ProxyUpstreamTlsMode upstream_tls_mode = 7;
+  bool mitm_enabled = 8;
+  string mitm_ca_cert_pem = 9;
   reserved 10 to 19;
+  string mitm_ca_guest_path = 20;
+  repeated string mitm_hosts = 21;
 }
 
 // Effective per-sandbox host-side CAS workspace sync metadata.
@@ -151,6 +199,15 @@ message SandboxWorkspaceInfo {
   string head_commit = 4;
   string tree_id = 5;
   string host_repo_path = 6;
+  reserved 10 to 19;
+}
+
+// Effective per-sandbox attached persistent CoW disk metadata.
+message SandboxDiskInfo {
+  string disk_id = 1;
+  string mount_path = 2;
+  bool read_only = 3;
+  string device_path = 4;
   reserved 10 to 19;
 }
 
@@ -180,6 +237,7 @@ message SandboxInfo {
   uint64 last_rollback_us = 14;
   SandboxNetworkInfo network = 15;
   SandboxWorkspaceInfo workspace = 16;
+  SandboxDiskInfo disk = 17;
   reserved 20 to 39;
 }
 
@@ -246,6 +304,7 @@ message CreateSandboxRequest {
   NetworkConfig network = 20;
   WorkspaceConfig workspace = 21;
   reserved 22 to 39;
+  PersistentDiskConfig disk = 40;
 }
 
 message CreateSandboxResponse {
@@ -291,6 +350,20 @@ message RunCommandRequest {
   reserved 10 to 19;
   PtyConfig pty = 20;
   reserved 21 to 39;
+}
+
+message PtyResizeRequest {
+  uint32 cols = 1;
+  uint32 rows = 2;
+}
+
+message RunInteractiveRequest {
+  oneof input {
+    RunCommandRequest start = 1;
+    bytes stdin = 2;
+    bool stdin_eof = 3;
+    PtyResizeRequest resize = 4;
+  }
 }
 
 message CommandExit {
@@ -413,6 +486,7 @@ message ForkSandboxRequest {
   NetworkConfig network = 20;
   WorkspaceConfig workspace = 21;
   reserved 22 to 39;
+  PersistentDiskConfig disk = 40;
 }
 
 message ForkSandboxResponse {
@@ -637,4 +711,98 @@ message MergeBackWorkspaceResponse {
   string git_branch = 9;
   string git_commit_oid = 10;
   reserved 11 to 19;
+}
+
+// --- Persistent CoW Workspace Disk RPC Messages (`pumice-disk`) ---
+
+enum DiskCloneMethod {
+  DISK_CLONE_METHOD_UNSPECIFIED = 0;
+  DISK_CLONE_METHOD_REFLINK = 1;
+  DISK_CLONE_METHOD_SPARSE_COPY = 2;
+}
+
+message DiskInfo {
+  string id = 1;
+  uint64 logical_bytes = 2;
+  uint64 allocated_bytes = 3;
+  uint64 created_at_unix_ms = 4;
+  string label = 5;
+  string attached_sandbox_id = 6;
+  repeated string snapshots = 7;
+  reserved 10 to 19;
+}
+
+message CreateDiskRequest {
+  string id = 1;
+  uint64 size_bytes = 2;
+  string label = 3;
+  reserved 10 to 19;
+}
+
+message CreateDiskResponse {
+  DiskInfo disk = 1;
+}
+
+message GetDiskRequest {
+  string disk_id = 1;
+}
+
+message GetDiskResponse {
+  DiskInfo disk = 1;
+}
+
+message ListDisksRequest {
+  reserved 1 to 9;
+}
+
+message ListDisksResponse {
+  repeated DiskInfo disks = 1;
+}
+
+message DeleteDiskRequest {
+  string disk_id = 1;
+}
+
+message DeleteDiskResponse {
+  string disk_id = 1;
+}
+
+message SnapshotDiskRequest {
+  string disk_id = 1;
+  string snapshot_id = 2;
+  reserved 10 to 19;
+}
+
+message SnapshotDiskResponse {
+  string disk_id = 1;
+  string snapshot_id = 2;
+  DiskCloneMethod clone_method = 3;
+  uint64 logical_bytes = 4;
+  uint64 allocated_bytes = 5;
+  reserved 10 to 19;
+}
+
+message CloneDiskRequest {
+  string source_disk_id = 1;
+  string source_snapshot_id = 2;
+  string new_disk_id = 3;
+  reserved 10 to 19;
+}
+
+message CloneDiskResponse {
+  DiskInfo disk = 1;
+  DiskCloneMethod clone_method = 2;
+  reserved 10 to 19;
+}
+
+message RollbackDiskRequest {
+  string disk_id = 1;
+  string snapshot_id = 2;
+  reserved 10 to 19;
+}
+
+message RollbackDiskResponse {
+  DiskInfo disk = 1;
+  DiskCloneMethod clone_method = 2;
+  reserved 10 to 19;
 }

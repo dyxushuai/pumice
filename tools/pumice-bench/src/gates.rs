@@ -381,6 +381,7 @@ pub(crate) async fn run_gate1_control_plane(
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await?
         .into_inner()
@@ -448,6 +449,7 @@ pub(crate) async fn run_gate2_warm_fork(
                 prewarm_hot_pages: false,
                 network: None,
                 workspace: None,
+                ..Default::default()
             })
             .await?
             .into_inner();
@@ -499,6 +501,7 @@ pub(crate) async fn run_gate3_rollback(
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await?
         .into_inner()
@@ -652,6 +655,7 @@ pub(crate) async fn run_gate4_idle_cpu(
             prewarm_hot_pages: false,
             network: None,
             workspace: None,
+            ..Default::default()
         })
         .await?
         .into_inner()
@@ -744,6 +748,7 @@ pub(crate) async fn run_gate5_concurrent_siblings(
                     prewarm_hot_pages: false,
                     network: None,
                     workspace: None,
+                    ..Default::default()
                 })
                 .await?
                 .into_inner()

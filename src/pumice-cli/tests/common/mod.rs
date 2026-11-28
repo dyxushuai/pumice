@@ -11,20 +11,23 @@ use std::time::Duration;
 
 use pumice_proto::v1::sandbox_service_server::{SandboxService, SandboxServiceServer};
 use pumice_proto::v1::{
-    CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus, CopyFormat,
-    CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
-    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse,
-    CreateSandboxRequest, CreateSandboxResponse, DeleteWorkspaceBranchRequest,
-    DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
-    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
-    GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
-    ListCheckpointsRequest, ListCheckpointsResponse, ListSandboxesRequest, ListSandboxesResponse,
-    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
-    MergeBackWorkspaceResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
-    RemoveSandboxRequest, RemoveSandboxResponse, RollbackSandboxRequest, RollbackSandboxResponse,
-    RunCommandEvent, RunCommandRequest, SandboxInfo, SandboxNetworkInfo, SandboxState,
-    SandboxWorkspaceInfo, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
-    SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    CapabilityFlags, CheckpointInfo, CloneDiskRequest, CloneDiskResponse, CommandExit,
+    CommandExitStatus, CopyFormat, CopyFromSandboxHeader, CopyFromSandboxRequest,
+    CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest, CopyToSandboxResponse,
+    CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest, CreateDiskResponse,
+    CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest, DeleteDiskResponse,
+    DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
+    DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse, ForkWorkspaceBranchRequest,
+    ForkWorkspaceBranchResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest,
+    GetDiskResponse, GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest,
+    ListCheckpointsResponse, ListDisksRequest, ListDisksResponse, ListSandboxesRequest,
+    ListSandboxesResponse, ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse,
+    MergeBackWorkspaceRequest, MergeBackWorkspaceResponse, RemoveCheckpointRequest,
+    RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest,
+    RollbackDiskResponse, RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent,
+    RunCommandRequest, RunInteractiveRequest, SandboxInfo, SandboxNetworkInfo, SandboxState,
+    SandboxWorkspaceInfo, SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest,
+    SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
     SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
     copy_to_sandbox_request, run_command_event,
 };
@@ -169,6 +172,7 @@ type CopyFromStream =
 impl SandboxService for MockSandboxService {
     type RunCommandStream = RunStream;
     type CopyFromSandboxStream = CopyFromStream;
+    type RunInteractiveStream = RunStream;
 
     async fn get_capabilities(
         &self,
@@ -251,6 +255,7 @@ impl SandboxService for MockSandboxService {
                         })
                         .collect(),
                     deny_connect: n.deny_connect,
+                    ..Default::default()
                 })
             }),
             workspace: req.workspace.and_then(|w| {
@@ -278,6 +283,7 @@ impl SandboxService for MockSandboxService {
                     }
                 })
             }),
+            ..Default::default()
         };
         db.sandboxes.insert(
             id,
@@ -999,6 +1005,7 @@ impl SandboxService for MockSandboxService {
                         })
                         .collect(),
                     deny_connect: n.deny_connect,
+                    ..Default::default()
                 })
             }),
             workspace: req.workspace.and_then(|w| {
@@ -1026,6 +1033,7 @@ impl SandboxService for MockSandboxService {
                     }
                 })
             }),
+            ..Default::default()
         };
         db.sandboxes.insert(
             id,
@@ -1150,5 +1158,61 @@ impl SandboxService for MockSandboxService {
         Err(Status::unimplemented(
             "mock server does not emulate CAS store",
         ))
+    }
+
+    async fn run_interactive(
+        &self,
+        _request: Request<tonic::Streaming<RunInteractiveRequest>>,
+    ) -> Result<Response<Self::RunInteractiveStream>, Status> {
+        Err(Status::unimplemented("mock server does not emulate PTY"))
+    }
+
+    async fn create_disk(
+        &self,
+        _request: Request<CreateDiskRequest>,
+    ) -> Result<Response<CreateDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn get_disk(
+        &self,
+        _request: Request<GetDiskRequest>,
+    ) -> Result<Response<GetDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn list_disks(
+        &self,
+        _request: Request<ListDisksRequest>,
+    ) -> Result<Response<ListDisksResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn delete_disk(
+        &self,
+        _request: Request<DeleteDiskRequest>,
+    ) -> Result<Response<DeleteDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn snapshot_disk(
+        &self,
+        _request: Request<SnapshotDiskRequest>,
+    ) -> Result<Response<SnapshotDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn clone_disk(
+        &self,
+        _request: Request<CloneDiskRequest>,
+    ) -> Result<Response<CloneDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
+    }
+
+    async fn rollback_disk(
+        &self,
+        _request: Request<RollbackDiskRequest>,
+    ) -> Result<Response<RollbackDiskResponse>, Status> {
+        Err(Status::unimplemented("mock server does not emulate disks"))
     }
 }
