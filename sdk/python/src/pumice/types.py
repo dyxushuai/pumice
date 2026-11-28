@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -28,6 +29,210 @@ class CommandExitStatus(IntEnum):
     CANCELLED = pb.COMMAND_EXIT_STATUS_CANCELLED
     TIMED_OUT = pb.COMMAND_EXIT_STATUS_TIMED_OUT
     SPAWN_ERROR = pb.COMMAND_EXIT_STATUS_SPAWN_ERROR
+
+
+class WorkspaceDiffKind(IntEnum):
+    UNSPECIFIED = pb.WORKSPACE_DIFF_KIND_UNSPECIFIED
+    ADDED = pb.WORKSPACE_DIFF_KIND_ADDED
+    DELETED = pb.WORKSPACE_DIFF_KIND_DELETED
+    MODIFIED = pb.WORKSPACE_DIFF_KIND_MODIFIED
+
+
+class WorkspaceDriftPolicy(IntEnum):
+    UNSPECIFIED = pb.WORKSPACE_DRIFT_POLICY_UNSPECIFIED
+    FAIL_ON_CONFLICT = pb.WORKSPACE_DRIFT_POLICY_FAIL_ON_CONFLICT
+    FAIL_ON_ANY_DRIFT = pb.WORKSPACE_DRIFT_POLICY_FAIL_ON_ANY_DRIFT
+    FORCE_OVERWRITE = pb.WORKSPACE_DRIFT_POLICY_FORCE_OVERWRITE
+
+
+class WorkspaceGitMergeMode(IntEnum):
+    UNSPECIFIED = pb.WORKSPACE_GIT_MERGE_MODE_UNSPECIFIED
+    NONE = pb.WORKSPACE_GIT_MERGE_MODE_NONE
+    WORKING_TREE = pb.WORKSPACE_GIT_MERGE_MODE_WORKING_TREE
+    NEW_BRANCH = pb.WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH
+
+
+_RESERVED_PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"})
+
+
+@dataclass(frozen=True, slots=True)
+class SecretPlaceholderConfig:
+    """Host-side zero-trust secret placeholder declaration (ADR-0001).
+
+    Real credentials are loaded strictly on the host from `host_env_var` or `host_file_path`
+    and never enter guest RAM, guest env, snapshots, or gRPC payloads.
+    """
+
+    name: str
+    allowed_hosts: Sequence[str] = ()
+    host_env_var: str = ""
+    host_file_path: str = ""
+    placeholder: str = ""
+    inject_query: bool = False
+    inject_body: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("SecretPlaceholderConfig.name must not be empty")
+        if self.name.upper() in _RESERVED_PROXY_ENV_NAMES:
+            raise ValueError(
+                f"SecretPlaceholderConfig.name {self.name!r} conflicts with reserved proxy env var"
+            )
+        if not self.allowed_hosts:
+            raise ValueError(
+                f"SecretPlaceholderConfig {self.name!r} must declare at least one allowed_hosts entry"
+            )
+        has_env = bool(self.host_env_var)
+        has_file = bool(self.host_file_path)
+        if has_env == has_file:
+            raise ValueError(
+                f"SecretPlaceholderConfig {self.name!r} must specify exactly one of "
+                "host_env_var or host_file_path"
+            )
+
+    def to_proto(self) -> pb.SecretPlaceholderConfig:
+        resolved_file = os.path.abspath(self.host_file_path) if self.host_file_path else ""
+        return pb.SecretPlaceholderConfig(
+            name=self.name,
+            allowed_hosts=list(self.allowed_hosts),
+            host_env_var=self.host_env_var,
+            host_file_path=resolved_file,
+            placeholder=self.placeholder,
+            inject_query=self.inject_query,
+            inject_body=self.inject_body,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class NetworkConfig:
+    """Host-side default-deny egress proxy and secret placeholder configuration (ADR-0001)."""
+
+    enabled: bool = True
+    allowed_hosts: Sequence[str] = ()
+    secrets: Sequence[SecretPlaceholderConfig] = ()
+    deny_connect: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.enabled and (self.allowed_hosts or self.secrets or self.deny_connect):
+            raise ValueError(
+                "NetworkConfig.enabled must be True when allowed_hosts, secrets, or deny_connect are set"
+            )
+        seen: set[str] = set()
+        for secret in self.secrets:
+            if secret.name in seen:
+                raise ValueError(f"duplicate secret placeholder name {secret.name!r}")
+            seen.add(secret.name)
+
+    def to_proto(self) -> pb.NetworkConfig:
+        return pb.NetworkConfig(
+            enabled=self.enabled,
+            allowed_hosts=list(self.allowed_hosts),
+            secrets=[secret.to_proto() for secret in self.secrets],
+            deny_connect=self.deny_connect,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceConfig:
+    """Host-side CAS workspace attachment configuration (ADR-0003)."""
+
+    host_repo_path: str = ""
+    mount_path: str = ""
+    read_only_anchor: bool = False
+    branch: str = ""
+    git_repo: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.branch and not self.host_repo_path:
+            raise ValueError("WorkspaceConfig requires at least one of branch or host_repo_path")
+
+    def to_proto(self) -> pb.WorkspaceConfig:
+        resolved_repo = os.path.abspath(self.host_repo_path) if self.host_repo_path else ""
+        return pb.WorkspaceConfig(
+            host_repo_path=resolved_repo,
+            mount_path=self.mount_path,
+            read_only_anchor=self.read_only_anchor,
+            branch=self.branch,
+            git_repo=self.git_repo,
+        )
+
+
+def resolve_network_config(
+    network: NetworkConfig | None,
+    secret_placeholders: Sequence[SecretPlaceholderConfig] | None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> pb.NetworkConfig | None:
+    """Merge `network` and `secret_placeholders`, validating zero-trust env separation."""
+    extra_secrets = tuple(secret_placeholders) if secret_placeholders else ()
+    if network is None and not extra_secrets:
+        return None
+    if network is None:
+        effective = NetworkConfig(enabled=True, secrets=extra_secrets)
+    elif extra_secrets:
+        if not network.enabled:
+            raise ValueError(
+                "NetworkConfig.enabled must be True when secret_placeholders are provided"
+            )
+        effective = NetworkConfig(
+            enabled=network.enabled,
+            allowed_hosts=network.allowed_hosts,
+            secrets=(*network.secrets, *extra_secrets),
+            deny_connect=network.deny_connect,
+        )
+    else:
+        effective = network
+
+    if env:
+        for secret in effective.secrets:
+            if secret.name in env:
+                raise ValueError(
+                    f"env var {secret.name!r} conflicts with declared secret placeholder; "
+                    "remove it from sandbox env so real credentials never enter the guest"
+                )
+    return effective.to_proto()
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxNetworkInfo:
+    enabled: bool
+    proxy_url: str = ""
+    allowed_hosts: tuple[str, ...] = ()
+    secret_names: tuple[str, ...] = ()
+    secret_placeholders: dict[str, str] = field(default_factory=dict)
+    deny_connect: bool = False
+
+    @classmethod
+    def from_proto(cls, msg: pb.SandboxNetworkInfo) -> SandboxNetworkInfo:
+        return cls(
+            enabled=msg.enabled,
+            proxy_url=msg.proxy_url,
+            allowed_hosts=tuple(msg.allowed_hosts),
+            secret_names=tuple(msg.secret_names),
+            secret_placeholders=dict(msg.secret_placeholders),
+            deny_connect=msg.deny_connect,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxWorkspaceInfo:
+    branch: str = ""
+    mount_path: str = ""
+    base_commit: str = ""
+    head_commit: str = ""
+    tree_id: str = ""
+    host_repo_path: str = ""
+
+    @classmethod
+    def from_proto(cls, msg: pb.SandboxWorkspaceInfo) -> SandboxWorkspaceInfo:
+        return cls(
+            branch=msg.branch,
+            mount_path=msg.mount_path,
+            base_commit=msg.base_commit,
+            head_commit=msg.head_commit,
+            tree_id=msg.tree_id,
+            host_repo_path=msg.host_repo_path,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +309,8 @@ class SandboxInfo:
     serial_log_tail: str = ""
     rollback_count: int = 0
     last_rollback_us: int = 0
+    network: SandboxNetworkInfo | None = None
+    workspace: SandboxWorkspaceInfo | None = None
 
     @classmethod
     def from_proto(cls, msg: pb.SandboxInfo) -> SandboxInfo:
@@ -122,6 +329,14 @@ class SandboxInfo:
             serial_log_tail=msg.serial_log_tail,
             rollback_count=msg.rollback_count,
             last_rollback_us=msg.last_rollback_us,
+            network=(
+                SandboxNetworkInfo.from_proto(msg.network) if msg.HasField("network") else None
+            ),
+            workspace=(
+                SandboxWorkspaceInfo.from_proto(msg.workspace)
+                if msg.HasField("workspace")
+                else None
+            ),
         )
 
 
@@ -307,3 +522,240 @@ class RollbackResult:
 class CopyResult:
     bytes_transferred: int
     files_transferred: int
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceCommitInfo:
+    commit_id: str
+    tree_id: str
+    parents: tuple[str, ...] = ()
+    message: str = ""
+    author: str = ""
+    created_at_unix_ms: int = 0
+    metadata: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_proto(cls, msg: pb.WorkspaceCommitInfo) -> WorkspaceCommitInfo:
+        return cls(
+            commit_id=msg.commit_id,
+            tree_id=msg.tree_id,
+            parents=tuple(msg.parents),
+            message=msg.message,
+            author=msg.author,
+            created_at_unix_ms=msg.created_at_unix_ms,
+            metadata=dict(msg.metadata),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceBranchInfo:
+    name: str
+    head_commit_id: str
+    tree_id: str
+    message: str = ""
+    created_at_unix_ms: int = 0
+    metadata: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def from_proto(cls, msg: pb.WorkspaceBranchInfo) -> WorkspaceBranchInfo:
+        return cls(
+            name=msg.name,
+            head_commit_id=msg.head_commit_id,
+            tree_id=msg.tree_id,
+            message=msg.message,
+            created_at_unix_ms=msg.created_at_unix_ms,
+            metadata=dict(msg.metadata),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSnapshotResult:
+    branch: str
+    commit: WorkspaceCommitInfo | None
+    file_count: int
+    total_bytes: int
+    new_blobs: int
+    reused_blobs: int
+    git_head_oid: str = ""
+    git_branch: str = ""
+    git_is_clean: bool = False
+
+    @classmethod
+    def from_proto(cls, msg: pb.SnapshotWorkspaceResponse) -> WorkspaceSnapshotResult:
+        return cls(
+            branch=msg.branch,
+            commit=WorkspaceCommitInfo.from_proto(msg.commit) if msg.HasField("commit") else None,
+            file_count=msg.file_count,
+            total_bytes=msg.total_bytes,
+            new_blobs=msg.new_blobs,
+            reused_blobs=msg.reused_blobs,
+            git_head_oid=msg.git_head_oid,
+            git_branch=msg.git_branch,
+            git_is_clean=msg.git_is_clean,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDiffEntry:
+    path: str
+    kind: WorkspaceDiffKind
+    old_kind: str = ""
+    new_kind: str = ""
+    old_size: int = 0
+    new_size: int = 0
+
+    @classmethod
+    def from_proto(cls, msg: pb.WorkspaceDiffEntry) -> WorkspaceDiffEntry:
+        return cls(
+            path=msg.path,
+            kind=WorkspaceDiffKind(msg.kind),
+            old_kind=msg.old_kind,
+            new_kind=msg.new_kind,
+            old_size=msg.old_size,
+            new_size=msg.new_size,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDiffStats:
+    added: int = 0
+    deleted: int = 0
+    modified: int = 0
+    bytes_added: int = 0
+    bytes_deleted: int = 0
+
+    @classmethod
+    def from_proto(cls, msg: pb.WorkspaceDiffStats) -> WorkspaceDiffStats:
+        return cls(
+            added=msg.added,
+            deleted=msg.deleted,
+            modified=msg.modified,
+            bytes_added=msg.bytes_added,
+            bytes_deleted=msg.bytes_deleted,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDiffResult:
+    base_tree: str
+    target_tree: str
+    entries: tuple[WorkspaceDiffEntry, ...]
+    stats: WorkspaceDiffStats
+    unified_patch: str = ""
+
+    @classmethod
+    def from_proto(cls, msg: pb.DiffWorkspaceResponse) -> WorkspaceDiffResult:
+        return cls(
+            base_tree=msg.base_tree,
+            target_tree=msg.target_tree,
+            entries=tuple(WorkspaceDiffEntry.from_proto(e) for e in msg.entries),
+            stats=(
+                WorkspaceDiffStats.from_proto(msg.stats)
+                if msg.HasField("stats")
+                else WorkspaceDiffStats()
+            ),
+            unified_patch=msg.unified_patch,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSyncToResult:
+    branch: str
+    commit_id: str
+    tree_id: str
+    guest_path: str
+    incremental: bool
+    written_entries: int
+    deleted_entries: int
+    unchanged_entries: int
+    bytes_transferred: int
+
+    @classmethod
+    def from_proto(cls, msg: pb.SyncWorkspaceToSandboxResponse) -> WorkspaceSyncToResult:
+        return cls(
+            branch=msg.branch,
+            commit_id=msg.commit_id,
+            tree_id=msg.tree_id,
+            guest_path=msg.guest_path,
+            incremental=msg.incremental,
+            written_entries=msg.written_entries,
+            deleted_entries=msg.deleted_entries,
+            unchanged_entries=msg.unchanged_entries,
+            bytes_transferred=msg.bytes_transferred,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceSyncFromResult:
+    branch: str
+    commit: WorkspaceCommitInfo | None
+    parent_commit_id: str
+    file_count: int
+    total_bytes: int
+    new_blobs: int
+    reused_blobs: int
+    diff_from_parent: WorkspaceDiffStats | None
+
+    @classmethod
+    def from_proto(cls, msg: pb.SyncWorkspaceFromSandboxResponse) -> WorkspaceSyncFromResult:
+        return cls(
+            branch=msg.branch,
+            commit=WorkspaceCommitInfo.from_proto(msg.commit) if msg.HasField("commit") else None,
+            parent_commit_id=msg.parent_commit_id,
+            file_count=msg.file_count,
+            total_bytes=msg.total_bytes,
+            new_blobs=msg.new_blobs,
+            reused_blobs=msg.reused_blobs,
+            diff_from_parent=(
+                WorkspaceDiffStats.from_proto(msg.diff_from_parent)
+                if msg.HasField("diff_from_parent")
+                else None
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceDriftEntry:
+    path: str
+    reason: str
+
+    @classmethod
+    def from_proto(cls, msg: pb.WorkspaceDriftEntry) -> WorkspaceDriftEntry:
+        return cls(path=msg.path, reason=msg.reason)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceMergeBackResult:
+    applied: bool
+    dry_run: bool
+    base_tree: str
+    target_tree: str
+    stats: WorkspaceDiffStats
+    unified_patch: str = ""
+    conflicting_drift: tuple[WorkspaceDriftEntry, ...] = ()
+    non_conflicting_drift: tuple[WorkspaceDriftEntry, ...] = ()
+    git_branch: str = ""
+    git_commit_oid: str = ""
+
+    @classmethod
+    def from_proto(cls, msg: pb.MergeBackWorkspaceResponse) -> WorkspaceMergeBackResult:
+        return cls(
+            applied=msg.applied,
+            dry_run=msg.dry_run,
+            base_tree=msg.base_tree,
+            target_tree=msg.target_tree,
+            stats=(
+                WorkspaceDiffStats.from_proto(msg.stats)
+                if msg.HasField("stats")
+                else WorkspaceDiffStats()
+            ),
+            unified_patch=msg.unified_patch,
+            conflicting_drift=tuple(
+                WorkspaceDriftEntry.from_proto(e) for e in msg.conflicting_drift
+            ),
+            non_conflicting_drift=tuple(
+                WorkspaceDriftEntry.from_proto(e) for e in msg.non_conflicting_drift
+            ),
+            git_branch=msg.git_branch,
+            git_commit_oid=msg.git_commit_oid,
+        )

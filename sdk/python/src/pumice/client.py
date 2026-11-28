@@ -28,12 +28,26 @@ from pumice.types import (
     CheckpointNode,
     CommandExitStatus,
     CopyResult,
+    NetworkConfig,
     RollbackResult,
     RunEvent,
     RunResult,
     SandboxInfo,
+    SandboxNetworkInfo,
     SandboxState,
+    SandboxWorkspaceInfo,
+    SecretPlaceholderConfig,
+    WorkspaceBranchInfo,
+    WorkspaceConfig,
+    WorkspaceDiffResult,
+    WorkspaceDriftPolicy,
+    WorkspaceGitMergeMode,
+    WorkspaceMergeBackResult,
+    WorkspaceSnapshotResult,
+    WorkspaceSyncFromResult,
+    WorkspaceSyncToResult,
     build_checkpoint_tree,
+    resolve_network_config,
 )
 
 T = TypeVar("T")
@@ -77,6 +91,20 @@ class Sandbox:
     @property
     def id(self) -> str:
         return self.info.id
+
+    @property
+    def network(self) -> SandboxNetworkInfo | None:
+        return self.info.network
+
+    @property
+    def secret_placeholders(self) -> dict[str, str]:
+        if self.info.network is None:
+            return {}
+        return dict(self.info.network.secret_placeholders)
+
+    @property
+    def workspace(self) -> SandboxWorkspaceInfo | None:
+        return self.info.workspace
 
     def refresh(self) -> SandboxInfo:
         self.info = self._client.get(self.id)
@@ -157,6 +185,36 @@ class Sandbox:
             max_files=max_files,
         )
 
+    def workspace_push(
+        self,
+        branch: str,
+        *,
+        guest_path: str = "",
+        full_sync: bool = False,
+    ) -> WorkspaceSyncToResult:
+        return self._client.workspace_sync_to_sandbox(
+            self.id,
+            branch,
+            guest_path=guest_path,
+            full_sync=full_sync,
+        )
+
+    def workspace_pull(
+        self,
+        branch: str,
+        *,
+        guest_path: str = "",
+        message: str = "",
+        author: str = "",
+    ) -> WorkspaceSyncFromResult:
+        return self._client.workspace_sync_from_sandbox(
+            self.id,
+            branch,
+            guest_path=guest_path,
+            message=message,
+            author=author,
+        )
+
     def remove(self, *, force: bool = True) -> None:
         if self._removed:
             return
@@ -191,6 +249,9 @@ class RolloutPool:
         name_prefix: str = "rollout",
         labels: Mapping[str, str] | None = None,
         prewarm_hot_pages: bool = False,
+        network: NetworkConfig | None = None,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+        workspace: WorkspaceConfig | None = None,
     ) -> None:
         if size <= 0:
             raise ValueError(f"RolloutPool size must be >= 1, got {size}")
@@ -200,6 +261,9 @@ class RolloutPool:
         self._name_prefix = name_prefix
         self._labels = dict(labels) if labels else None
         self._prewarm_hot_pages = prewarm_hot_pages
+        self._network = network
+        self._secret_placeholders = tuple(secret_placeholders) if secret_placeholders else None
+        self._workspace = workspace
         self._sandboxes: list[Sandbox] = []
         self._map_lock = threading.Lock()
         self._closed = False
@@ -215,6 +279,9 @@ class RolloutPool:
             name_prefix=self._name_prefix,
             labels=self._labels,
             prewarm_hot_pages=self._prewarm_hot_pages,
+            network=self._network,
+            secret_placeholders=self._secret_placeholders,
+            workspace=self._workspace,
         )
         return self
 
@@ -376,6 +443,9 @@ class PumiceClient:
         image: str | None = None,
         images_dir: str | os.PathLike[str] | None = None,
         boot_timeout_ms: int = 0,
+        network: NetworkConfig | None = None,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+        workspace: WorkspaceConfig | None = None,
     ) -> Sandbox:
         if image is not None and assets_dir is not None:
             raise ValueError("pass either `image` or `assets_dir`, not both")
@@ -384,6 +454,9 @@ class PumiceClient:
             resolved_assets = str(resolve_image_assets_dir(image, images_dir=images_dir))
         elif assets_dir is not None:
             resolved_assets = os.fspath(assets_dir)
+
+        network_pb = resolve_network_config(network, secret_placeholders, env=env)
+        workspace_pb = workspace.to_proto() if workspace is not None else None
 
         try:
             resp = self._stub.CreateSandbox(
@@ -395,6 +468,8 @@ class PumiceClient:
                     labels=dict(labels) if labels else {},
                     assets_dir=resolved_assets,
                     boot_timeout_ms=boot_timeout_ms,
+                    network=network_pb,
+                    workspace=workspace_pb,
                 ),
                 timeout=self.timeout,
             )
@@ -452,7 +527,12 @@ class PumiceClient:
         name: str = "",
         labels: Mapping[str, str] | None = None,
         prewarm_hot_pages: bool = False,
+        network: NetworkConfig | None = None,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+        workspace: WorkspaceConfig | None = None,
     ) -> Sandbox:
+        network_pb = resolve_network_config(network, secret_placeholders)
+        workspace_pb = workspace.to_proto() if workspace is not None else None
         try:
             resp = self._stub.ForkSandbox(
                 pb.ForkSandboxRequest(
@@ -460,6 +540,8 @@ class PumiceClient:
                     name=name,
                     labels=dict(labels) if labels else {},
                     prewarm_hot_pages=prewarm_hot_pages,
+                    network=network_pb,
+                    workspace=workspace_pb,
                 ),
                 timeout=self.timeout,
             )
@@ -479,6 +561,9 @@ class PumiceClient:
         name_prefix: str = "sibling",
         labels: Mapping[str, str] | None = None,
         prewarm_hot_pages: bool = False,
+        network: NetworkConfig | None = None,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+        workspace: WorkspaceConfig | None = None,
     ) -> list[Sandbox]:
         """Fork `count` isolated sibling sandboxes from `checkpoint_id`.
 
@@ -494,6 +579,9 @@ class PumiceClient:
                     name=f"{name_prefix}-{idx}" if name_prefix else "",
                     labels=labels,
                     prewarm_hot_pages=prewarm_hot_pages,
+                    network=network,
+                    secret_placeholders=secret_placeholders,
+                    workspace=workspace,
                 )
                 created.append(sb)
         except Exception:
@@ -513,6 +601,9 @@ class PumiceClient:
         name_prefix: str = "rollout",
         labels: Mapping[str, str] | None = None,
         prewarm_hot_pages: bool = False,
+        network: NetworkConfig | None = None,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+        workspace: WorkspaceConfig | None = None,
     ) -> RolloutPool:
         """Create a context-managed `RolloutPool` of `size` warm sibling sandboxes."""
         return RolloutPool(
@@ -522,6 +613,9 @@ class PumiceClient:
             name_prefix=name_prefix,
             labels=labels,
             prewarm_hot_pages=prewarm_hot_pages,
+            network=network,
+            secret_placeholders=secret_placeholders,
+            workspace=workspace,
         )
 
     def rollback(self, sandbox_id: str) -> RollbackResult:
@@ -806,3 +900,172 @@ class PumiceClient:
             files_transferred=trailer.files_transferred if trailer else 1,
         )
         return (int(header.format), int(header.mode), bytes(buf), result)
+
+    def workspace_snapshot(
+        self,
+        host_path: str | os.PathLike[str],
+        *,
+        branch: str = "",
+        message: str = "",
+        author: str = "",
+        git_repo: bool = False,
+    ) -> WorkspaceSnapshotResult:
+        resolved = os.path.abspath(os.fspath(host_path))
+        try:
+            resp = self._stub.SnapshotWorkspace(
+                pb.SnapshotWorkspaceRequest(
+                    host_path=resolved,
+                    branch=branch,
+                    message=message,
+                    author=author,
+                    git_repo=git_repo,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceSnapshotResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_list_branches(self) -> list[WorkspaceBranchInfo]:
+        try:
+            resp = self._stub.ListWorkspaceBranches(
+                pb.ListWorkspaceBranchesRequest(),
+                timeout=self.timeout,
+            )
+            return [WorkspaceBranchInfo.from_proto(b) for b in resp.branches]
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_branch(self, source_branch: str, new_branch: str) -> WorkspaceBranchInfo:
+        try:
+            resp = self._stub.ForkWorkspaceBranch(
+                pb.ForkWorkspaceBranchRequest(
+                    source_branch=source_branch,
+                    new_branch=new_branch,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceBranchInfo.from_proto(resp.branch)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_delete_branch(self, branch: str) -> str:
+        try:
+            resp = self._stub.DeleteWorkspaceBranch(
+                pb.DeleteWorkspaceBranchRequest(branch=branch),
+                timeout=self.timeout,
+            )
+            return resp.branch
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_diff(
+        self,
+        base_ref: str,
+        target_ref: str,
+        *,
+        include_patch: bool = False,
+        context_lines: int = 3,
+    ) -> WorkspaceDiffResult:
+        if context_lines < 0:
+            raise ValueError(f"context_lines must be >= 0, got {context_lines}")
+        try:
+            resp = self._stub.DiffWorkspace(
+                pb.DiffWorkspaceRequest(
+                    base_ref=base_ref,
+                    target_ref=target_ref,
+                    include_patch=include_patch,
+                    context_lines=context_lines,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceDiffResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_sync_to_sandbox(
+        self,
+        sandbox_id: str,
+        branch: str,
+        *,
+        guest_path: str = "",
+        full_sync: bool = False,
+    ) -> WorkspaceSyncToResult:
+        try:
+            resp = self._stub.SyncWorkspaceToSandbox(
+                pb.SyncWorkspaceToSandboxRequest(
+                    sandbox_id=sandbox_id,
+                    branch=branch,
+                    guest_path=guest_path,
+                    full_sync=full_sync,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceSyncToResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_sync_from_sandbox(
+        self,
+        sandbox_id: str,
+        branch: str,
+        *,
+        guest_path: str = "",
+        message: str = "",
+        author: str = "",
+    ) -> WorkspaceSyncFromResult:
+        try:
+            resp = self._stub.SyncWorkspaceFromSandbox(
+                pb.SyncWorkspaceFromSandboxRequest(
+                    sandbox_id=sandbox_id,
+                    branch=branch,
+                    guest_path=guest_path,
+                    message=message,
+                    author=author,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceSyncFromResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def workspace_merge_back(
+        self,
+        base_ref: str,
+        target_ref: str,
+        host_dir: str | os.PathLike[str],
+        *,
+        dry_run: bool = False,
+        drift_policy: WorkspaceDriftPolicy = WorkspaceDriftPolicy.FAIL_ON_CONFLICT,
+        git_mode: WorkspaceGitMergeMode = WorkspaceGitMergeMode.NONE,
+        git_branch: str = "",
+        git_base_rev: str = "",
+        git_allow_dirty: bool = False,
+        commit_message: str = "",
+        author_name: str = "",
+        author_email: str = "",
+    ) -> WorkspaceMergeBackResult:
+        resolved_dir = os.path.abspath(os.fspath(host_dir))
+        if git_mode == WorkspaceGitMergeMode.NEW_BRANCH and not git_branch:
+            raise ValueError("git_branch is required when git_mode is NEW_BRANCH")
+        try:
+            resp = self._stub.MergeBackWorkspace(
+                pb.MergeBackWorkspaceRequest(
+                    base_ref=base_ref,
+                    target_ref=target_ref,
+                    host_dir=resolved_dir,
+                    dry_run=dry_run,
+                    drift_policy=int(drift_policy),
+                    git_mode=int(git_mode),
+                    git_branch=git_branch,
+                    git_base_rev=git_base_rev,
+                    git_allow_dirty=git_allow_dirty,
+                    commit_message=commit_message,
+                    author_name=author_name,
+                    author_email=author_email,
+                ),
+                timeout=self.timeout,
+            )
+            return WorkspaceMergeBackResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)

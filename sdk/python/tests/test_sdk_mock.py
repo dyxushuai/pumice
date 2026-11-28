@@ -15,10 +15,16 @@ from pumice import (
     AsyncPumiceClient,
     CommandExitStatus,
     InvalidArgumentError,
+    NetworkConfig,
     PreconditionError,
     PumiceClient,
     SandboxNotFoundError,
     SandboxState,
+    SecretPlaceholderConfig,
+    WorkspaceConfig,
+    WorkspaceDiffKind,
+    WorkspaceDriftPolicy,
+    WorkspaceGitMergeMode,
     resolve_image_assets_dir,
     resolve_socket_path,
 )
@@ -39,8 +45,43 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         self.files: dict[str, dict[str, tuple[int, int, bytes]]] = {}
         self.rollback_calls: dict[str, int] = {}
         self.last_assets_dir: str = ""
+        self.last_create_request: pb.CreateSandboxRequest | None = None
+        self.last_fork_request: pb.ForkSandboxRequest | None = None
         self.fail_fork_after: int | None = None
         self.fork_count = 0
+        self._next_ws_seq = 0
+        self.branches: dict[str, pb.WorkspaceBranchInfo] = {}
+        self.branch_files: dict[str, dict[str, bytes]] = {}
+        self.synced_commits: dict[tuple[str, str], str] = {}
+
+    @staticmethod
+    def _build_network_info(net: pb.NetworkConfig, idx: int) -> pb.SandboxNetworkInfo | None:
+        if not net.enabled:
+            return None
+        return pb.SandboxNetworkInfo(
+            enabled=True,
+            proxy_url=f"http://127.0.0.1:{30000 + idx}",
+            allowed_hosts=list(net.allowed_hosts),
+            secret_names=[s.name for s in net.secrets],
+            secret_placeholders={
+                s.name: (s.placeholder or f"pumice_secret_mock_{s.name}")
+                for s in net.secrets
+            },
+            deny_connect=net.deny_connect,
+        )
+
+    @staticmethod
+    def _build_workspace_info(ws: pb.WorkspaceConfig, sb_id: str) -> pb.SandboxWorkspaceInfo | None:
+        if not ws.branch and not ws.host_repo_path:
+            return None
+        return pb.SandboxWorkspaceInfo(
+            branch=ws.branch or f"ws-{sb_id}",
+            mount_path=ws.mount_path or "/workspace",
+            base_commit="1" * 64,
+            head_commit="1" * 64,
+            tree_id="2" * 64,
+            host_repo_path=ws.host_repo_path,
+        )
 
     def GetCapabilities(self, request, context):
         return pb.GetCapabilitiesResponse(
@@ -69,6 +110,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self._next_sb += 1
             sb_id = f"sb-{self._next_sb}"
             self.last_assets_dir = request.assets_dir
+            self.last_create_request = request
             info = pb.SandboxInfo(
                 id=sb_id,
                 name=request.name or sb_id,
@@ -76,6 +118,12 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 vcpu_count=request.vcpu_count or 2,
                 mem_size_mib=request.mem_size_mib or 512,
                 labels=dict(request.labels),
+                network=self._build_network_info(request.network, self._next_sb)
+                if request.HasField("network")
+                else None,
+                workspace=self._build_workspace_info(request.workspace, sb_id)
+                if request.HasField("workspace")
+                else None,
             )
             self.sandboxes[sb_id] = info
             self.files[sb_id] = {}
@@ -243,6 +291,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 anc = parent.parent_checkpoint_id
             self.fork_count += 1
             self._next_sb += 1
+            self.last_fork_request = request
             sb_id = f"sb-fork-{self._next_sb}"
             info = pb.SandboxInfo(
                 id=sb_id,
@@ -253,6 +302,12 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 vcpu_count=cp.vcpu_count,
                 mem_size_mib=cp.mem_size_mib,
                 labels=dict(request.labels),
+                network=self._build_network_info(request.network, self._next_sb)
+                if request.HasField("network")
+                else None,
+                workspace=self._build_workspace_info(request.workspace, sb_id)
+                if request.HasField("workspace")
+                else None,
             )
             self.sandboxes[sb_id] = info
             self.files[sb_id] = {}
@@ -353,6 +408,254 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         yield pb.CopyFromSandboxResponse(
             trailer=pb.CopyFromSandboxTrailer(bytes_transferred=len(data), files_transferred=1)
         )
+
+    def SnapshotWorkspace(self, request, context):
+        host_dir = Path(request.host_path)
+        if not host_dir.is_dir():
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"missing host_path {request.host_path}")
+        if not request.branch:
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "branch must not be empty")
+        files: dict[str, bytes] = {}
+        for p in sorted(host_dir.rglob("*")):
+            if p.is_file() and ".git" not in p.parts:
+                files[p.relative_to(host_dir).as_posix()] = p.read_bytes()
+        with self._lock:
+            self._next_ws_seq += 1
+            seq = self._next_ws_seq
+            commit_id = f"{seq:064x}"
+            tree_id = f"{(seq + 1000):064x}"
+            prev = self.branches.get(request.branch)
+            parents = [prev.head_commit_id] if prev else []
+            commit = pb.WorkspaceCommitInfo(
+                commit_id=commit_id,
+                tree_id=tree_id,
+                parents=parents,
+                message=request.message,
+                author=request.author,
+                created_at_unix_ms=1_700_000_010_000 + seq,
+            )
+            self.branches[request.branch] = pb.WorkspaceBranchInfo(
+                name=request.branch,
+                head_commit_id=commit_id,
+                tree_id=tree_id,
+                message=request.message,
+                created_at_unix_ms=1_700_000_010_000 + seq,
+            )
+            self.branch_files[request.branch] = files
+            total_bytes = sum(len(v) for v in files.values())
+            return pb.SnapshotWorkspaceResponse(
+                branch=request.branch,
+                commit=commit,
+                file_count=len(files),
+                total_bytes=total_bytes,
+                new_blobs=len(files),
+                reused_blobs=0,
+                git_head_oid=("a" * 40) if request.git_repo else "",
+                git_branch="main" if request.git_repo else "",
+                git_is_clean=True if request.git_repo else False,
+            )
+
+    def ListWorkspaceBranches(self, request, context):
+        with self._lock:
+            ordered = [self.branches[k] for k in sorted(self.branches)]
+            return pb.ListWorkspaceBranchesResponse(branches=ordered)
+
+    def ForkWorkspaceBranch(self, request, context):
+        with self._lock:
+            src = self.branches.get(request.source_branch)
+            if src is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.source_branch}")
+            if request.new_branch in self.branches:
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, f"branch exists {request.new_branch}")
+            forked = pb.WorkspaceBranchInfo(
+                name=request.new_branch,
+                head_commit_id=src.head_commit_id,
+                tree_id=src.tree_id,
+                message=src.message,
+                created_at_unix_ms=src.created_at_unix_ms + 1,
+            )
+            self.branches[request.new_branch] = forked
+            self.branch_files[request.new_branch] = dict(self.branch_files[request.source_branch])
+            return pb.ForkWorkspaceBranchResponse(branch=forked)
+
+    def DeleteWorkspaceBranch(self, request, context):
+        with self._lock:
+            if request.branch not in self.branches:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
+            del self.branches[request.branch]
+            self.branch_files.pop(request.branch, None)
+            return pb.DeleteWorkspaceBranchResponse(branch=request.branch)
+
+    def _compute_diff(self, base_ref: str, target_ref: str, include_patch: bool):
+        base_b = self.branches.get(base_ref)
+        target_b = self.branches.get(target_ref)
+        if base_b is None or target_b is None:
+            return None
+        base_files = self.branch_files[base_ref]
+        target_files = self.branch_files[target_ref]
+        entries: list[pb.WorkspaceDiffEntry] = []
+        added = deleted = modified = bytes_added = bytes_deleted = 0
+        patch_lines: list[str] = []
+        for rel in sorted(set(base_files) | set(target_files)):
+            old = base_files.get(rel)
+            new = target_files.get(rel)
+            if old is None and new is not None:
+                added += 1
+                bytes_added += len(new)
+                entries.append(
+                    pb.WorkspaceDiffEntry(
+                        path=rel,
+                        kind=pb.WORKSPACE_DIFF_KIND_ADDED,
+                        new_kind="file",
+                        new_size=len(new),
+                    )
+                )
+                if include_patch:
+                    patch_lines.append(f"+++ b/{rel}\n+{new.decode('utf-8', errors='replace')}")
+            elif old is not None and new is None:
+                deleted += 1
+                bytes_deleted += len(old)
+                entries.append(
+                    pb.WorkspaceDiffEntry(
+                        path=rel,
+                        kind=pb.WORKSPACE_DIFF_KIND_DELETED,
+                        old_kind="file",
+                        old_size=len(old),
+                    )
+                )
+                if include_patch:
+                    patch_lines.append(f"--- a/{rel}\n-{old.decode('utf-8', errors='replace')}")
+            elif old is not None and new is not None and old != new:
+                modified += 1
+                bytes_added += len(new)
+                bytes_deleted += len(old)
+                entries.append(
+                    pb.WorkspaceDiffEntry(
+                        path=rel,
+                        kind=pb.WORKSPACE_DIFF_KIND_MODIFIED,
+                        old_kind="file",
+                        new_kind="file",
+                        old_size=len(old),
+                        new_size=len(new),
+                    )
+                )
+                if include_patch:
+                    patch_lines.append(
+                        f"--- a/{rel}\n+++ b/{rel}\n"
+                        f"-{old.decode('utf-8', errors='replace')}\n"
+                        f"+{new.decode('utf-8', errors='replace')}"
+                    )
+        stats = pb.WorkspaceDiffStats(
+            added=added,
+            deleted=deleted,
+            modified=modified,
+            bytes_added=bytes_added,
+            bytes_deleted=bytes_deleted,
+        )
+        return base_b.tree_id, target_b.tree_id, entries, stats, "\n".join(patch_lines)
+
+    def DiffWorkspace(self, request, context):
+        with self._lock:
+            computed = self._compute_diff(request.base_ref, request.target_ref, request.include_patch)
+            if computed is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
+            base_tree, target_tree, entries, stats, patch = computed
+            return pb.DiffWorkspaceResponse(
+                base_tree=base_tree,
+                target_tree=target_tree,
+                entries=entries,
+                stats=stats,
+                unified_patch=patch,
+            )
+
+    def SyncWorkspaceToSandbox(self, request, context):
+        with self._lock:
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            b = self.branches.get(request.branch)
+            if b is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
+            guest_path = request.guest_path or "/workspace"
+            key = (request.sandbox_id, guest_path)
+            incremental = (not request.full_sync) and (key in self.synced_commits)
+            self.synced_commits[key] = b.head_commit_id
+            files = self.branch_files[request.branch]
+            return pb.SyncWorkspaceToSandboxResponse(
+                branch=request.branch,
+                commit_id=b.head_commit_id,
+                tree_id=b.tree_id,
+                guest_path=guest_path,
+                incremental=incremental,
+                written_entries=len(files),
+                deleted_entries=0,
+                unchanged_entries=0,
+                bytes_transferred=sum(len(v) for v in files.values()),
+            )
+
+    def SyncWorkspaceFromSandbox(self, request, context):
+        with self._lock:
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            self._next_ws_seq += 1
+            seq = self._next_ws_seq
+            prev = self.branches.get(request.branch)
+            parent_id = prev.head_commit_id if prev else ""
+            commit_id = f"{seq:064x}"
+            tree_id = f"{(seq + 2000):064x}"
+            files = dict(self.branch_files.get(request.branch, {}))
+            files["agent_edit.py"] = b"def edited(): return 42\n"
+            self.branch_files[request.branch] = files
+            commit = pb.WorkspaceCommitInfo(
+                commit_id=commit_id,
+                tree_id=tree_id,
+                parents=[parent_id] if parent_id else [],
+                message=request.message,
+                author=request.author,
+                created_at_unix_ms=1_700_000_020_000 + seq,
+            )
+            self.branches[request.branch] = pb.WorkspaceBranchInfo(
+                name=request.branch,
+                head_commit_id=commit_id,
+                tree_id=tree_id,
+                message=request.message,
+                created_at_unix_ms=1_700_000_020_000 + seq,
+            )
+            return pb.SyncWorkspaceFromSandboxResponse(
+                branch=request.branch,
+                commit=commit,
+                parent_commit_id=parent_id,
+                file_count=len(files),
+                total_bytes=sum(len(v) for v in files.values()),
+                new_blobs=1,
+                reused_blobs=max(0, len(files) - 1),
+                diff_from_parent=pb.WorkspaceDiffStats(added=1, bytes_added=len(files["agent_edit.py"])),
+            )
+
+    def MergeBackWorkspace(self, request, context):
+        with self._lock:
+            computed = self._compute_diff(request.base_ref, request.target_ref, True)
+            if computed is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
+            base_tree, target_tree, _entries, stats, patch = computed
+            applied = not request.dry_run
+            if applied:
+                host_dir = Path(request.host_dir)
+                host_dir.mkdir(parents=True, exist_ok=True)
+                for rel, content in self.branch_files[request.target_ref].items():
+                    dst = host_dir / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(content)
+            is_new_branch = request.git_mode == pb.WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH
+            return pb.MergeBackWorkspaceResponse(
+                applied=applied,
+                dry_run=request.dry_run,
+                base_tree=base_tree,
+                target_tree=target_tree,
+                stats=stats,
+                unified_patch=patch,
+                git_branch=request.git_branch if (applied and is_new_branch) else "",
+                git_commit_oid=("b" * 40) if (applied and is_new_branch) else "",
+            )
 
 
 @pytest.fixture()
@@ -836,3 +1139,250 @@ def test_build_checkpoint_tree_preserves_cycles_and_self_parent():
 
     _collect(forest)
     assert sorted(seen) == ["cp-a", "cp-b", "cp-self"]
+
+
+def test_sync_path_b_network_secrets_and_workspace_create_fork(mock_uds_server, tmp_path: Path):
+    sock_path, servicer = mock_uds_server
+    secret_file = tmp_path / "openai.key"
+    secret_file.write_text("sk-host-only-secret\n", encoding="utf-8")
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "app.py").write_text("print('v1')\n", encoding="utf-8")
+
+    with PumiceClient(sock_path) as client:
+        net = NetworkConfig(
+            enabled=True,
+            allowed_hosts=["api.openai.com:443"],
+            deny_connect=True,
+        )
+        secret = SecretPlaceholderConfig(
+            name="OPENAI_API_KEY",
+            allowed_hosts=["api.openai.com"],
+            host_file_path=str(secret_file),
+            inject_query=False,
+            inject_body=True,
+        )
+        ws = WorkspaceConfig(
+            host_repo_path=str(repo_dir),
+            mount_path="/workspace",
+            branch="main",
+            git_repo=True,
+        )
+
+        with client.create(
+            name="path-b-base",
+            network=net,
+            secret_placeholders=[secret],
+            workspace=ws,
+        ) as sb:
+            assert sb.network is not None
+            assert sb.network.enabled is True
+            assert sb.network.deny_connect is True
+            assert sb.network.allowed_hosts == ("api.openai.com:443",)
+            assert sb.network.secret_names == ("OPENAI_API_KEY",)
+            assert "OPENAI_API_KEY" in sb.secret_placeholders
+            assert "sk-host-only-secret" not in sb.secret_placeholders["OPENAI_API_KEY"]
+            assert sb.workspace is not None
+            assert sb.workspace.branch == "main"
+            assert sb.workspace.mount_path == "/workspace"
+            assert servicer.last_create_request is not None
+            assert servicer.last_create_request.network.secrets[0].host_file_path == str(
+                secret_file.resolve()
+            )
+
+            c0 = sb.checkpoint(name="c0")
+            with client.fork(
+                c0.id,
+                name="path-b-fork",
+                secret_placeholders=[
+                    SecretPlaceholderConfig(
+                        name="GITHUB_TOKEN",
+                        allowed_hosts=["api.github.com"],
+                        host_env_var="HOST_GITHUB_TOKEN",
+                        placeholder="pumice_tok_gh",
+                    )
+                ],
+                workspace=WorkspaceConfig(branch="agent-work"),
+            ) as forked:
+                assert forked.network is not None
+                assert forked.secret_placeholders == {"GITHUB_TOKEN": "pumice_tok_gh"}
+                assert forked.workspace is not None
+                assert forked.workspace.branch == "agent-work"
+
+            with client.rollout_pool(
+                c0.id,
+                size=2,
+                network=NetworkConfig(enabled=True, allowed_hosts=["pypi.org:443"]),
+            ) as pool:
+                pool.start()
+                assert all(s.network is not None and s.network.enabled for s in pool.sandboxes)
+
+
+def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Path):
+    sock_path, _servicer = mock_uds_server
+    with pytest.raises(ValueError, match="name must not be empty"):
+        SecretPlaceholderConfig(name="", allowed_hosts=["api.openai.com"], host_env_var="X")
+    with pytest.raises(ValueError, match="reserved proxy"):
+        SecretPlaceholderConfig(
+            name="HTTP_PROXY", allowed_hosts=["api.openai.com"], host_env_var="X"
+        )
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        SecretPlaceholderConfig(name="API_KEY", allowed_hosts=[], host_env_var="X")
+    with pytest.raises(ValueError, match="exactly one"):
+        SecretPlaceholderConfig(name="API_KEY", allowed_hosts=["api.openai.com"])
+    with pytest.raises(ValueError, match="exactly one"):
+        SecretPlaceholderConfig(
+            name="API_KEY",
+            allowed_hosts=["api.openai.com"],
+            host_env_var="X",
+            host_file_path="/tmp/x",
+        )
+    with pytest.raises(ValueError, match="enabled must be True"):
+        NetworkConfig(enabled=False, allowed_hosts=["example.com"])
+    with pytest.raises(ValueError, match="branch or host_repo_path"):
+        WorkspaceConfig()
+
+    with PumiceClient(sock_path) as client:
+        with pytest.raises(ValueError, match="conflicts with declared secret"):
+            client.create(
+                env={"OPENAI_API_KEY": "sk-must-reject"},
+                secret_placeholders=[
+                    SecretPlaceholderConfig(
+                        name="OPENAI_API_KEY",
+                        allowed_hosts=["api.openai.com"],
+                        host_env_var="HOST_OPENAI",
+                    )
+                ],
+            )
+        with pytest.raises(ValueError, match="git_branch is required"):
+            client.workspace_merge_back(
+                "main",
+                "feat",
+                tmp_path,
+                git_mode=WorkspaceGitMergeMode.NEW_BRANCH,
+            )
+        with pytest.raises(ValueError, match="context_lines"):
+            client.workspace_diff("main", "feat", context_lines=-1)
+
+
+def test_sync_workspace_lifecycle(mock_uds_server, tmp_path: Path):
+    sock_path, _servicer = mock_uds_server
+    repo_dir = tmp_path / "repo"
+    repo_dir.mkdir()
+    (repo_dir / "main.py").write_text("print('v1')\n", encoding="utf-8")
+
+    with PumiceClient(sock_path) as client:
+        snap = client.workspace_snapshot(
+            repo_dir,
+            branch="main",
+            message="initial snapshot",
+            author="tester",
+            git_repo=True,
+        )
+        assert snap.branch == "main"
+        assert snap.file_count == 1
+        assert snap.git_branch == "main"
+        assert snap.git_is_clean is True
+
+        forked_branch = client.workspace_branch("main", "agent-branch")
+        assert forked_branch.name == "agent-branch"
+
+        branches = client.workspace_list_branches()
+        assert [b.name for b in branches] == ["agent-branch", "main"]
+
+        with client.create(name="ws-sb") as sb:
+            push1 = sb.workspace_push("agent-branch", guest_path="/workspace")
+            assert push1.incremental is False
+            assert push1.written_entries == 1
+
+            push2 = client.workspace_sync_to_sandbox(sb.id, "agent-branch", guest_path="/workspace")
+            assert push2.incremental is True
+
+            pull = sb.workspace_pull("agent-branch", guest_path="/workspace", message="agent edit")
+            assert pull.file_count == 2
+            assert pull.diff_from_parent is not None
+            assert pull.diff_from_parent.added == 1
+
+        diff = client.workspace_diff("main", "agent-branch", include_patch=True)
+        assert diff.stats.added == 1
+        assert len(diff.entries) == 1
+        assert diff.entries[0].path == "agent_edit.py"
+        assert diff.entries[0].kind == WorkspaceDiffKind.ADDED
+        assert "agent_edit.py" in diff.unified_patch
+
+        dry = client.workspace_merge_back(
+            "main",
+            "agent-branch",
+            repo_dir,
+            dry_run=True,
+            drift_policy=WorkspaceDriftPolicy.FAIL_ON_ANY_DRIFT,
+        )
+        assert dry.dry_run is True
+        assert dry.applied is False
+        assert not (repo_dir / "agent_edit.py").exists()
+
+        merged = client.workspace_merge_back(
+            "main",
+            "agent-branch",
+            repo_dir,
+            git_mode=WorkspaceGitMergeMode.NEW_BRANCH,
+            git_branch="pumice/agent-fix",
+            commit_message="apply agent fix",
+        )
+        assert merged.applied is True
+        assert merged.git_branch == "pumice/agent-fix"
+        assert len(merged.git_commit_oid) == 40
+        assert (repo_dir / "agent_edit.py").read_text(encoding="utf-8") == "def edited(): return 42\n"
+
+        deleted = client.workspace_delete_branch("agent-branch")
+        assert deleted == "agent-branch"
+        with pytest.raises(SandboxNotFoundError):
+            client.workspace_delete_branch("agent-branch")
+
+
+@pytest.mark.asyncio
+async def test_async_path_b_network_and_workspace_lifecycle(mock_uds_server, tmp_path: Path):
+    sock_path, _servicer = mock_uds_server
+    repo_dir = tmp_path / "async-repo"
+    repo_dir.mkdir()
+    (repo_dir / "index.py").write_text("x = 1\n", encoding="utf-8")
+
+    async with AsyncPumiceClient(sock_path) as client:
+        snap = await client.workspace_snapshot(repo_dir, branch="main", message="async-init")
+        assert snap.branch == "main"
+
+        await client.workspace_branch("main", "async-agent")
+        branches = await client.workspace_list_branches()
+        assert {b.name for b in branches} == {"main", "async-agent"}
+
+        async with await client.create(
+            name="async-path-b",
+            network=NetworkConfig(enabled=True, allowed_hosts=["api.anthropic.com:443"]),
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="ANTHROPIC_API_KEY",
+                    allowed_hosts=["api.anthropic.com"],
+                    host_env_var="HOST_ANTHROPIC_KEY",
+                )
+            ],
+            workspace=WorkspaceConfig(branch="async-agent", mount_path="/workspace"),
+        ) as sb:
+            assert sb.network is not None and sb.network.enabled
+            assert "ANTHROPIC_API_KEY" in sb.secret_placeholders
+            assert sb.workspace is not None and sb.workspace.branch == "async-agent"
+
+            push = await sb.workspace_push("async-agent")
+            assert push.branch == "async-agent"
+
+            pull = await sb.workspace_pull("async-agent", message="async edit")
+            assert pull.file_count == 2
+
+        diff = await client.workspace_diff("main", "async-agent", include_patch=True)
+        assert diff.stats.added == 1
+        assert "agent_edit.py" in diff.unified_patch
+
+        merged = await client.workspace_merge_back("main", "async-agent", repo_dir)
+        assert merged.applied is True
+        assert (repo_dir / "agent_edit.py").exists()
+
+        assert await client.workspace_delete_branch("async-agent") == "async-agent"

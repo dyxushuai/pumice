@@ -10,7 +10,14 @@ from pathlib import Path
 
 import pytest
 
-from pumice import AsyncPumiceClient, PumiceClient
+from pumice import (
+    AsyncPumiceClient,
+    NetworkConfig,
+    PumiceClient,
+    SecretPlaceholderConfig,
+    WorkspaceConfig,
+    WorkspaceDriftPolicy,
+)
 
 LIVE_SOCKET = os.environ.get("PUMICE_LIVE_SOCKET", "")
 LIVE_CHECKPOINT = os.environ.get("PUMICE_LIVE_CHECKPOINT", "")
@@ -188,3 +195,61 @@ def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
             client.remove_checkpoint(c1.id)
         removed = client.remove_checkpoint(c1.id, recursive=True)
         assert removed == [c2.id, c1.id]
+
+
+def test_live_kvm_path_b_network_secrets_and_workspace(tmp_path: Path, monkeypatch):
+    """Verify Path B network/secret placeholder isolation and CAS workspace sync on live KVM."""
+    host_secret = "sk-live-zero-trust-never-in-guest"
+    monkeypatch.setenv("PUMICE_LIVE_TEST_SECRET", host_secret)
+
+    repo_dir = tmp_path / "live-ws-repo"
+    repo_dir.mkdir()
+    (repo_dir / "hello.txt").write_text("from-host\n", encoding="utf-8")
+
+    with PumiceClient(LIVE_SOCKET) as client:
+        snap = client.workspace_snapshot(repo_dir, branch="live-base", message="init")
+        assert snap.file_count == 1
+        client.workspace_branch("live-base", "live-agent")
+
+        with client.fork(
+            LIVE_CHECKPOINT,
+            name="py-path-b-live",
+            network=NetworkConfig(enabled=True, allowed_hosts=["example.com:443"]),
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="API_SECRET",
+                    allowed_hosts=["example.com"],
+                    host_env_var="PUMICE_LIVE_TEST_SECRET",
+                )
+            ],
+            workspace=WorkspaceConfig(branch="live-agent", mount_path="/workspace"),
+        ) as sb:
+            assert sb.network is not None and sb.network.enabled is True
+            placeholder = sb.secret_placeholders["API_SECRET"]
+            assert placeholder != host_secret
+
+            env_check = sb.run(["/bin/sh", "-c", 'printf "%s" "$API_SECRET"'])
+            assert env_check.ok and env_check.stdout == placeholder
+            assert host_secret not in env_check.stdout
+
+            edit = sb.run(["/bin/sh", "-c", "cat /workspace/hello.txt && echo from-guest > /workspace/out.txt"])
+            assert edit.ok and edit.stdout.strip() == "from-host"
+
+            pull = sb.workspace_pull("live-agent", guest_path="/workspace", message="guest-out")
+            assert pull.file_count == 2
+
+        diff = client.workspace_diff("live-base", "live-agent", include_patch=True)
+        assert diff.stats.added == 1
+        assert "out.txt" in diff.unified_patch
+
+        merged = client.workspace_merge_back(
+            "live-base",
+            "live-agent",
+            repo_dir,
+            drift_policy=WorkspaceDriftPolicy.FAIL_ON_CONFLICT,
+        )
+        assert merged.applied is True
+        assert (repo_dir / "out.txt").read_text(encoding="utf-8") == "from-guest\n"
+
+        client.workspace_delete_branch("live-agent")
+        client.workspace_delete_branch("live-base")
