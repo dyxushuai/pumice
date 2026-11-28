@@ -4,6 +4,7 @@
 //! policy/vault lookup via [`SandboxRegistry`], DNS-rebinding-safe pinned IP connections,
 //! anti-smuggling `Host` validation, in-flight secret injection, and upstream response scrubbing.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -1303,9 +1304,13 @@ async fn execute_upstream_http_exchange(
 
     // Fail closed if upstream ignores `Accept-Encoding: identity` on a secret-bound request and
     // returns a compressed `Content-Encoding` (`gzip`, `deflate`, `br`, `zstd`, etc.) that would
-    // bypass Aho-Corasick response secret scrubbing.
+    // bypass Aho-Corasick response secret scrubbing. Scrub raw header values before case-folding
+    // so uppercase or encoded secrets echoed inside `Content-Encoding` cannot evade scrubbing.
     if force_identity_encoding
-        && let Some(compressed_encoding) = compressed_content_encoding(&resp_headers)
+        && let Some(compressed_encoding) =
+            compressed_content_encoding_scrubbed(&resp_headers, |raw| {
+                Cow::Owned(profile.vault().scrub_text(&injection_report, raw))
+            })
     {
         let reason = format!(
             "upstream ignored Accept-Encoding: identity and returned compressed Content-Encoding \
@@ -1998,13 +2003,22 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
+#[cfg(test)]
 fn compressed_content_encoding(headers: &HeaderMap) -> Option<String> {
+    compressed_content_encoding_scrubbed(headers, Cow::Borrowed)
+}
+
+fn compressed_content_encoding_scrubbed<'a>(
+    headers: &'a HeaderMap,
+    scrub: impl Fn(&'a str) -> Cow<'a, str>,
+) -> Option<String> {
     let mut encodings = Vec::new();
     for value in headers.get_all(CONTENT_ENCODING) {
         let Ok(raw) = value.to_str() else {
             return Some("<non-ascii>".to_owned());
         };
-        for token in raw.split(',') {
+        let scrubbed = scrub(raw);
+        for token in scrubbed.split(',') {
             let trimmed = token.trim();
             if trimmed.is_empty() {
                 continue;

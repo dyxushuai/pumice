@@ -433,13 +433,25 @@ pub struct ProxyUpdateOutcome {
     pub needs_mitm_ca_install: bool,
 }
 
+/// Opaque snapshot of a sandbox's proxy state prior to a hot-update, used to roll back
+/// [`ProxyManager`] if a subsequent guest installation step (such as MITM CA copy) fails.
+#[derive(Debug, Clone)]
+pub struct NetworkRollbackSnapshot {
+    profile: SandboxProfile,
+    config: NetworkConfig,
+    info: SandboxNetworkInfo,
+    listener_mitm_ca_pem: Option<String>,
+}
+
 #[derive(Debug)]
 struct ActiveSandboxProxy {
     proxy_id: SandboxId,
     handle: TcpProxyHandle,
     info: SandboxNetworkInfo,
     config: NetworkConfig,
-    has_mitm_ca: bool,
+    /// Ephemeral MITM root CA PEM bound to this listener for its lifetime (preserved across
+    /// `enable_mitm: true -> false -> true` hot-reloads).
+    mitm_ca_cert_pem: Option<String>,
 }
 
 /// Manages per-sandbox `pumice-proxy` listeners and dynamic [`SandboxRegistry`] profiles.
@@ -453,6 +465,7 @@ pub struct ProxyManager {
     upstream_tls: Option<UpstreamTlsConfig>,
     active: RwLock<HashMap<String, ActiveSandboxProxy>>,
     update_lock: tokio::sync::Mutex<()>,
+    sandbox_op_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl std::fmt::Debug for ProxyManager {
@@ -500,6 +513,7 @@ impl ProxyManager {
             upstream_tls: None,
             active: RwLock::new(HashMap::new()),
             update_lock: tokio::sync::Mutex::new(()),
+            sandbox_op_locks: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -591,7 +605,7 @@ impl ProxyManager {
 
         let local_addr = handle.local_addr();
         let proxy_url = format_proxy_url(local_addr, self.advertise_host.as_deref());
-        let has_mitm_ca = spec.mitm_enabled;
+        let listener_mitm_ca_pem = spec.mitm_enabled.then(|| mitm_ca_cert_pem.clone());
         let reg = build_proxy_registration(
             proxy_url,
             spec.allowed_hosts,
@@ -616,7 +630,7 @@ impl ProxyManager {
                         handle,
                         info: reg.info.clone(),
                         config: spec.config,
-                        has_mitm_ca,
+                        mitm_ca_cert_pem: listener_mitm_ca_pem,
                     },
                 ))
             } else {
@@ -650,6 +664,171 @@ impl ProxyManager {
         Ok(reg)
     }
 
+    /// Acquire a per-sandbox async lock serializing multi-step network/secret hot-reload
+    /// operations across [`ProxyManager`] and guest state updates.
+    pub async fn lock_sandbox_op(&self, sandbox_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutex = {
+            let mut guard = self
+                .sandbox_op_locks
+                .lock()
+                .expect("sandbox_op_locks mutex poisoned");
+            Arc::clone(
+                guard
+                    .entry(sandbox_id.to_string())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+            )
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Capture the current proxy state for `sandbox_id` so a multi-step hot-update can be rolled
+    /// back if guest CA installation fails.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`] if `sandbox_id` is invalid, or
+    /// [`SandboxError::Internal`] if internal locks are poisoned.
+    pub fn snapshot_network(
+        &self,
+        sandbox_id: &str,
+    ) -> Result<Option<NetworkRollbackSnapshot>, SandboxError> {
+        let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
+        })?;
+        let guard = self
+            .active
+            .read()
+            .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+        let Some(active) = guard.get(sandbox_id) else {
+            return Ok(None);
+        };
+        let Some(profile) = self.registry.get(&proxy_id) else {
+            return Ok(None);
+        };
+        Ok(Some(NetworkRollbackSnapshot {
+            profile: (*profile).clone(),
+            config: active.config.clone(),
+            info: active.info.clone(),
+            listener_mitm_ca_pem: active.mitm_ca_cert_pem.clone(),
+        }))
+    }
+
+    /// Restore `sandbox_id`'s proxy state from a [`NetworkRollbackSnapshot`] captured prior to a
+    /// failed hot-update.
+    ///
+    /// Returns `Ok(Some(reg))` if the listener had to be re-bound (so `reg.info.proxy_url`
+    /// changed), or `Ok(None)` if restored in place or unregistered.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`] or [`SandboxError::Internal`] if restoration
+    /// fails.
+    pub async fn restore_network(
+        &self,
+        sandbox_id: &str,
+        snapshot: Option<NetworkRollbackSnapshot>,
+    ) -> Result<Option<ProxyRegistration>, SandboxError> {
+        let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
+        })?;
+        let _guard = self.update_lock.lock().await;
+
+        let Some(snap) = snapshot else {
+            self.unregister_locked(sandbox_id).await;
+            return Ok(None);
+        };
+
+        let same_listener = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            guard
+                .get(sandbox_id)
+                .is_some_and(|a| a.mitm_ca_cert_pem == snap.listener_mitm_ca_pem)
+        };
+
+        if same_listener {
+            self.registry.upsert(proxy_id, snap.profile);
+            let mut guard = self
+                .active
+                .write()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            if let Some(active) = guard.get_mut(sandbox_id) {
+                active.info = snap.info;
+                active.config = snap.config;
+            }
+            return Ok(None);
+        }
+
+        // Listener was replaced (only possible when previous listener had no MITM CA). Re-bind a
+        // matching non-MITM listener and restore the prior profile/config atomically.
+        let mut builder =
+            ProxyServer::builder_with_registry(proxy_id.clone(), self.registry.clone());
+        builder
+            .limits(self.limits)
+            .resolver(Arc::clone(&self.resolver));
+        if let Some(ref upstream_tls) = self.upstream_tls {
+            builder.upstream_tls(upstream_tls.clone());
+        }
+        let handle = builder
+            .build()
+            .spawn_tcp(self.bind_addr)
+            .await
+            .map_err(|err| {
+                SandboxError::Internal(format!(
+                    "failed to re-bind egress proxy for sandbox `{sandbox_id}` on {}: {err}",
+                    self.bind_addr
+                ))
+            })?;
+
+        let proxy_url = format_proxy_url(handle.local_addr(), self.advertise_host.as_deref());
+        let secret_placeholders = snap.profile.guest_env();
+        let upstream_tls_mode = ProxyUpstreamTlsMode::try_from(snap.info.upstream_tls_mode)
+            .unwrap_or(ProxyUpstreamTlsMode::Unspecified);
+        let reg = build_proxy_registration(
+            proxy_url,
+            snap.info.allowed_hosts,
+            snap.info.secret_names,
+            secret_placeholders,
+            snap.info.deny_connect,
+            upstream_tls_mode,
+            false,
+            String::new(),
+            String::new(),
+            Vec::new(),
+        );
+
+        self.registry.upsert(proxy_id.clone(), snap.profile);
+        let insert_res = if let Ok(mut guard) = self.active.write() {
+            Ok(guard.insert(
+                sandbox_id.to_string(),
+                ActiveSandboxProxy {
+                    proxy_id: proxy_id.clone(),
+                    handle,
+                    info: reg.info.clone(),
+                    config: snap.config,
+                    mitm_ca_cert_pem: None,
+                },
+            ))
+        } else {
+            Err(handle)
+        };
+
+        let previous = match insert_res {
+            Ok(prev) => prev,
+            Err(handle) => {
+                self.registry.remove(&proxy_id);
+                handle.shutdown().await;
+                return Err(SandboxError::Internal(
+                    "proxy registry lock poisoned".to_string(),
+                ));
+            }
+        };
+        if let Some(prev) = previous {
+            prev.handle.shutdown().await;
+        }
+        Ok(Some(reg))
+    }
+
     /// Hot-update the network allowlist, TLS/MITM policy, and secret bindings for `sandbox_id`.
     ///
     /// When an active proxy listener already exists and satisfies the requested MITM capability,
@@ -674,8 +853,8 @@ impl ProxyManager {
             guard.get(sandbox_id).map(|p| {
                 (
                     p.info.secret_placeholders.clone(),
-                    p.has_mitm_ca,
-                    p.info.mitm_ca_cert_pem.clone(),
+                    p.mitm_ca_cert_pem.clone(),
+                    p.info.mitm_enabled,
                     p.info.mitm_ca_guest_path.clone(),
                     p.info.proxy_url.clone(),
                 )
@@ -697,12 +876,13 @@ impl ProxyManager {
             });
         };
 
-        if let Some((_, prev_has_mitm_ca, prev_ca_pem, prev_ca_guest_path, proxy_url)) = snapshot
-            && (!spec.mitm_enabled || prev_has_mitm_ca)
+        if let Some((_, prev_listener_ca_pem, prev_mitm_enabled, prev_ca_guest_path, proxy_url)) =
+            snapshot
+            && (!spec.mitm_enabled || prev_listener_ca_pem.is_some())
         {
             let secret_placeholders = spec.secret_placeholders();
             let mitm_ca_cert_pem = if spec.mitm_enabled {
-                prev_ca_pem
+                prev_listener_ca_pem.unwrap_or_default()
             } else {
                 String::new()
             };
@@ -712,8 +892,8 @@ impl ProxyManager {
             } else {
                 String::new()
             };
-            let needs_mitm_ca_install =
-                spec.mitm_enabled && prev_ca_guest_path != mitm_ca_guest_path;
+            let needs_mitm_ca_install = spec.mitm_enabled
+                && (!prev_mitm_enabled || prev_ca_guest_path != mitm_ca_guest_path);
 
             let reg = build_proxy_registration(
                 proxy_url,
@@ -892,6 +1072,12 @@ impl ProxyManager {
         } else if let Ok(proxy_id) = SandboxId::try_new(sandbox_id) {
             self.registry.remove(&proxy_id);
         }
+        if let Ok(mut locks) = self.sandbox_op_locks.lock()
+            && let Some(lock) = locks.get(sandbox_id)
+            && Arc::strong_count(lock) == 1
+        {
+            locks.remove(sandbox_id);
+        }
     }
 
     /// Revoke all profiles and shut down every active per-sandbox proxy listener.
@@ -907,6 +1093,9 @@ impl ProxyManager {
         for active in drained {
             self.registry.remove(&active.proxy_id);
             active.handle.shutdown().await;
+        }
+        if let Ok(mut locks) = self.sandbox_op_locks.lock() {
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
         }
     }
 
@@ -1572,5 +1761,112 @@ mod tests {
 
         task_a.abort();
         task_b.abort();
+    }
+
+    #[tokio::test]
+    async fn update_network_mitm_toggle_preserves_ca_pem_and_rollback_restores_state() {
+        let mgr = ProxyManager::with_options(
+            DEFAULT_PROXY_BIND_ADDR,
+            None,
+            PrivateIpPolicy::AllowLoopbackOnly,
+            ProxyLimits::default(),
+            Arc::new(SystemResolver::default()),
+        );
+
+        // Start disabled -> snapshot is None -> update to MITM -> rollback unregisters cleanly.
+        assert!(mgr.snapshot_network("sb-mitm").unwrap().is_none());
+        let mitm_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["api.openai.com:443".to_string()],
+            enable_mitm: true,
+            mitm_hosts: vec!["api.openai.com:443".to_string()],
+            ..Default::default()
+        };
+        let out_first = mgr
+            .update_network("sb-mitm", &mitm_cfg, None)
+            .await
+            .unwrap();
+        assert!(out_first.needs_mitm_ca_install);
+        assert!(mgr.is_registered("sb-mitm"));
+        let restored_none = mgr.restore_network("sb-mitm", None).await.unwrap();
+        assert!(restored_none.is_none());
+        assert!(!mgr.is_registered("sb-mitm"));
+        assert_eq!(mgr.active_count(), 0);
+
+        // Register non-MITM first (`enable_mitm = false`).
+        let non_mitm_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["example.com:443".to_string()],
+            ..Default::default()
+        };
+        let spec0 = mgr.validate_config(&non_mitm_cfg, None).unwrap().unwrap();
+        let reg0 = mgr.register("sb-mitm", spec0).await.unwrap();
+        let snap_non_mitm = mgr.snapshot_network("sb-mitm").unwrap();
+        assert!(snap_non_mitm.is_some());
+
+        // `false -> true`: spawns MITM listener with valid CA PEM, and rollback restores non-MITM.
+        let out_en = mgr
+            .update_network("sb-mitm", &mitm_cfg, None)
+            .await
+            .unwrap();
+        assert!(out_en.needs_mitm_ca_install);
+        let reg_en = out_en.registration.unwrap();
+        assert_ne!(reg_en.info.proxy_url, reg0.info.proxy_url);
+        assert!(
+            reg_en
+                .info
+                .mitm_ca_cert_pem
+                .contains("-----BEGIN CERTIFICATE-----")
+        );
+
+        let restored_non_mitm = mgr
+            .restore_network("sb-mitm", snap_non_mitm)
+            .await
+            .unwrap()
+            .expect("listener re-bound on non-MITM rollback");
+        assert!(!restored_non_mitm.info.mitm_enabled);
+        assert_eq!(
+            restored_non_mitm.info.allowed_hosts,
+            vec!["example.com:443".to_string()]
+        );
+
+        // Now enable MITM -> disable MITM -> re-enable MITM: listener is reused and PEM MUST stay valid!
+        let out_on1 = mgr
+            .update_network("sb-mitm", &mitm_cfg, None)
+            .await
+            .unwrap();
+        assert!(out_on1.needs_mitm_ca_install);
+        let reg_on1 = out_on1.registration.unwrap();
+        let pem1 = reg_on1.info.mitm_ca_cert_pem.clone();
+        let mitm_proxy_url = reg_on1.info.proxy_url.clone();
+        assert!(pem1.contains("-----BEGIN CERTIFICATE-----"));
+
+        let out_off = mgr
+            .update_network("sb-mitm", &non_mitm_cfg, None)
+            .await
+            .unwrap();
+        assert!(!out_off.needs_mitm_ca_install);
+        let reg_off = out_off.registration.unwrap();
+        assert_eq!(reg_off.info.proxy_url, mitm_proxy_url);
+        assert!(!reg_off.info.mitm_enabled);
+        assert!(reg_off.info.mitm_ca_cert_pem.is_empty());
+
+        let out_on2 = mgr
+            .update_network("sb-mitm", &mitm_cfg, None)
+            .await
+            .unwrap();
+        assert!(
+            out_on2.needs_mitm_ca_install,
+            "re-enabling MITM after disable must request guest CA re-install"
+        );
+        let reg_on2 = out_on2.registration.unwrap();
+        assert_eq!(reg_on2.info.proxy_url, mitm_proxy_url);
+        assert!(reg_on2.info.mitm_enabled);
+        assert_eq!(
+            reg_on2.info.mitm_ca_cert_pem, pem1,
+            "re-enabling MITM must preserve the listener's non-empty CA PEM"
+        );
+
+        mgr.unregister("sb-mitm").await;
     }
 }

@@ -2506,7 +2506,7 @@ mod tests {
     #[tokio::test]
     async fn plain_http_compressed_response_fails_closed_on_secret_request_and_allows_identity_and_non_secret()
      {
-        let real_secret = "sk-plain-compressed-secret-987654".to_owned();
+        let real_secret = "SK-Plain-Compressed-Secret-987654".to_owned();
         let placeholder = PlaceholderToken::try_new("pumice_secret_plain_ce_01").expect("ph");
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -2694,6 +2694,10 @@ mod tests {
             assert!(
                 !reason.contains(&real_secret),
                 "audit reason leaked secret: {reason}"
+            );
+            assert!(
+                !reason.contains(&real_secret.to_ascii_lowercase()),
+                "audit reason leaked lowercased secret: {reason}"
             );
         }
 
