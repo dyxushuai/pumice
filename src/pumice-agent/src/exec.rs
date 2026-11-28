@@ -1,37 +1,43 @@
-//! Command execution, process-group cancellation, detached daemon survival, and zombie reaping.
+//! Command execution, PTY sessions, process-group cancellation, detached daemon survival, and
+//! zombie reaping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::ptr;
 use std::time::{Duration, Instant};
+use std::{io, ptr};
 
 use pumice_proto::wire::{
     CancelReason, DEFAULT_FLOW_CREDIT, ErrorCode, ErrorPayload, ExecCancel, ExecExit,
-    ExecExitStatus, ExecStart, FLAG_EOF, FLAG_NONE, Frame, MsgType,
+    ExecExitStatus, ExecStart, ExecStdin, FLAG_EOF, FLAG_NONE, Frame, MsgType, PtyResize,
 };
 
+use crate::pty;
 use crate::transport::{PortChannel, set_nonblock_cloexec};
 
-/// Grace period to drain remaining stdout/stderr bytes after the main child exits,
-/// before closing pipes and returning `ExecExit` (allowing detached daemons to survive).
+/// Grace period to drain remaining stdout/stderr/PTY bytes after the main child exits,
+/// before closing fds and returning `ExecExit` (allowing detached daemons to survive).
 const EXIT_DRAIN_GRACE: Duration = Duration::from_millis(50);
 
-/// Maximum bytes read from a child pipe per `epoll` drain call.
+/// Maximum bytes read from a child pipe or PTY master per `epoll` drain call.
 const PIPE_READ_CHUNK: usize = 64 * 1024;
 
-/// High-water mark on Port 1 TX queue above which pipe reads pause to avoid OOM
+/// Maximum buffered host->guest stdin bytes per execution to bound memory.
+const MAX_STDIN_BUFFER: usize = 1024 * 1024;
+
+/// High-water mark on Port 1 TX queue above which pipe/PTY reads pause to avoid OOM
 /// and keep Port 0 completely unblocked.
 pub const DATA_TX_HIGH_WATER: usize = 256 * 1024;
 
-/// Low-water mark below which paused pipe reads resume.
+/// Low-water mark below which paused pipe/PTY reads resume.
 pub const DATA_TX_LOW_WATER: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeKind {
     Stdout,
     Stderr,
+    Stdin,
+    PtyMaster,
 }
 
 #[derive(Debug)]
@@ -59,15 +65,31 @@ struct ActiveExec {
     deadline: Option<Instant>,
     stdout_fd: Option<OwnedFd>,
     stderr_fd: Option<OwnedFd>,
+    stdin_fd: Option<OwnedFd>,
+    pty_fd: Option<OwnedFd>,
     stdout_paused: bool,
     stderr_paused: bool,
+    pty_in_armed: bool,
+    pty_out_armed: bool,
+    stdin_out_armed: bool,
+    stdin_buf: VecDeque<u8>,
+    stdin_eof_requested: bool,
+    stdin_closed: bool,
+    stdin_any_written: bool,
+    last_stdin_was_newline: bool,
     stdout_eof_sent: bool,
     stderr_eof_sent: bool,
     data_credit: u64,
     exit_state: ExitState,
 }
 
-/// Manages active guest command executions, pipe FDs, and orphan reaping.
+impl ActiveExec {
+    const fn has_open_output_fds(&self) -> bool {
+        self.stdout_fd.is_some() || self.stderr_fd.is_some() || self.pty_fd.is_some()
+    }
+}
+
+/// Manages active guest command executions, pipe/PTY FDs, and orphan reaping.
 #[derive(Debug)]
 pub struct ExecManager {
     active: HashMap<u64, ActiveExec>,
@@ -87,7 +109,7 @@ impl ExecManager {
         }
     }
 
-    /// Look up which active execution owns a pipe FD.
+    /// Look up which active execution owns a pipe or PTY FD.
     #[must_use]
     pub fn lookup_pipe_fd(&self, fd: RawFd) -> Option<(u64, PipeKind)> {
         self.fd_to_pipe.get(&fd).copied()
@@ -119,15 +141,7 @@ impl ExecManager {
 
         let started_at = Instant::now();
         match spawn_child(&req) {
-            Ok((pid, stdout_fd, stderr_fd)) => {
-                let raw_out = stdout_fd.as_raw_fd();
-                let raw_err = stderr_fd.as_raw_fd();
-                let _ = epoll_add(epoll_fd, raw_out, libc::EPOLLIN as u32);
-                let _ = epoll_add(epoll_fd, raw_err, libc::EPOLLIN as u32);
-                self.fd_to_pipe.insert(raw_out, (req_id, PipeKind::Stdout));
-                self.fd_to_pipe.insert(raw_err, (req_id, PipeKind::Stderr));
-                self.pid_to_req.insert(pid, req_id);
-
+            Ok((pid, io_handles)) => {
                 let credit = if req.initial_data_credit == 0 {
                     u64::from(DEFAULT_FLOW_CREDIT)
                 } else {
@@ -139,6 +153,32 @@ impl ExecManager {
                     None
                 };
 
+                let (stdout_fd, stderr_fd, stdin_fd, pty_fd, pty_in_armed) = match io_handles {
+                    SpawnedIo::Pipes {
+                        stdout,
+                        stderr,
+                        stdin,
+                    } => {
+                        let raw_out = stdout.as_raw_fd();
+                        let raw_err = stderr.as_raw_fd();
+                        let raw_in = stdin.as_raw_fd();
+                        let _ = epoll_add(epoll_fd, raw_out, libc::EPOLLIN as u32);
+                        let _ = epoll_add(epoll_fd, raw_err, libc::EPOLLIN as u32);
+                        self.fd_to_pipe.insert(raw_out, (req_id, PipeKind::Stdout));
+                        self.fd_to_pipe.insert(raw_err, (req_id, PipeKind::Stderr));
+                        self.fd_to_pipe.insert(raw_in, (req_id, PipeKind::Stdin));
+                        (Some(stdout), Some(stderr), Some(stdin), None, false)
+                    }
+                    SpawnedIo::Pty { master } => {
+                        let raw_pty = master.as_raw_fd();
+                        let _ = epoll_add(epoll_fd, raw_pty, libc::EPOLLIN as u32);
+                        self.fd_to_pipe
+                            .insert(raw_pty, (req_id, PipeKind::PtyMaster));
+                        (None, None, None, Some(master), true)
+                    }
+                };
+
+                self.pid_to_req.insert(pid, req_id);
                 self.active.insert(
                     req_id,
                     ActiveExec {
@@ -148,10 +188,20 @@ impl ExecManager {
                         pgid: pid,
                         started_at,
                         deadline,
-                        stdout_fd: Some(stdout_fd),
-                        stderr_fd: Some(stderr_fd),
+                        stdout_fd,
+                        stderr_fd,
+                        stdin_fd,
+                        pty_fd,
                         stdout_paused: false,
                         stderr_paused: false,
+                        pty_in_armed,
+                        pty_out_armed: false,
+                        stdin_out_armed: false,
+                        stdin_buf: VecDeque::new(),
+                        stdin_eof_requested: false,
+                        stdin_closed: false,
+                        stdin_any_written: false,
+                        last_stdin_was_newline: false,
                         stdout_eof_sent: false,
                         stderr_eof_sent: false,
                         data_credit: credit,
@@ -163,6 +213,92 @@ impl ExecManager {
                 send_spawn_error(ctrl, epoch_id, req_id, &msg);
             }
         }
+    }
+
+    /// Update the live PTY window size (`TIOCSWINSZ`) for an active PTY execution.
+    pub fn resize_pty(
+        &self,
+        ctrl: &mut PortChannel,
+        epoch_id: u64,
+        req_id: u64,
+        resize: PtyResize,
+    ) {
+        let target_id = if resize.exec_id != 0 {
+            resize.exec_id
+        } else {
+            req_id
+        };
+        let Some(exec) = self.active.get(&target_id) else {
+            send_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::NotFound,
+                "no active execution for exec_id",
+            );
+            return;
+        };
+        let Some(pty_fd) = exec.pty_fd.as_ref() else {
+            send_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidArgument,
+                "execution is not a PTY session",
+            );
+            return;
+        };
+        if let Err(err) = pty::set_winsize(pty_fd.as_raw_fd(), resize.cols, resize.rows) {
+            send_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::IoError,
+                &format!("TIOCSWINSZ failed: {err}"),
+            );
+        }
+    }
+
+    /// Queue host-to-guest `ExecStdin` bytes (and optional EOF) into a child stdin pipe or PTY.
+    pub fn handle_stdin(&mut self, epoll_fd: RawFd, req_id_hint: u64, msg: ExecStdin) {
+        let target_id = if msg.exec_id != 0 {
+            msg.exec_id
+        } else {
+            req_id_hint
+        };
+        let Some(exec) = self.active.get_mut(&target_id) else {
+            return;
+        };
+        if exec.stdin_closed {
+            return;
+        }
+
+        if !msg.data.is_empty() {
+            if exec.stdin_buf.len().saturating_add(msg.data.len()) > MAX_STDIN_BUFFER {
+                return;
+            }
+            exec.stdin_any_written = true;
+            exec.last_stdin_was_newline = matches!(msg.data.last(), Some(b'\n' | b'\r'));
+            exec.stdin_buf.extend(&msg.data);
+        }
+
+        if msg.eof {
+            exec.stdin_eof_requested = true;
+            exec.stdin_closed = true;
+            if let Some(pty_fd) = exec.pty_fd.as_ref()
+                && pty::is_canonical_mode(pty_fd.as_raw_fd())
+            {
+                let veof = pty::veof_byte(pty_fd.as_raw_fd());
+                if !exec.stdin_any_written || exec.last_stdin_was_newline {
+                    exec.stdin_buf.push_back(veof);
+                } else {
+                    exec.stdin_buf.push_back(veof);
+                    exec.stdin_buf.push_back(veof);
+                }
+            }
+        }
+
+        flush_stdin(epoll_fd, &mut self.fd_to_pipe, exec);
     }
 
     /// Cancel an active command by killing its entire process group (`kill(-pgid, SIGKILL)`).
@@ -193,9 +329,9 @@ impl ExecManager {
             cancel.signal
         };
 
-        // Send SIGKILL to the entire process group FIRST (and direct pid as belt-and-suspenders)
-        // before closing pipes, so a flooding child dies from SIGKILL rather than racing SIGPIPE.
-        // SAFETY: pgid > 0 (child pid), valid signal number.
+        // Send signal to the entire process group FIRST (and direct pid as belt-and-suspenders)
+        // before closing pipes/PTY, so a flooding child dies from signal rather than racing
+        // SIGPIPE. SAFETY: pgid > 0 (child pid), valid signal number.
         unsafe {
             libc::kill(-exec.pgid, sig);
             if sig != libc::SIGKILL {
@@ -203,7 +339,7 @@ impl ExecManager {
             }
             libc::kill(exec.pid, libc::SIGKILL);
         }
-        // Immediately tear down pipes so a stdout/stderr flood stops right away.
+        // Immediately tear down pipes/PTY so a stdout/stderr flood stops right away.
         close_exec_pipes(epoll_fd, &mut self.fd_to_pipe, exec);
 
         match exec.exit_state {
@@ -231,7 +367,7 @@ impl ExecManager {
         }
     }
 
-    /// Grant additional Port 1 data credit for an active execution and resume paused pipes.
+    /// Grant additional Port 1 data credit for an active execution and resume paused pipes/PTY.
     pub fn add_flow_credit(
         &mut self,
         epoll_fd: RawFd,
@@ -247,7 +383,7 @@ impl ExecManager {
         }
     }
 
-    /// Resume any backpressured pipes once Port 1 TX queue drops below the low-water mark.
+    /// Resume any backpressured pipes/PTYs once Port 1 TX queue drops below the low-water mark.
     pub fn maybe_resume_pipes(&mut self, epoll_fd: RawFd, data: &PortChannel) {
         if data.queued_tx_bytes() > DATA_TX_LOW_WATER {
             return;
@@ -259,7 +395,7 @@ impl ExecManager {
         }
     }
 
-    /// Drain a readable child stdout/stderr pipe into Port 1 frames.
+    /// Service `epoll` readiness on a child stdout/stderr/stdin pipe or PTY master FD.
     pub fn handle_pipe_event(
         &mut self,
         epoll_fd: RawFd,
@@ -267,70 +403,42 @@ impl ExecManager {
         data: &mut PortChannel,
         req_id: u64,
         kind: PipeKind,
+        events: u32,
     ) {
         let mut ready_to_finalize: Option<(i32, i32, ExecExitStatus)> = None;
 
         if let Some(exec) = self.active.get_mut(&req_id) {
-            let mut buf = [0u8; PIPE_READ_CHUNK];
-            loop {
-                let fd_opt = match kind {
-                    PipeKind::Stdout => exec.stdout_fd.as_ref().map(AsRawFd::as_raw_fd),
-                    PipeKind::Stderr => exec.stderr_fd.as_ref().map(AsRawFd::as_raw_fd),
-                };
-                let Some(fd) = fd_opt else {
-                    break;
-                };
-
-                if data.queued_tx_bytes() >= DATA_TX_HIGH_WATER || exec.data_credit == 0 {
-                    pause_pipe(epoll_fd, exec, kind);
-                    break;
+            match kind {
+                PipeKind::Stdin => {
+                    if (events & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0 {
+                        exec.stdin_buf.clear();
+                        exec.stdin_closed = true;
+                        close_single_pipe(epoll_fd, &mut self.fd_to_pipe, exec, PipeKind::Stdin);
+                    } else if (events & (libc::EPOLLOUT as u32)) != 0 {
+                        flush_stdin(epoll_fd, &mut self.fd_to_pipe, exec);
+                    }
+                    return;
                 }
-
-                let max_read = usize::try_from(exec.data_credit)
-                    .unwrap_or(PIPE_READ_CHUNK)
-                    .min(PIPE_READ_CHUNK);
-                // SAFETY: valid non-blocking pipe fd and buffer slice.
-                let n =
-                    unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), max_read) };
-                if n > 0 {
-                    let count = usize::try_from(n).unwrap_or(0);
-                    exec.data_credit = exec.data_credit.saturating_sub(count as u64);
-                    let msg_type = match kind {
-                        PipeKind::Stdout => MsgType::ExecStdout,
-                        PipeKind::Stderr => MsgType::ExecStderr,
-                    };
-                    if let Ok(frame) = Frame::new(
-                        msg_type,
-                        FLAG_NONE,
-                        exec.epoch_id,
-                        exec.req_id,
-                        buf[..count].to_vec(),
-                    ) {
-                        let _ = data.send_frame(&frame);
+                PipeKind::PtyMaster => {
+                    if (events & (libc::EPOLLOUT as u32)) != 0 {
+                        flush_stdin(epoll_fd, &mut self.fd_to_pipe, exec);
                     }
-                    // Yield back to epoll after one full chunk so Port 0 stays ultra-responsive.
-                    break;
-                } else if n == 0 {
-                    // EOF on this pipe.
-                    close_single_pipe(epoll_fd, &mut self.fd_to_pipe, exec, kind);
-                    send_stream_eof(data, exec, kind);
-                    break;
-                } else {
-                    let err = io::Error::last_os_error();
-                    match err.raw_os_error() {
-                        Some(libc::EAGAIN) => break,
-                        Some(libc::EINTR) => continue,
-                        _ => {
-                            close_single_pipe(epoll_fd, &mut self.fd_to_pipe, exec, kind);
-                            send_stream_eof(data, exec, kind);
-                            break;
-                        }
+                    if (events & ((libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32)) != 0 {
+                        drain_output_fd(
+                            epoll_fd,
+                            &mut self.fd_to_pipe,
+                            data,
+                            exec,
+                            PipeKind::PtyMaster,
+                        );
                     }
+                }
+                PipeKind::Stdout | PipeKind::Stderr => {
+                    drain_output_fd(epoll_fd, &mut self.fd_to_pipe, data, exec, kind);
                 }
             }
 
-            if exec.stdout_fd.is_none()
-                && exec.stderr_fd.is_none()
+            if !exec.has_open_output_fds()
                 && let ExitState::ExitedWaitDrain {
                     exit_code,
                     signal,
@@ -383,8 +491,7 @@ impl ExecManager {
                     ExitState::Running => {
                         // Do NOT kill -pgid: surviving detached background daemons must persist!
                         let duration_ms = elapsed_ms(exec.started_at);
-                        // Eagerly drain any immediately buffered bytes before deciding whether to wait.
-                        if exec.stdout_fd.is_none() && exec.stderr_fd.is_none() {
+                        if !exec.has_open_output_fds() {
                             finalize_now = Some((exit_code, signal, status));
                         } else {
                             exec.exit_state = ExitState::ExitedWaitDrain {
@@ -404,20 +511,31 @@ impl ExecManager {
                 self.finalize_exec(epoll_fd, ctrl, data, req_id, (ec, sig, st));
             } else {
                 // Perform one non-blocking drain pass immediately so short commands with
-                // closed pipes finish in microseconds without waiting for another epoll turn.
+                // closed pipes/PTY finish in microseconds without waiting for another epoll turn.
+                let in_ev = libc::EPOLLIN as u32;
                 if self
                     .active
                     .get(&req_id)
                     .is_some_and(|e| e.stdout_fd.is_some())
                 {
-                    self.handle_pipe_event(epoll_fd, ctrl, data, req_id, PipeKind::Stdout);
+                    self.handle_pipe_event(epoll_fd, ctrl, data, req_id, PipeKind::Stdout, in_ev);
                 }
                 if self
                     .active
                     .get(&req_id)
                     .is_some_and(|e| e.stderr_fd.is_some())
                 {
-                    self.handle_pipe_event(epoll_fd, ctrl, data, req_id, PipeKind::Stderr);
+                    self.handle_pipe_event(epoll_fd, ctrl, data, req_id, PipeKind::Stderr, in_ev);
+                }
+                if self.active.get(&req_id).is_some_and(|e| e.pty_fd.is_some()) {
+                    self.handle_pipe_event(
+                        epoll_fd,
+                        ctrl,
+                        data,
+                        req_id,
+                        PipeKind::PtyMaster,
+                        in_ev,
+                    );
                 }
             }
         }
@@ -482,8 +600,8 @@ impl ExecManager {
         }
 
         for (req_id, exit_code, signal, status) in drain_expired {
-            // Grace window expired (likely a surviving detached background daemon holds the pipe FD).
-            // Close our read ends and return ExecExit WITHOUT killing the daemon.
+            // Grace window expired (likely a surviving detached background daemon holds the pipe
+            // FD). Close our ends and return ExecExit WITHOUT killing the daemon.
             self.finalize_exec(epoll_fd, ctrl, data, req_id, (exit_code, signal, status));
         }
 
@@ -539,10 +657,151 @@ impl ExecManager {
     }
 }
 
+fn drain_output_fd(
+    epoll_fd: RawFd,
+    fd_to_pipe: &mut HashMap<RawFd, (u64, PipeKind)>,
+    data: &mut PortChannel,
+    exec: &mut ActiveExec,
+    kind: PipeKind,
+) {
+    let mut buf = [0u8; PIPE_READ_CHUNK];
+    loop {
+        let fd_opt = match kind {
+            PipeKind::Stdout => exec.stdout_fd.as_ref().map(AsRawFd::as_raw_fd),
+            PipeKind::Stderr => exec.stderr_fd.as_ref().map(AsRawFd::as_raw_fd),
+            PipeKind::PtyMaster => exec.pty_fd.as_ref().map(AsRawFd::as_raw_fd),
+            PipeKind::Stdin => None,
+        };
+        let Some(fd) = fd_opt else {
+            break;
+        };
+
+        if data.queued_tx_bytes() >= DATA_TX_HIGH_WATER || exec.data_credit == 0 {
+            pause_pipe(epoll_fd, exec, kind);
+            break;
+        }
+
+        let max_read = usize::try_from(exec.data_credit)
+            .unwrap_or(PIPE_READ_CHUNK)
+            .min(PIPE_READ_CHUNK);
+        // SAFETY: valid non-blocking pipe/PTY fd and buffer slice.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), max_read) };
+        if n > 0 {
+            let count = usize::try_from(n).unwrap_or(0);
+            exec.data_credit = exec.data_credit.saturating_sub(count as u64);
+            let msg_type = match kind {
+                PipeKind::Stdout | PipeKind::PtyMaster => MsgType::ExecStdout,
+                PipeKind::Stderr => MsgType::ExecStderr,
+                PipeKind::Stdin => unreachable!(),
+            };
+            if let Ok(frame) = Frame::new(
+                msg_type,
+                FLAG_NONE,
+                exec.epoch_id,
+                exec.req_id,
+                buf[..count].to_vec(),
+            ) {
+                let _ = data.send_frame(&frame);
+            }
+            // Yield back to epoll after one full chunk so Port 0 stays ultra-responsive.
+            break;
+        } else if n == 0 {
+            close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
+            send_eof_for_kind(data, exec, kind);
+            break;
+        } else {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EAGAIN) => break,
+                Some(libc::EINTR) => continue,
+                // Linux PTY master returns EIO once all slave fds are closed.
+                Some(libc::EIO) if kind == PipeKind::PtyMaster => {
+                    close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
+                    send_eof_for_kind(data, exec, kind);
+                    break;
+                }
+                _ => {
+                    close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
+                    send_eof_for_kind(data, exec, kind);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn flush_stdin(
+    epoll_fd: RawFd,
+    fd_to_pipe: &mut HashMap<RawFd, (u64, PipeKind)>,
+    exec: &mut ActiveExec,
+) {
+    while !exec.stdin_buf.is_empty() {
+        let fd_opt = exec
+            .pty_fd
+            .as_ref()
+            .or(exec.stdin_fd.as_ref())
+            .map(AsRawFd::as_raw_fd);
+        let Some(fd) = fd_opt else {
+            exec.stdin_buf.clear();
+            break;
+        };
+
+        let (head, _) = exec.stdin_buf.as_slices();
+        if head.is_empty() {
+            exec.stdin_buf.make_contiguous();
+            continue;
+        }
+        // SAFETY: `fd` is a valid open non-blocking stdin pipe or PTY master fd, and `head` is
+        // a valid readable byte slice.
+        let n = unsafe { libc::write(fd, head.as_ptr().cast::<libc::c_void>(), head.len()) };
+        if n > 0 {
+            let written = usize::try_from(n).unwrap_or(0);
+            exec.stdin_buf.drain(..written);
+            continue;
+        }
+        if n == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EAGAIN) => break,
+            Some(libc::EINTR) => continue,
+            _ => {
+                // Child closed stdin (EPIPE) or PTY hung up (EIO): discard remaining stdin.
+                exec.stdin_buf.clear();
+                exec.stdin_closed = true;
+                if exec.stdin_fd.is_some() {
+                    close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::Stdin);
+                }
+                break;
+            }
+        }
+    }
+
+    if exec.stdin_buf.is_empty() && exec.stdin_eof_requested && exec.stdin_fd.is_some() {
+        close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::Stdin);
+    }
+    sync_stdin_epoll(epoll_fd, exec);
+    sync_pty_epoll(epoll_fd, exec);
+}
+
+fn send_eof_for_kind(data: &mut PortChannel, exec: &mut ActiveExec, kind: PipeKind) {
+    match kind {
+        PipeKind::Stdout => send_stream_eof(data, exec, PipeKind::Stdout),
+        PipeKind::Stderr => send_stream_eof(data, exec, PipeKind::Stderr),
+        PipeKind::PtyMaster => {
+            send_stream_eof(data, exec, PipeKind::Stdout);
+            send_stream_eof(data, exec, PipeKind::Stderr);
+        }
+        PipeKind::Stdin => {}
+    }
+}
+
 fn send_stream_eof(data: &mut PortChannel, exec: &mut ActiveExec, kind: PipeKind) {
     let (flag, msg_type) = match kind {
-        PipeKind::Stdout => (&mut exec.stdout_eof_sent, MsgType::ExecStdout),
+        PipeKind::Stdout | PipeKind::PtyMaster => (&mut exec.stdout_eof_sent, MsgType::ExecStdout),
         PipeKind::Stderr => (&mut exec.stderr_eof_sent, MsgType::ExecStderr),
+        PipeKind::Stdin => return,
     };
     if *flag {
         return;
@@ -553,14 +812,74 @@ fn send_stream_eof(data: &mut PortChannel, exec: &mut ActiveExec, kind: PipeKind
     }
 }
 
-fn pause_pipe(epoll_fd: RawFd, exec: &mut ActiveExec, kind: PipeKind) {
-    let (fd_opt, paused) = match kind {
-        PipeKind::Stdout => (exec.stdout_fd.as_ref(), &mut exec.stdout_paused),
-        PipeKind::Stderr => (exec.stderr_fd.as_ref(), &mut exec.stderr_paused),
+fn sync_pty_epoll(epoll_fd: RawFd, exec: &mut ActiveExec) {
+    let Some(pty) = exec.pty_fd.as_ref() else {
+        return;
     };
-    if !*paused && let Some(fd) = fd_opt {
-        let _ = epoll_del(epoll_fd, fd.as_raw_fd());
-        *paused = true;
+    let want_in = !exec.stdout_paused;
+    let want_out = !exec.stdin_buf.is_empty();
+    if want_in == exec.pty_in_armed && want_out == exec.pty_out_armed {
+        return;
+    }
+    let mut events = 0u32;
+    if want_in {
+        events |= libc::EPOLLIN as u32;
+    }
+    if want_out {
+        events |= libc::EPOLLOUT as u32;
+    }
+    let was_armed = exec.pty_in_armed || exec.pty_out_armed;
+    let will_arm = want_in || want_out;
+    let res = match (was_armed, will_arm) {
+        (false, false) => Ok(()),
+        (false, true) => epoll_add(epoll_fd, pty.as_raw_fd(), events),
+        (true, false) => epoll_del(epoll_fd, pty.as_raw_fd()),
+        (true, true) => epoll_mod(epoll_fd, pty.as_raw_fd(), events),
+    };
+    if res.is_ok() {
+        exec.pty_in_armed = want_in;
+        exec.pty_out_armed = want_out;
+    }
+}
+
+fn sync_stdin_epoll(epoll_fd: RawFd, exec: &mut ActiveExec) {
+    let Some(stdin) = exec.stdin_fd.as_ref() else {
+        return;
+    };
+    let want_out = !exec.stdin_buf.is_empty();
+    if want_out && !exec.stdin_out_armed {
+        if epoll_add(epoll_fd, stdin.as_raw_fd(), libc::EPOLLOUT as u32).is_ok() {
+            exec.stdin_out_armed = true;
+        }
+    } else if !want_out && exec.stdin_out_armed {
+        let _ = epoll_del(epoll_fd, stdin.as_raw_fd());
+        exec.stdin_out_armed = false;
+    }
+}
+
+fn pause_pipe(epoll_fd: RawFd, exec: &mut ActiveExec, kind: PipeKind) {
+    match kind {
+        PipeKind::Stdout => {
+            if !exec.stdout_paused
+                && let Some(fd) = exec.stdout_fd.as_ref()
+            {
+                let _ = epoll_del(epoll_fd, fd.as_raw_fd());
+                exec.stdout_paused = true;
+            }
+        }
+        PipeKind::Stderr => {
+            if !exec.stderr_paused
+                && let Some(fd) = exec.stderr_fd.as_ref()
+            {
+                let _ = epoll_del(epoll_fd, fd.as_raw_fd());
+                exec.stderr_paused = true;
+            }
+        }
+        PipeKind::PtyMaster => {
+            exec.stdout_paused = true;
+            sync_pty_epoll(epoll_fd, exec);
+        }
+        PipeKind::Stdin => {}
     }
 }
 
@@ -577,6 +896,10 @@ fn resume_exec_pipes(epoll_fd: RawFd, exec: &mut ActiveExec) {
         let _ = epoll_add(epoll_fd, fd.as_raw_fd(), libc::EPOLLIN as u32);
         exec.stderr_paused = false;
     }
+    if exec.stdout_paused && exec.pty_fd.is_some() {
+        exec.stdout_paused = false;
+        sync_pty_epoll(epoll_fd, exec);
+    }
 }
 
 fn close_single_pipe(
@@ -585,18 +908,53 @@ fn close_single_pipe(
     exec: &mut ActiveExec,
     kind: PipeKind,
 ) {
-    let (slot, paused) = match kind {
-        PipeKind::Stdout => (&mut exec.stdout_fd, &mut exec.stdout_paused),
-        PipeKind::Stderr => (&mut exec.stderr_fd, &mut exec.stderr_paused),
-    };
-    if let Some(fd) = slot.take() {
-        let raw = fd.as_raw_fd();
-        fd_to_pipe.remove(&raw);
-        if !*paused {
-            let _ = epoll_del(epoll_fd, raw);
+    match kind {
+        PipeKind::Stdout => {
+            if let Some(fd) = exec.stdout_fd.take() {
+                let raw = fd.as_raw_fd();
+                fd_to_pipe.remove(&raw);
+                if !exec.stdout_paused {
+                    let _ = epoll_del(epoll_fd, raw);
+                }
+                exec.stdout_paused = false;
+                drop(fd);
+            }
         }
-        *paused = false;
-        drop(fd);
+        PipeKind::Stderr => {
+            if let Some(fd) = exec.stderr_fd.take() {
+                let raw = fd.as_raw_fd();
+                fd_to_pipe.remove(&raw);
+                if !exec.stderr_paused {
+                    let _ = epoll_del(epoll_fd, raw);
+                }
+                exec.stderr_paused = false;
+                drop(fd);
+            }
+        }
+        PipeKind::Stdin => {
+            if let Some(fd) = exec.stdin_fd.take() {
+                let raw = fd.as_raw_fd();
+                fd_to_pipe.remove(&raw);
+                if exec.stdin_out_armed {
+                    let _ = epoll_del(epoll_fd, raw);
+                    exec.stdin_out_armed = false;
+                }
+                drop(fd);
+            }
+        }
+        PipeKind::PtyMaster => {
+            if let Some(fd) = exec.pty_fd.take() {
+                let raw = fd.as_raw_fd();
+                fd_to_pipe.remove(&raw);
+                if exec.pty_in_armed || exec.pty_out_armed {
+                    let _ = epoll_del(epoll_fd, raw);
+                    exec.pty_in_armed = false;
+                    exec.pty_out_armed = false;
+                }
+                exec.stdout_paused = false;
+                drop(fd);
+            }
+        }
     }
 }
 
@@ -607,6 +965,8 @@ fn close_exec_pipes(
 ) {
     close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::Stdout);
     close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::Stderr);
+    close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::Stdin);
+    close_single_pipe(epoll_fd, fd_to_pipe, exec, PipeKind::PtyMaster);
 }
 
 fn decode_wait_status(status: libc::c_int) -> (i32, i32, ExecExitStatus) {
@@ -665,10 +1025,27 @@ fn send_error(ctrl: &mut PortChannel, epoch_id: u64, req_id: u64, code: ErrorCod
     }
 }
 
-/// Spawn a child in its own process group (`setpgid(0, 0)`) with non-blocking stdout/stderr pipes
-/// using `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)` to avoid page-table duplication and CoW faults
-/// on the agent's address space.
-fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), String> {
+enum SpawnedIo {
+    Pipes {
+        stdout: OwnedFd,
+        stderr: OwnedFd,
+        stdin: OwnedFd,
+    },
+    Pty {
+        master: OwnedFd,
+    },
+}
+
+struct PreparedChild {
+    c_cwd: Option<CString>,
+    prog_path: CString,
+    _c_argv: Vec<CString>,
+    _c_env_entries: Vec<CString>,
+    argv_ptrs: Vec<*const libc::c_char>,
+    envp_ptrs: Vec<*const libc::c_char>,
+}
+
+fn prepare_child(req: &ExecStart) -> Result<PreparedChild, String> {
     let c_argv: Vec<CString> = req
         .argv
         .iter()
@@ -689,6 +1066,10 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
         }
         merged_env.insert(k.clone(), v.clone());
     }
+    if req.tty && !merged_env.contains_key("TERM") {
+        merged_env.insert("TERM".to_string(), "xterm-256color".to_string());
+    }
+
     let c_env_entries: Vec<CString> = merged_env
         .iter()
         .map(|(k, v)| CString::new(format!("{k}={v}")).map_err(|_| "env contains NUL".to_string()))
@@ -732,10 +1113,35 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
     let mut argv_ptrs: Vec<*const libc::c_char> = c_argv.iter().map(|s| s.as_ptr()).collect();
     argv_ptrs.push(ptr::null());
 
+    Ok(PreparedChild {
+        c_cwd,
+        prog_path,
+        _c_argv: c_argv,
+        _c_env_entries: c_env_entries,
+        argv_ptrs,
+        envp_ptrs,
+    })
+}
+
+fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, SpawnedIo), String> {
+    let prep = prepare_child(req)?;
+    if req.tty {
+        spawn_pty_child(&prep, req.cols, req.rows)
+    } else {
+        spawn_pipe_child(&prep)
+    }
+}
+
+/// Spawn a non-PTY child in its own process group (`setpgid(0, 0)`) with non-blocking
+/// stdin/stdout/stderr pipes using `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
+fn spawn_pipe_child(prep: &PreparedChild) -> Result<(libc::pid_t, SpawnedIo), String> {
+    let (in_r_raw, in_w) = make_pipe(libc::O_CLOEXEC)?;
     let (out_r, out_w_raw) = make_pipe(libc::O_CLOEXEC)?;
     let (err_r, err_w_raw) = make_pipe(libc::O_CLOEXEC)?;
+    let in_r = ensure_fd_above_stdio(in_r_raw)?;
     let out_w = ensure_fd_above_stdio(out_w_raw)?;
     let err_w = ensure_fd_above_stdio(err_w_raw)?;
+    let _ = set_nonblock_cloexec(in_w.as_raw_fd());
     let _ = set_nonblock_cloexec(out_r.as_raw_fd());
     let _ = set_nonblock_cloexec(err_r.as_raw_fd());
 
@@ -744,6 +1150,8 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
         argv: *const *const libc::c_char,
         envp: *const *const libc::c_char,
         cwd: *const libc::c_char,
+        in_r: RawFd,
+        in_w: RawFd,
         out_r: RawFd,
         out_w: RawFd,
         err_r: RawFd,
@@ -767,19 +1175,14 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
 
             let _ = libc::setpgid(0, 0);
 
+            libc::close(args.in_w);
             libc::close(args.out_r);
             libc::close(args.err_r);
 
-            let devnull = libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY);
-            if devnull >= 0 {
-                libc::dup2(devnull, libc::STDIN_FILENO);
-                if devnull > 2 {
-                    libc::close(devnull);
-                }
-            }
-
+            libc::dup2(args.in_r, libc::STDIN_FILENO);
             libc::dup2(args.out_w, libc::STDOUT_FILENO);
             libc::dup2(args.err_w, libc::STDERR_FILENO);
+            libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0);
             libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0);
             libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, 0);
 
@@ -803,10 +1206,12 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
     }
 
     let mut args = CloneChildArgs {
-        prog: prog_path.as_ptr(),
-        argv: argv_ptrs.as_ptr(),
-        envp: envp_ptrs.as_ptr(),
-        cwd: c_cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        prog: prep.prog_path.as_ptr(),
+        argv: prep.argv_ptrs.as_ptr(),
+        envp: prep.envp_ptrs.as_ptr(),
+        cwd: prep.c_cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        in_r: in_r.as_raw_fd(),
+        in_w: in_w.as_raw_fd(),
         out_r: out_r.as_raw_fd(),
         out_w: out_w.as_raw_fd(),
         err_r: err_r.as_raw_fd(),
@@ -814,7 +1219,6 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
         child_errno: std::sync::atomic::AtomicI32::new(0),
     };
 
-    // Dedicated 16-byte-aligned child stack for `clone(CLONE_VM | CLONE_VFORK | SIGCHLD)`.
     #[repr(align(16))]
     struct ChildStack([u8; 32 * 1024]);
     let mut stack = ChildStack([0u8; 32 * 1024]);
@@ -845,17 +1249,16 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
         ));
     }
 
-    // --- Parent process (resumes only after child `execve` or `_exit`) ---
     // SAFETY: valid child pid.
     unsafe {
         let _ = libc::setpgid(pid, pid);
     }
+    drop(in_r);
     drop(out_w);
     drop(err_w);
 
     let child_err = args.child_errno.load(std::sync::atomic::Ordering::Acquire);
     if child_err != 0 {
-        // Reap the failed child synchronously so it never leaks.
         // SAFETY: valid child pid we just spawned.
         unsafe {
             let mut st = 0;
@@ -867,7 +1270,164 @@ fn spawn_child(req: &ExecStart) -> Result<(libc::pid_t, OwnedFd, OwnedFd), Strin
         ));
     }
 
-    Ok((pid, out_r, err_r))
+    Ok((
+        pid,
+        SpawnedIo::Pipes {
+            stdout: out_r,
+            stderr: err_r,
+            stdin: in_w,
+        },
+    ))
+}
+
+/// Spawn a child attached to a fresh PTY slave (`setsid` + `TIOCSCTTY` + `tcsetpgrp`).
+fn spawn_pty_child(
+    prep: &PreparedChild,
+    cols: u16,
+    rows: u16,
+) -> Result<(libc::pid_t, SpawnedIo), String> {
+    let pair = pty::open_pty(cols, rows)?;
+    let master = pair.master;
+    let slave = ensure_fd_above_stdio(pair.slave)?;
+
+    struct PtyCloneArgs {
+        prog: *const libc::c_char,
+        argv: *const *const libc::c_char,
+        envp: *const *const libc::c_char,
+        cwd: *const libc::c_char,
+        master_fd: RawFd,
+        slave_fd: RawFd,
+        child_errno: std::sync::atomic::AtomicI32,
+    }
+
+    extern "C" fn pty_child_entry(raw_arg: *mut libc::c_void) -> libc::c_int {
+        // SAFETY: `raw_arg` points to parent's stack-allocated `PtyCloneArgs`, alive while
+        // `CLONE_VFORK` suspends parent until `execve` or `_exit`.
+        let args = unsafe { &*(raw_arg.cast::<PtyCloneArgs>()) };
+        // SAFETY: `pty_child_entry` executes only async-signal-safe syscalls on parent-prepared
+        // pointers and fds, ending in `execve` or `_exit`.
+        unsafe {
+            let mut empty: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&raw mut empty);
+            libc::sigprocmask(libc::SIG_SETMASK, &raw const empty, ptr::null_mut());
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+            libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            libc::signal(libc::SIGWINCH, libc::SIG_DFL);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::signal(libc::SIGQUIT, libc::SIG_DFL);
+            libc::signal(libc::SIGTSTP, libc::SIG_DFL);
+            libc::signal(libc::SIGTTIN, libc::SIG_DFL);
+            libc::signal(libc::SIGTTOU, libc::SIG_DFL);
+
+            libc::close(args.master_fd);
+
+            if libc::setsid() < 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EPERM);
+                args.child_errno
+                    .store(err, std::sync::atomic::Ordering::Release);
+                libc::_exit(127);
+            }
+
+            if libc::ioctl(args.slave_fd, libc::TIOCSCTTY as _, 0) != 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::EPERM);
+                args.child_errno
+                    .store(err, std::sync::atomic::Ordering::Release);
+                libc::_exit(127);
+            }
+
+            let pid = libc::getpid();
+            let _ = libc::tcsetpgrp(args.slave_fd, pid);
+
+            libc::dup2(args.slave_fd, libc::STDIN_FILENO);
+            libc::dup2(args.slave_fd, libc::STDOUT_FILENO);
+            libc::dup2(args.slave_fd, libc::STDERR_FILENO);
+            libc::fcntl(libc::STDIN_FILENO, libc::F_SETFD, 0);
+            libc::fcntl(libc::STDOUT_FILENO, libc::F_SETFD, 0);
+            libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, 0);
+            if args.slave_fd > libc::STDERR_FILENO {
+                libc::close(args.slave_fd);
+            }
+
+            if !args.cwd.is_null() && libc::chdir(args.cwd) != 0 {
+                let err = io::Error::last_os_error()
+                    .raw_os_error()
+                    .unwrap_or(libc::ENOENT);
+                args.child_errno
+                    .store(err, std::sync::atomic::Ordering::Release);
+                libc::_exit(127);
+            }
+
+            libc::execve(args.prog, args.argv, args.envp);
+            let err = io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::ENOENT);
+            args.child_errno
+                .store(err, std::sync::atomic::Ordering::Release);
+            libc::_exit(127);
+        }
+    }
+
+    let mut args = PtyCloneArgs {
+        prog: prep.prog_path.as_ptr(),
+        argv: prep.argv_ptrs.as_ptr(),
+        envp: prep.envp_ptrs.as_ptr(),
+        cwd: prep.c_cwd.as_ref().map_or(ptr::null(), |c| c.as_ptr()),
+        master_fd: master.as_raw_fd(),
+        slave_fd: slave.as_raw_fd(),
+        child_errno: std::sync::atomic::AtomicI32::new(0),
+    };
+
+    #[repr(align(16))]
+    struct ChildStack([u8; 32 * 1024]);
+    let mut stack = ChildStack([0u8; 32 * 1024]);
+    // SAFETY: stack grows downward on x86_64/aarch64; top pointer is 16-byte aligned.
+    let stack_top = unsafe {
+        stack
+            .0
+            .as_mut_ptr()
+            .add(stack.0.len())
+            .cast::<libc::c_void>()
+    };
+
+    // SAFETY: single-threaded process; `CLONE_VFORK` suspends parent until `execve` or `_exit`,
+    // without mutating parent memory other than `args.child_errno`.
+    let pid = unsafe {
+        libc::clone(
+            pty_child_entry,
+            stack_top,
+            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+            (&raw mut args).cast::<libc::c_void>(),
+        )
+    };
+    if pid < 0 {
+        return Err(format!(
+            "clone(vfork) for PTY failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+
+    // Close slave fd in parent immediately so master sees EIO/HUP when child exits.
+    drop(slave);
+
+    let child_err = args.child_errno.load(std::sync::atomic::Ordering::Acquire);
+    if child_err != 0 {
+        // SAFETY: valid child pid we just spawned.
+        unsafe {
+            let mut st = 0;
+            libc::waitpid(pid, &raw mut st, 0);
+        }
+        return Err(format!(
+            "pty exec failed: {}",
+            io::Error::from_raw_os_error(child_err)
+        ));
+    }
+
+    Ok((pid, SpawnedIo::Pty { master }))
 }
 
 fn ensure_fd_above_stdio(fd: OwnedFd) -> Result<OwnedFd, String> {
@@ -908,6 +1468,18 @@ pub fn epoll_add(epoll_fd: RawFd, fd: RawFd, events: u32) -> io::Result<()> {
     Ok(())
 }
 
+pub fn epoll_mod(epoll_fd: RawFd, fd: RawFd, events: u32) -> io::Result<()> {
+    let mut ev = libc::epoll_event {
+        events,
+        u64: u64::try_from(fd).unwrap_or(0),
+    };
+    // SAFETY: valid epoll_fd and target fd.
+    if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_MOD, fd, &raw mut ev) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn epoll_del(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
     // SAFETY: valid epoll_fd and target fd.
     if unsafe { libc::epoll_ctl(epoll_fd, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) } != 0 {
@@ -918,8 +1490,9 @@ pub fn epoll_del(epoll_fd: RawFd, fd: RawFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::io::Read;
+
+    use super::*;
 
     #[test]
     fn spawn_child_skips_directory_matching_binary_in_path() {
@@ -938,17 +1511,22 @@ mod tests {
                 format!("{}:/usr/bin:/bin", dir.display()),
             )],
             initial_data_credit: 0,
+            tty: false,
+            cols: 0,
+            rows: 0,
         };
-        let (pid, out_r, _err_r) = spawn_child(&req).expect("should skip dir and exec /bin/echo");
+        let (pid, io_handles) = spawn_child(&req).expect("should skip dir and exec /bin/echo");
+        let SpawnedIo::Pipes { stdout, .. } = io_handles else {
+            panic!("expected non-PTY pipe IO");
+        };
 
-        // Reap child and read stdout.
         let mut status = 0;
         // SAFETY: valid child pid.
         unsafe {
             libc::waitpid(pid, &raw mut status, 0);
         }
         let mut out = String::new();
-        let mut f = std::fs::File::from(out_r);
+        let mut f = std::fs::File::from(stdout);
         let _ = f.read_to_string(&mut out);
         let _ = std::fs::remove_dir_all(&dir);
 

@@ -125,6 +125,7 @@ pub enum MsgType {
     CopyStart = 0x07,
     CopyAck = 0x08,
     CopyDone = 0x09,
+    PtyResize = 0x0A,
     Error = 0x0F,
 
     // Port 1: Data (`pumice.data`, /dev/vport0p1)
@@ -136,6 +137,7 @@ pub enum MsgType {
     NetOpenAck = 0x25,
     NetData = 0x26,
     NetClose = 0x27,
+    ExecStdin = 0x28,
 }
 
 impl MsgType {
@@ -176,6 +178,7 @@ impl TryFrom<u8> for MsgType {
             0x07 => Ok(Self::CopyStart),
             0x08 => Ok(Self::CopyAck),
             0x09 => Ok(Self::CopyDone),
+            0x0A => Ok(Self::PtyResize),
             0x0F => Ok(Self::Error),
             0x20 => Ok(Self::ExecStdout),
             0x21 => Ok(Self::ExecStderr),
@@ -185,6 +188,7 @@ impl TryFrom<u8> for MsgType {
             0x25 => Ok(Self::NetOpenAck),
             0x26 => Ok(Self::NetData),
             0x27 => Ok(Self::NetClose),
+            0x28 => Ok(Self::ExecStdin),
             other => Err(WireError::UnknownMsgType(other)),
         }
     }
@@ -444,6 +448,10 @@ impl<'a> Reader<'a> {
         Ok(n)
     }
 
+    const fn remaining(&self) -> usize {
+        self.buf.len().saturating_sub(self.pos)
+    }
+
     fn finish(self) -> Result<(), WireError> {
         let rem = self.buf.len().saturating_sub(self.pos);
         if rem != 0 {
@@ -546,13 +554,16 @@ impl Pong {
 }
 
 /// `MsgType::ExecStart` (host -> guest)
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecStart {
     pub timeout_ms: u64,
     pub cwd: String,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
     pub initial_data_credit: u32,
+    pub tty: bool,
+    pub cols: u16,
+    pub rows: u16,
 }
 
 impl ExecStart {
@@ -570,6 +581,11 @@ impl ExecStart {
             write_string(&mut out, v)?;
         }
         out.extend_from_slice(&self.initial_data_credit.to_le_bytes());
+        if self.tty || self.cols != 0 || self.rows != 0 {
+            out.push(u8::from(self.tty));
+            out.extend_from_slice(&self.cols.to_le_bytes());
+            out.extend_from_slice(&self.rows.to_le_bytes());
+        }
         Ok(out)
     }
 
@@ -590,6 +606,23 @@ impl ExecStart {
             env.push((k, v));
         }
         let initial_data_credit = r.read_u32()?;
+        let (tty, cols, rows) = if r.remaining() == 0 {
+            (false, 0, 0)
+        } else {
+            let tty = match r.read_u8()? {
+                0 => false,
+                1 => true,
+                other => {
+                    return Err(WireError::InvalidEnumValue(
+                        "ExecStart.tty",
+                        u32::from(other),
+                    ));
+                }
+            };
+            let cols = r.read_u16()?;
+            let rows = r.read_u16()?;
+            (tty, cols, rows)
+        };
         r.finish()?;
         Ok(Self {
             timeout_ms,
@@ -597,6 +630,41 @@ impl ExecStart {
             argv,
             env,
             initial_data_credit,
+            tty,
+            cols,
+            rows,
+        })
+    }
+}
+
+/// `MsgType::PtyResize` (host -> guest on Port 0)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PtyResize {
+    pub exec_id: u64,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl PtyResize {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12);
+        out.extend_from_slice(&self.exec_id.to_le_bytes());
+        out.extend_from_slice(&self.cols.to_le_bytes());
+        out.extend_from_slice(&self.rows.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let exec_id = r.read_u64()?;
+        let cols = r.read_u16()?;
+        let rows = r.read_u16()?;
+        r.finish()?;
+        Ok(Self {
+            exec_id,
+            cols,
+            rows,
         })
     }
 }
@@ -1115,6 +1183,49 @@ impl NetClose {
     }
 }
 
+/// `MsgType::ExecStdin` (host -> guest on Port 1)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecStdin {
+    pub exec_id: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+}
+
+impl ExecStdin {
+    /// Fixed header prefix size inside an `ExecStdin` payload (`exec_id` + `eof`).
+    pub const PREFIX_LEN: usize = 9;
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let total = Self::PREFIX_LEN.saturating_add(self.data.len());
+        let total_u32 = u32::try_from(total).map_err(|_| WireError::PayloadTooLarge(u32::MAX))?;
+        if total_u32 > MAX_FRAME_PAYLOAD {
+            return Err(WireError::PayloadTooLarge(total_u32));
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.exec_id.to_le_bytes());
+        out.push(u8::from(self.eof));
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let exec_id = r.read_u64()?;
+        let eof = match r.read_u8()? {
+            0 => false,
+            1 => true,
+            other => {
+                return Err(WireError::InvalidEnumValue(
+                    "ExecStdin.eof",
+                    u32::from(other),
+                ));
+            }
+        };
+        let data = bytes[Self::PREFIX_LEN..].to_vec();
+        Ok(Self { exec_id, data, eof })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1157,6 +1268,7 @@ mod tests {
             MsgType::CopyStart,
             MsgType::CopyAck,
             MsgType::CopyDone,
+            MsgType::PtyResize,
             MsgType::Error,
         ];
         for mt in ctrl {
@@ -1175,6 +1287,7 @@ mod tests {
             MsgType::NetOpenAck,
             MsgType::NetData,
             MsgType::NetClose,
+            MsgType::ExecStdin,
         ];
         for mt in data {
             assert!(mt.is_data());
@@ -1210,8 +1323,49 @@ mod tests {
                 ("EMPTY".into(), String::new()),
             ],
             initial_data_credit: 262_144,
+            tty: false,
+            cols: 0,
+            rows: 0,
         };
-        assert_eq!(ExecStart::decode(&exec.encode().unwrap()).unwrap(), exec);
+        let legacy_encoded = exec.encode().unwrap();
+        assert_eq!(ExecStart::decode(&legacy_encoded).unwrap(), exec);
+
+        let exec_pty = ExecStart {
+            tty: true,
+            cols: 120,
+            rows: 40,
+            ..exec.clone()
+        };
+        let pty_encoded = exec_pty.encode().unwrap();
+        assert_eq!(pty_encoded.len(), legacy_encoded.len() + 5);
+        assert_eq!(ExecStart::decode(&pty_encoded).unwrap(), exec_pty);
+
+        let resize = PtyResize {
+            exec_id: 42,
+            cols: 132,
+            rows: 50,
+        };
+        assert_eq!(PtyResize::decode(&resize.encode()).unwrap(), resize);
+
+        let stdin_data = ExecStdin {
+            exec_id: 42,
+            data: b"ls -la\n".to_vec(),
+            eof: false,
+        };
+        assert_eq!(
+            ExecStdin::decode(&stdin_data.encode().unwrap()).unwrap(),
+            stdin_data
+        );
+
+        let stdin_eof = ExecStdin {
+            exec_id: 42,
+            data: Vec::new(),
+            eof: true,
+        };
+        assert_eq!(
+            ExecStdin::decode(&stdin_eof.encode().unwrap()).unwrap(),
+            stdin_eof
+        );
 
         let cancel = ExecCancel {
             signal: 9,
@@ -1418,6 +1572,8 @@ mod tests {
             let _ = NetOpenAck::decode(&buf);
             let _ = NetData::decode(&buf);
             let _ = NetClose::decode(&buf);
+            let _ = PtyResize::decode(&buf);
+            let _ = ExecStdin::decode(&buf);
         }
 
         // Oversized NetData rejected
@@ -1448,5 +1604,69 @@ mod tests {
         huge_len.extend_from_slice(&0u64.to_le_bytes()); // timeout_ms
         huge_len.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // cwd len
         assert_eq!(ExecStart::decode(&huge_len), Err(WireError::UnexpectedEof));
+    }
+
+    #[test]
+    fn exec_start_backward_compat_and_pty_validation() {
+        // Legacy 5-field payload (no tty/cols/rows suffix) decodes with defaults.
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&1_000u64.to_le_bytes());
+        write_string(&mut legacy, "/tmp").unwrap();
+        write_count(&mut legacy, 1).unwrap();
+        write_string(&mut legacy, "/bin/sh").unwrap();
+        write_count(&mut legacy, 0).unwrap();
+        legacy.extend_from_slice(&65_536u32.to_le_bytes());
+
+        let decoded = ExecStart::decode(&legacy).unwrap();
+        assert_eq!(
+            decoded,
+            ExecStart {
+                timeout_ms: 1_000,
+                cwd: "/tmp".to_string(),
+                argv: vec!["/bin/sh".to_string()],
+                env: Vec::new(),
+                initial_data_credit: 65_536,
+                tty: false,
+                cols: 0,
+                rows: 0,
+            }
+        );
+        // Re-encoding non-PTY default produces exact same legacy bytes.
+        assert_eq!(decoded.encode().unwrap(), legacy);
+
+        // Truncated PTY suffix is rejected.
+        let mut truncated = legacy.clone();
+        truncated.extend_from_slice(&[1, 80, 0]);
+        assert_eq!(ExecStart::decode(&truncated), Err(WireError::UnexpectedEof));
+
+        // Invalid tty discriminant is rejected.
+        let mut bad_tty = legacy.clone();
+        bad_tty.extend_from_slice(&[2, 80, 0, 24, 0]);
+        assert_eq!(
+            ExecStart::decode(&bad_tty),
+            Err(WireError::InvalidEnumValue("ExecStart.tty", 2))
+        );
+
+        // Trailing bytes after PTY suffix are rejected.
+        let mut extra = legacy;
+        extra.extend_from_slice(&[1, 80, 0, 24, 0, 0xFF]);
+        assert_eq!(ExecStart::decode(&extra), Err(WireError::TrailingBytes(1)));
+
+        // ExecStdin validation: invalid eof flag & oversized payload.
+        let mut bad_stdin = vec![0u8; 9];
+        bad_stdin[8] = 7;
+        assert_eq!(
+            ExecStdin::decode(&bad_stdin),
+            Err(WireError::InvalidEnumValue("ExecStdin.eof", 7))
+        );
+        let huge_stdin = ExecStdin {
+            exec_id: 1,
+            data: vec![0u8; MAX_FRAME_PAYLOAD as usize],
+            eof: false,
+        };
+        assert!(matches!(
+            huge_stdin.encode(),
+            Err(WireError::PayloadTooLarge(_))
+        ));
     }
 }

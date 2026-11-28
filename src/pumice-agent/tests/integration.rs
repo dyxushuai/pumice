@@ -21,9 +21,9 @@ use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use pumice_proto::wire::{
     AgentReady, CancelReason, CopyAck, CopyDirection, CopyDone, CopyFormat, CopyStart, ErrorCode,
-    ErrorPayload, ExecCancel, ExecExit, ExecExitStatus, ExecStart, FLAG_EOF, FLAG_NONE, FlowCredit,
-    Frame, MsgType, NetClose, NetCloseReason, NetData, NetOpen, NetOpenAck, PROTOCOL_VERSION, Ping,
-    Pong,
+    ErrorPayload, ExecCancel, ExecExit, ExecExitStatus, ExecStart, ExecStdin, FLAG_EOF, FLAG_NONE,
+    FlowCredit, Frame, MsgType, NetClose, NetCloseReason, NetData, NetOpen, NetOpenAck,
+    PROTOCOL_VERSION, Ping, Pong, PtyResize,
 };
 
 struct TestHarness {
@@ -282,6 +282,7 @@ fn exec_streams_stdout_stderr_env_cwd_and_exit() {
         env: vec![("MY_TEST_VAR".into(), "pumice_ok".into())],
         timeout_ms: 5_000,
         initial_data_credit: 256 * 1024,
+        ..Default::default()
     };
     let f = Frame::new(MsgType::ExecStart, FLAG_NONE, 3, 100, req.encode().unwrap()).unwrap();
     h.send_ctrl(&f);
@@ -337,6 +338,7 @@ fn exec_streams_stdout_stderr_env_cwd_and_exit() {
         env: vec![],
         timeout_ms: 0,
         initial_data_credit: 0,
+        ..Default::default()
     };
     h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 3, 101, bad.encode().unwrap()).unwrap());
     let bad_reply = h.recv_ctrl(Duration::from_secs(2));
@@ -356,12 +358,15 @@ fn exec_cancel_during_stdout_flood_never_blocks_port0() {
         argv: vec![
             "/bin/sh".into(),
             "-c".into(),
-            "while true; do printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done".into(),
+            "while true; do printf \
+             'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\\n'; done"
+                .into(),
         ],
         cwd: String::new(),
         env: vec![],
         timeout_ms: 30_000,
         initial_data_credit: 1024 * 1024,
+        ..Default::default()
     };
     h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 5, 200, req.encode().unwrap()).unwrap());
 
@@ -429,6 +434,7 @@ fn exec_timeout_kills_process_group() {
         env: vec![],
         timeout_ms: 120,
         initial_data_credit: 65_536,
+        ..Default::default()
     };
     h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 300, req.encode().unwrap()).unwrap());
 
@@ -445,7 +451,8 @@ fn background_daemon_survives_main_exit_and_orphans_are_reaped() {
     let pid_file = h._dir.path().join("daemon.pid");
     let pid_file_str = pid_file.to_str().unwrap().to_string();
 
-    // Case 1: Detached daemon that INHERITS stdout/stderr (tests 50ms drain grace + non-kill survival).
+    // Case 1: Detached daemon that INHERITS stdout/stderr (tests 50ms drain grace + non-kill
+    // survival).
     let cmd = format!("(sleep 15) & echo $! > {pid_file_str}; echo main-done");
     let req = ExecStart {
         argv: vec!["/bin/sh".into(), "-c".into(), cmd],
@@ -453,6 +460,7 @@ fn background_daemon_survives_main_exit_and_orphans_are_reaped() {
         env: vec![],
         timeout_ms: 5_000,
         initial_data_credit: 65_536,
+        ..Default::default()
     };
     let t0 = Instant::now();
     h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 400, req.encode().unwrap()).unwrap());
@@ -520,6 +528,7 @@ fn background_daemon_survives_main_exit_and_orphans_are_reaped() {
                 env: vec![],
                 timeout_ms: 5_000,
                 initial_data_credit: 65_536,
+                ..Default::default()
             }
             .encode()
             .unwrap(),
@@ -1171,4 +1180,476 @@ fn proxy_tunnel_handles_rst_at_zero_credit_without_spinning_and_streams_upload()
     }
     writer.join().unwrap();
     assert_eq!(received, upload);
+}
+
+#[test]
+fn exec_pty_interactive_stdin_resize_and_merged_output() {
+    let mut h = TestHarness::spawn("pty-interactive");
+
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "stty size; echo err-via-tty >&2; read line; echo \"got:$line\"; stty size".into(),
+        ],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 256 * 1024,
+        tty: true,
+        cols: 90,
+        rows: 30,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 700, req.encode().unwrap()).unwrap());
+
+    // Wait for initial `stty size` ("30 90") and merged stderr ("err-via-tty") on ExecStdout.
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial PTY output; got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            assert_eq!(df.header.msg_type, MsgType::ExecStdout);
+            out.extend_from_slice(&df.payload);
+            let s = String::from_utf8_lossy(&out);
+            if s.contains("30 90") && s.contains("err-via-tty") {
+                break;
+            }
+        }
+    }
+
+    // Live-resize PTY on Port 0, then Ping/Pong barrier to ensure TIOCSWINSZ ran before stdin.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::PtyResize,
+            FLAG_NONE,
+            1,
+            700,
+            PtyResize {
+                exec_id: 700,
+                cols: 132,
+                rows: 48,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            1,
+            701,
+            Ping { nonce: 99 }.encode(),
+        )
+        .unwrap(),
+    );
+    let pong = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(pong.header.msg_type, MsgType::Pong);
+    assert_eq!(Pong::decode(&pong.payload).unwrap().nonce, 99);
+
+    // Send interactive stdin on Port 1 to unblock `read line`.
+    h.send_data(
+        &Frame::new(
+            MsgType::ExecStdin,
+            FLAG_NONE,
+            1,
+            700,
+            ExecStdin {
+                exec_id: 700,
+                data: b"hello-pty\n".to_vec(),
+                eof: false,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(3));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    assert_eq!(exit_frame.header.req_id, 700);
+    let exit = ExecExit::decode(&exit_frame.payload).unwrap();
+    assert_eq!(exit.status, ExecExitStatus::Exited);
+    assert_eq!(exit.exit_code, 0);
+
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_eof && err_eof) && Instant::now() < drain_deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    out.extend_from_slice(&df.payload);
+                    if df.header.is_eof() {
+                        out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    assert!(df.payload.is_empty());
+                    if df.header.is_eof() {
+                        err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+    }
+    assert!(out_eof && err_eof);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("got:hello-pty"), "output was: {text:?}");
+    assert!(text.contains("48 132"), "resized stty missing: {text:?}");
+
+    // PtyResize for an unknown exec_id returns NotFound.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::PtyResize,
+            FLAG_NONE,
+            1,
+            702,
+            PtyResize {
+                exec_id: 9999,
+                cols: 80,
+                rows: 24,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let err_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(err_frame.header.msg_type, MsgType::Error);
+    assert_eq!(
+        ErrorPayload::decode(&err_frame.payload).unwrap().code,
+        ErrorCode::NotFound
+    );
+}
+
+#[test]
+fn exec_non_pty_stdin_pipe_and_pty_eof_work_cleanly() {
+    let mut h = TestHarness::spawn("stdin-both");
+
+    // 1. Non-PTY fast path (`tty: false`) with streaming ExecStdin + EOF to `cat`.
+    let non_pty = ExecStart {
+        argv: vec!["/bin/cat".into()],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 65_536,
+        ..Default::default()
+    };
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecStart,
+            FLAG_NONE,
+            2,
+            800,
+            non_pty.encode().unwrap(),
+        )
+        .unwrap(),
+    );
+
+    // Verify PtyResize against non-PTY session returns InvalidArgument.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::PtyResize,
+            FLAG_NONE,
+            2,
+            801,
+            PtyResize {
+                exec_id: 800,
+                cols: 80,
+                rows: 24,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let err_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(err_frame.header.msg_type, MsgType::Error);
+    assert_eq!(
+        ErrorPayload::decode(&err_frame.payload).unwrap().code,
+        ErrorCode::InvalidArgument
+    );
+
+    h.send_data(
+        &Frame::new(
+            MsgType::ExecStdin,
+            FLAG_NONE,
+            2,
+            800,
+            ExecStdin {
+                exec_id: 800,
+                data: b"alpha-".to_vec(),
+                eof: false,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    h.send_data(
+        &Frame::new(
+            MsgType::ExecStdin,
+            FLAG_EOF,
+            2,
+            800,
+            ExecStdin {
+                exec_id: 800,
+                data: b"beta\n".to_vec(),
+                eof: true,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let exit1 = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit1.header.msg_type, MsgType::ExecExit);
+    assert_eq!(exit1.header.req_id, 800);
+    assert_eq!(ExecExit::decode(&exit1.payload).unwrap().exit_code, 0);
+
+    let mut non_pty_out = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_eof && err_eof) && Instant::now() < deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    non_pty_out.extend_from_slice(&df.payload);
+                    if df.header.is_eof() {
+                        out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    if df.header.is_eof() {
+                        err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+    }
+    assert!(out_eof && err_eof);
+    assert_eq!(non_pty_out, b"alpha-beta\n");
+
+    // 2. PTY mode (`tty: true`) with `ExecStdin { eof: true }` terminating `cat`.
+    let pty_cat = ExecStart {
+        argv: vec!["/bin/cat".into()],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 65_536,
+        tty: true,
+        cols: 80,
+        rows: 24,
+    };
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecStart,
+            FLAG_NONE,
+            2,
+            802,
+            pty_cat.encode().unwrap(),
+        )
+        .unwrap(),
+    );
+    h.send_data(
+        &Frame::new(
+            MsgType::ExecStdin,
+            FLAG_EOF,
+            2,
+            802,
+            ExecStdin {
+                exec_id: 802,
+                data: b"pty-eof-ok\n".to_vec(),
+                eof: true,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let exit2 = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit2.header.msg_type, MsgType::ExecExit);
+    assert_eq!(exit2.header.req_id, 802);
+    assert_eq!(ExecExit::decode(&exit2.payload).unwrap().exit_code, 0);
+
+    let mut pty_out = Vec::new();
+    let mut pty_out_eof = false;
+    let mut pty_err_eof = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !(pty_out_eof && pty_err_eof) && Instant::now() < deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    pty_out.extend_from_slice(&df.payload);
+                    if df.header.is_eof() {
+                        pty_out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    if df.header.is_eof() {
+                        pty_err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+    }
+    assert!(pty_out_eof && pty_err_eof);
+    let pty_str = String::from_utf8_lossy(&pty_out);
+    assert!(
+        pty_str.contains("pty-eof-ok"),
+        "pty output was: {pty_str:?}"
+    );
+}
+
+#[test]
+fn exec_large_stdin_pipeline_buffers_and_flushes_cleanly() {
+    let mut h = TestHarness::spawn("large-stdin");
+
+    let req = ExecStart {
+        argv: vec!["/bin/cat".into()],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 512 * 1024,
+        ..Default::default()
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 850, req.encode().unwrap()).unwrap());
+
+    // Send 160 KiB (> 64 KiB Linux pipe capacity) in 32 KiB chunks to exercise EPOLLOUT queuing.
+    let payload: Vec<u8> = (0usize..(160 * 1024))
+        .map(|i| u8::try_from((i * 13 + 5) % 251).unwrap())
+        .collect();
+    for (idx, chunk) in payload.chunks(32 * 1024).enumerate() {
+        let is_last = (idx + 1) * 32 * 1024 >= payload.len();
+        h.send_data(
+            &Frame::new(
+                MsgType::ExecStdin,
+                if is_last { FLAG_EOF } else { FLAG_NONE },
+                1,
+                850,
+                ExecStdin {
+                    exec_id: 850,
+                    data: chunk.to_vec(),
+                    eof: is_last,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+
+    let mut received = Vec::new();
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let mut exit_seen = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !(out_eof && err_eof && exit_seen) && Instant::now() < deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(20)) {
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    received.extend_from_slice(&df.payload);
+                    if df.header.is_eof() {
+                        out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    if df.header.is_eof() {
+                        err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+        if !exit_seen && let Some(cf) = h.try_recv_ctrl(Duration::from_millis(10)) {
+            assert_eq!(cf.header.msg_type, MsgType::ExecExit);
+            assert_eq!(ExecExit::decode(&cf.payload).unwrap().exit_code, 0);
+            exit_seen = true;
+        }
+    }
+    assert!(out_eof && err_eof && exit_seen);
+    assert_eq!(received, payload);
+}
+
+#[test]
+fn exec_pty_flood_never_blocks_port0_and_cancels_cleanly() {
+    let mut h = TestHarness::spawn("pty-flood");
+
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "while true; do printf 'PTYFLOOD_LINE\\n'; done".into(),
+        ],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 30_000,
+        initial_data_credit: 1024 * 1024,
+        tty: true,
+        cols: 80,
+        rows: 24,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 3, 900, req.encode().unwrap()).unwrap());
+
+    std::thread::sleep(Duration::from_millis(100));
+
+    // Port 0 PtyResize + Ping must succeed immediately while PTY output is flooding Port 1.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::PtyResize,
+            FLAG_NONE,
+            3,
+            901,
+            PtyResize {
+                exec_id: 900,
+                cols: 100,
+                rows: 40,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            3,
+            902,
+            Ping { nonce: 12345 }.encode(),
+        )
+        .unwrap(),
+    );
+    let pong = h.recv_ctrl(Duration::from_millis(500));
+    assert_eq!(pong.header.msg_type, MsgType::Pong);
+    assert_eq!(Pong::decode(&pong.payload).unwrap().nonce, 12345);
+
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecCancel,
+            FLAG_NONE,
+            3,
+            900,
+            ExecCancel {
+                signal: libc::SIGHUP,
+                reason: CancelReason::UserCancelled,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let exit = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit.header.msg_type, MsgType::ExecExit);
+    assert_eq!(
+        ExecExit::decode(&exit.payload).unwrap().status,
+        ExecExitStatus::Cancelled
+    );
 }

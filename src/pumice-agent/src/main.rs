@@ -7,20 +7,20 @@
 mod copy;
 mod exec;
 mod init;
+mod pty;
 mod transport;
 mod tunnel;
 
-use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
-use std::ptr;
 use std::time::Duration;
+use std::{io, ptr};
 
 use pumice_proto::wire::{
     AgentReady, CopyStart, DEFAULT_PROXY_LISTEN_PORT, ErrorCode, ErrorPayload, ExecCancel,
-    ExecStart, FLAG_NONE, FlowCredit, Frame, MsgType, NetClose, NetData, NetOpenAck,
-    PROTOCOL_VERSION, Ping, Pong,
+    ExecStart, ExecStdin, FLAG_NONE, FlowCredit, Frame, MsgType, NetClose, NetData, NetOpenAck,
+    PROTOCOL_VERSION, Ping, Pong, PtyResize,
 };
 
 use crate::copy::CopyManager;
@@ -346,7 +346,7 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
             } else if tunnel_mgr.listener_fd() == Some(fd) {
                 tunnel_mgr.handle_accept(ep_raw, &mut data, current_epoch);
             } else if let Some((req_id, kind)) = exec_mgr.lookup_pipe_fd(fd) {
-                exec_mgr.handle_pipe_event(ep_raw, &mut ctrl, &mut data, req_id, kind);
+                exec_mgr.handle_pipe_event(ep_raw, &mut ctrl, &mut data, req_id, kind, ev.events);
             } else if let Some(conn_id) = tunnel_mgr.lookup_conn_fd(fd) {
                 tunnel_mgr.handle_conn_event(ep_raw, &mut data, conn_id, ev.events);
             }
@@ -443,6 +443,16 @@ fn dispatch_control_frame(
                 &e.to_string(),
             ),
         },
+        MsgType::PtyResize => match PtyResize::decode(&frame.payload) {
+            Ok(resize) => exec_mgr.resize_pty(ctrl, epoch_id, req_id, resize),
+            Err(e) => send_wire_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidFrame,
+                &e.to_string(),
+            ),
+        },
         other => send_wire_error(
             ctrl,
             epoch_id,
@@ -470,6 +480,21 @@ fn dispatch_data_frame(
 
     match frame.header.msg_type {
         MsgType::CopyChunk => copy_mgr.handle_chunk(ctrl, data, frame),
+        MsgType::ExecStdin => match ExecStdin::decode(&frame.payload) {
+            Ok(mut msg) => {
+                if is_eof {
+                    msg.eof = true;
+                }
+                exec_mgr.handle_stdin(epoll_fd, req_id, msg);
+            }
+            Err(e) => send_wire_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidFrame,
+                &e.to_string(),
+            ),
+        },
         MsgType::FlowCredit => match FlowCredit::decode(&frame.payload) {
             Ok(fc) => {
                 exec_mgr.add_flow_credit(epoll_fd, data, req_id, fc.credit_bytes);

@@ -1,0 +1,20 @@
+[package]
+name = "pumice-disk"
+version = "0.1.0"
+edition = "2024"
+description = "Host-side CoW persistent workspace disk tier for Pumice."
+license = "Apache-2.0"
+
+[lib]
+name = "pumice_disk"
+path = "src/lib.rs"
+
+[dependencies]
+libc = "0.2.191"
+thiserror = "2.0.21"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints]
+workspace = true
