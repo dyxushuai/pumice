@@ -35,6 +35,12 @@ class CommandExitStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMMAND_EXIT_STATUS_TIMED_OUT: _ClassVar[CommandExitStatus]
     COMMAND_EXIT_STATUS_SPAWN_ERROR: _ClassVar[CommandExitStatus]
 
+class ProxyUpstreamTlsMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PROXY_UPSTREAM_TLS_MODE_UNSPECIFIED: _ClassVar[ProxyUpstreamTlsMode]
+    PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED: _ClassVar[ProxyUpstreamTlsMode]
+    PROXY_UPSTREAM_TLS_MODE_MATCHED_HOSTS: _ClassVar[ProxyUpstreamTlsMode]
+
 class WorkspaceDiffKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     WORKSPACE_DIFF_KIND_UNSPECIFIED: _ClassVar[WorkspaceDiffKind]
@@ -55,6 +61,19 @@ class WorkspaceGitMergeMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     WORKSPACE_GIT_MERGE_MODE_NONE: _ClassVar[WorkspaceGitMergeMode]
     WORKSPACE_GIT_MERGE_MODE_WORKING_TREE: _ClassVar[WorkspaceGitMergeMode]
     WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH: _ClassVar[WorkspaceGitMergeMode]
+
+class DiskCloneMethod(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    DISK_CLONE_METHOD_UNSPECIFIED: _ClassVar[DiskCloneMethod]
+    DISK_CLONE_METHOD_REFLINK: _ClassVar[DiskCloneMethod]
+    DISK_CLONE_METHOD_SPARSE_COPY: _ClassVar[DiskCloneMethod]
+
+class PtySessionState(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    PTY_SESSION_STATE_UNSPECIFIED: _ClassVar[PtySessionState]
+    PTY_SESSION_STATE_ATTACHED: _ClassVar[PtySessionState]
+    PTY_SESSION_STATE_DETACHED: _ClassVar[PtySessionState]
+    PTY_SESSION_STATE_EXITED: _ClassVar[PtySessionState]
 SANDBOX_STATE_UNSPECIFIED: SandboxState
 SANDBOX_STATE_STARTING: SandboxState
 SANDBOX_STATE_READY: SandboxState
@@ -74,6 +93,9 @@ COMMAND_EXIT_STATUS_SIGNALED: CommandExitStatus
 COMMAND_EXIT_STATUS_CANCELLED: CommandExitStatus
 COMMAND_EXIT_STATUS_TIMED_OUT: CommandExitStatus
 COMMAND_EXIT_STATUS_SPAWN_ERROR: CommandExitStatus
+PROXY_UPSTREAM_TLS_MODE_UNSPECIFIED: ProxyUpstreamTlsMode
+PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED: ProxyUpstreamTlsMode
+PROXY_UPSTREAM_TLS_MODE_MATCHED_HOSTS: ProxyUpstreamTlsMode
 WORKSPACE_DIFF_KIND_UNSPECIFIED: WorkspaceDiffKind
 WORKSPACE_DIFF_KIND_ADDED: WorkspaceDiffKind
 WORKSPACE_DIFF_KIND_DELETED: WorkspaceDiffKind
@@ -86,6 +108,13 @@ WORKSPACE_GIT_MERGE_MODE_UNSPECIFIED: WorkspaceGitMergeMode
 WORKSPACE_GIT_MERGE_MODE_NONE: WorkspaceGitMergeMode
 WORKSPACE_GIT_MERGE_MODE_WORKING_TREE: WorkspaceGitMergeMode
 WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH: WorkspaceGitMergeMode
+DISK_CLONE_METHOD_UNSPECIFIED: DiskCloneMethod
+DISK_CLONE_METHOD_REFLINK: DiskCloneMethod
+DISK_CLONE_METHOD_SPARSE_COPY: DiskCloneMethod
+PTY_SESSION_STATE_UNSPECIFIED: PtySessionState
+PTY_SESSION_STATE_ATTACHED: PtySessionState
+PTY_SESSION_STATE_DETACHED: PtySessionState
+PTY_SESSION_STATE_EXITED: PtySessionState
 
 class SecretPlaceholderConfig(_message.Message):
     __slots__ = ("name", "allowed_hosts", "host_env_var", "host_file_path", "placeholder", "inject_query", "inject_body")
@@ -106,16 +135,26 @@ class SecretPlaceholderConfig(_message.Message):
     def __init__(self, name: _Optional[str] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., host_env_var: _Optional[str] = ..., host_file_path: _Optional[str] = ..., placeholder: _Optional[str] = ..., inject_query: _Optional[bool] = ..., inject_body: _Optional[bool] = ...) -> None: ...
 
 class NetworkConfig(_message.Message):
-    __slots__ = ("enabled", "allowed_hosts", "secrets", "deny_connect")
+    __slots__ = ("enabled", "allowed_hosts", "secrets", "deny_connect", "upstream_tls_mode", "upstream_tls_hosts", "enable_mitm", "mitm_hosts", "mitm_ca_guest_path")
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_HOSTS_FIELD_NUMBER: _ClassVar[int]
     SECRETS_FIELD_NUMBER: _ClassVar[int]
     DENY_CONNECT_FIELD_NUMBER: _ClassVar[int]
+    UPSTREAM_TLS_MODE_FIELD_NUMBER: _ClassVar[int]
+    UPSTREAM_TLS_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    ENABLE_MITM_FIELD_NUMBER: _ClassVar[int]
+    MITM_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    MITM_CA_GUEST_PATH_FIELD_NUMBER: _ClassVar[int]
     enabled: bool
     allowed_hosts: _containers.RepeatedScalarFieldContainer[str]
     secrets: _containers.RepeatedCompositeFieldContainer[SecretPlaceholderConfig]
     deny_connect: bool
-    def __init__(self, enabled: _Optional[bool] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secrets: _Optional[_Iterable[_Union[SecretPlaceholderConfig, _Mapping]]] = ..., deny_connect: _Optional[bool] = ...) -> None: ...
+    upstream_tls_mode: ProxyUpstreamTlsMode
+    upstream_tls_hosts: _containers.RepeatedScalarFieldContainer[str]
+    enable_mitm: bool
+    mitm_hosts: _containers.RepeatedScalarFieldContainer[str]
+    mitm_ca_guest_path: str
+    def __init__(self, enabled: _Optional[bool] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secrets: _Optional[_Iterable[_Union[SecretPlaceholderConfig, _Mapping]]] = ..., deny_connect: _Optional[bool] = ..., upstream_tls_mode: _Optional[_Union[ProxyUpstreamTlsMode, str]] = ..., upstream_tls_hosts: _Optional[_Iterable[str]] = ..., enable_mitm: _Optional[bool] = ..., mitm_hosts: _Optional[_Iterable[str]] = ..., mitm_ca_guest_path: _Optional[str] = ...) -> None: ...
 
 class WorkspaceConfig(_message.Message):
     __slots__ = ("host_repo_path", "mount_path", "read_only_anchor", "branch", "git_repo")
@@ -131,8 +170,18 @@ class WorkspaceConfig(_message.Message):
     git_repo: bool
     def __init__(self, host_repo_path: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only_anchor: _Optional[bool] = ..., branch: _Optional[str] = ..., git_repo: _Optional[bool] = ...) -> None: ...
 
+class PersistentDiskConfig(_message.Message):
+    __slots__ = ("disk_id", "mount_path", "read_only")
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
+    READ_ONLY_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    mount_path: str
+    read_only: bool
+    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ...) -> None: ...
+
 class SandboxNetworkInfo(_message.Message):
-    __slots__ = ("enabled", "proxy_url", "allowed_hosts", "secret_names", "secret_placeholders", "deny_connect")
+    __slots__ = ("enabled", "proxy_url", "allowed_hosts", "secret_names", "secret_placeholders", "deny_connect", "upstream_tls_mode", "mitm_enabled", "mitm_ca_cert_pem", "mitm_ca_guest_path", "mitm_hosts")
     class SecretPlaceholdersEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -146,13 +195,23 @@ class SandboxNetworkInfo(_message.Message):
     SECRET_NAMES_FIELD_NUMBER: _ClassVar[int]
     SECRET_PLACEHOLDERS_FIELD_NUMBER: _ClassVar[int]
     DENY_CONNECT_FIELD_NUMBER: _ClassVar[int]
+    UPSTREAM_TLS_MODE_FIELD_NUMBER: _ClassVar[int]
+    MITM_ENABLED_FIELD_NUMBER: _ClassVar[int]
+    MITM_CA_CERT_PEM_FIELD_NUMBER: _ClassVar[int]
+    MITM_CA_GUEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    MITM_HOSTS_FIELD_NUMBER: _ClassVar[int]
     enabled: bool
     proxy_url: str
     allowed_hosts: _containers.RepeatedScalarFieldContainer[str]
     secret_names: _containers.RepeatedScalarFieldContainer[str]
     secret_placeholders: _containers.ScalarMap[str, str]
     deny_connect: bool
-    def __init__(self, enabled: _Optional[bool] = ..., proxy_url: _Optional[str] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secret_names: _Optional[_Iterable[str]] = ..., secret_placeholders: _Optional[_Mapping[str, str]] = ..., deny_connect: _Optional[bool] = ...) -> None: ...
+    upstream_tls_mode: ProxyUpstreamTlsMode
+    mitm_enabled: bool
+    mitm_ca_cert_pem: str
+    mitm_ca_guest_path: str
+    mitm_hosts: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, enabled: _Optional[bool] = ..., proxy_url: _Optional[str] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secret_names: _Optional[_Iterable[str]] = ..., secret_placeholders: _Optional[_Mapping[str, str]] = ..., deny_connect: _Optional[bool] = ..., upstream_tls_mode: _Optional[_Union[ProxyUpstreamTlsMode, str]] = ..., mitm_enabled: _Optional[bool] = ..., mitm_ca_cert_pem: _Optional[str] = ..., mitm_ca_guest_path: _Optional[str] = ..., mitm_hosts: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class SandboxWorkspaceInfo(_message.Message):
     __slots__ = ("branch", "mount_path", "base_commit", "head_commit", "tree_id", "host_repo_path")
@@ -170,20 +229,38 @@ class SandboxWorkspaceInfo(_message.Message):
     host_repo_path: str
     def __init__(self, branch: _Optional[str] = ..., mount_path: _Optional[str] = ..., base_commit: _Optional[str] = ..., head_commit: _Optional[str] = ..., tree_id: _Optional[str] = ..., host_repo_path: _Optional[str] = ...) -> None: ...
 
+class SandboxDiskInfo(_message.Message):
+    __slots__ = ("disk_id", "mount_path", "read_only", "device_path")
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
+    READ_ONLY_FIELD_NUMBER: _ClassVar[int]
+    DEVICE_PATH_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    mount_path: str
+    read_only: bool
+    device_path: str
+    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ..., device_path: _Optional[str] = ...) -> None: ...
+
 class PtyConfig(_message.Message):
-    __slots__ = ("enabled", "rows", "cols", "term")
+    __slots__ = ("enabled", "rows", "cols", "term", "session_id", "detach_on_disconnect", "replay_bytes")
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     ROWS_FIELD_NUMBER: _ClassVar[int]
     COLS_FIELD_NUMBER: _ClassVar[int]
     TERM_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    DETACH_ON_DISCONNECT_FIELD_NUMBER: _ClassVar[int]
+    REPLAY_BYTES_FIELD_NUMBER: _ClassVar[int]
     enabled: bool
     rows: int
     cols: int
     term: str
-    def __init__(self, enabled: _Optional[bool] = ..., rows: _Optional[int] = ..., cols: _Optional[int] = ..., term: _Optional[str] = ...) -> None: ...
+    session_id: str
+    detach_on_disconnect: bool
+    replay_bytes: int
+    def __init__(self, enabled: _Optional[bool] = ..., rows: _Optional[int] = ..., cols: _Optional[int] = ..., term: _Optional[str] = ..., session_id: _Optional[str] = ..., detach_on_disconnect: _Optional[bool] = ..., replay_bytes: _Optional[int] = ...) -> None: ...
 
 class SandboxInfo(_message.Message):
-    __slots__ = ("id", "name", "state", "parent_checkpoint_id", "epoch_id", "vcpu_count", "mem_size_mib", "created_at_unix_ms", "labels", "vmm_pid", "exit_reason", "serial_log_tail", "rollback_count", "last_rollback_us", "network", "workspace")
+    __slots__ = ("id", "name", "state", "parent_checkpoint_id", "epoch_id", "vcpu_count", "mem_size_mib", "created_at_unix_ms", "labels", "vmm_pid", "exit_reason", "serial_log_tail", "rollback_count", "last_rollback_us", "network", "workspace", "disk")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -207,6 +284,7 @@ class SandboxInfo(_message.Message):
     LAST_ROLLBACK_US_FIELD_NUMBER: _ClassVar[int]
     NETWORK_FIELD_NUMBER: _ClassVar[int]
     WORKSPACE_FIELD_NUMBER: _ClassVar[int]
+    DISK_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     state: SandboxState
@@ -223,7 +301,8 @@ class SandboxInfo(_message.Message):
     last_rollback_us: int
     network: SandboxNetworkInfo
     workspace: SandboxWorkspaceInfo
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[SandboxState, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., epoch_id: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., vmm_pid: _Optional[int] = ..., exit_reason: _Optional[str] = ..., serial_log_tail: _Optional[str] = ..., rollback_count: _Optional[int] = ..., last_rollback_us: _Optional[int] = ..., network: _Optional[_Union[SandboxNetworkInfo, _Mapping]] = ..., workspace: _Optional[_Union[SandboxWorkspaceInfo, _Mapping]] = ...) -> None: ...
+    disk: SandboxDiskInfo
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[SandboxState, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., epoch_id: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., vmm_pid: _Optional[int] = ..., exit_reason: _Optional[str] = ..., serial_log_tail: _Optional[str] = ..., rollback_count: _Optional[int] = ..., last_rollback_us: _Optional[int] = ..., network: _Optional[_Union[SandboxNetworkInfo, _Mapping]] = ..., workspace: _Optional[_Union[SandboxWorkspaceInfo, _Mapping]] = ..., disk: _Optional[_Union[SandboxDiskInfo, _Mapping]] = ...) -> None: ...
 
 class CheckpointInfo(_message.Message):
     __slots__ = ("id", "name", "source_sandbox_id", "vcpu_count", "mem_size_mib", "memory_file_bytes", "created_at_unix_ms", "ref_count", "labels", "asset_version", "parent_checkpoint_id", "depth", "child_count", "descendant_ref_count")
@@ -317,7 +396,7 @@ class GetCapabilitiesResponse(_message.Message):
     def __init__(self, daemon_version: _Optional[str] = ..., wire_protocol_version: _Optional[int] = ..., api_version: _Optional[str] = ..., host_arch: _Optional[str] = ..., kvm_available: _Optional[bool] = ..., asset_version: _Optional[str] = ..., assets_ready: _Optional[bool] = ..., default_vcpu_count: _Optional[int] = ..., default_mem_size_mib: _Optional[int] = ..., default_command_timeout_ms: _Optional[int] = ..., capabilities: _Optional[_Union[CapabilityFlags, _Mapping]] = ...) -> None: ...
 
 class CreateSandboxRequest(_message.Message):
-    __slots__ = ("name", "vcpu_count", "mem_size_mib", "env", "labels", "assets_dir", "boot_timeout_ms", "network", "workspace")
+    __slots__ = ("name", "vcpu_count", "mem_size_mib", "env", "labels", "assets_dir", "boot_timeout_ms", "network", "workspace", "disk")
     class EnvEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -341,6 +420,7 @@ class CreateSandboxRequest(_message.Message):
     BOOT_TIMEOUT_MS_FIELD_NUMBER: _ClassVar[int]
     NETWORK_FIELD_NUMBER: _ClassVar[int]
     WORKSPACE_FIELD_NUMBER: _ClassVar[int]
+    DISK_FIELD_NUMBER: _ClassVar[int]
     name: str
     vcpu_count: int
     mem_size_mib: int
@@ -350,7 +430,8 @@ class CreateSandboxRequest(_message.Message):
     boot_timeout_ms: int
     network: NetworkConfig
     workspace: WorkspaceConfig
-    def __init__(self, name: _Optional[str] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., env: _Optional[_Mapping[str, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., assets_dir: _Optional[str] = ..., boot_timeout_ms: _Optional[int] = ..., network: _Optional[_Union[NetworkConfig, _Mapping]] = ..., workspace: _Optional[_Union[WorkspaceConfig, _Mapping]] = ...) -> None: ...
+    disk: PersistentDiskConfig
+    def __init__(self, name: _Optional[str] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., env: _Optional[_Mapping[str, str]] = ..., labels: _Optional[_Mapping[str, str]] = ..., assets_dir: _Optional[str] = ..., boot_timeout_ms: _Optional[int] = ..., network: _Optional[_Union[NetworkConfig, _Mapping]] = ..., workspace: _Optional[_Union[WorkspaceConfig, _Mapping]] = ..., disk: _Optional[_Union[PersistentDiskConfig, _Mapping]] = ...) -> None: ...
 
 class CreateSandboxResponse(_message.Message):
     __slots__ = ("sandbox", "boot_us")
@@ -431,6 +512,26 @@ class RunCommandRequest(_message.Message):
     timeout_ms: int
     pty: PtyConfig
     def __init__(self, sandbox_id: _Optional[str] = ..., argv: _Optional[_Iterable[str]] = ..., env: _Optional[_Mapping[str, str]] = ..., cwd: _Optional[str] = ..., timeout_ms: _Optional[int] = ..., pty: _Optional[_Union[PtyConfig, _Mapping]] = ...) -> None: ...
+
+class PtyResizeRequest(_message.Message):
+    __slots__ = ("cols", "rows")
+    COLS_FIELD_NUMBER: _ClassVar[int]
+    ROWS_FIELD_NUMBER: _ClassVar[int]
+    cols: int
+    rows: int
+    def __init__(self, cols: _Optional[int] = ..., rows: _Optional[int] = ...) -> None: ...
+
+class RunInteractiveRequest(_message.Message):
+    __slots__ = ("start", "stdin", "stdin_eof", "resize")
+    START_FIELD_NUMBER: _ClassVar[int]
+    STDIN_FIELD_NUMBER: _ClassVar[int]
+    STDIN_EOF_FIELD_NUMBER: _ClassVar[int]
+    RESIZE_FIELD_NUMBER: _ClassVar[int]
+    start: RunCommandRequest
+    stdin: bytes
+    stdin_eof: bool
+    resize: PtyResizeRequest
+    def __init__(self, start: _Optional[_Union[RunCommandRequest, _Mapping]] = ..., stdin: _Optional[bytes] = ..., stdin_eof: _Optional[bool] = ..., resize: _Optional[_Union[PtyResizeRequest, _Mapping]] = ...) -> None: ...
 
 class CommandExit(_message.Message):
     __slots__ = ("exit_code", "signal", "status", "duration_ms", "error_message")
@@ -597,7 +698,7 @@ class RemoveCheckpointResponse(_message.Message):
     def __init__(self, checkpoint_id: _Optional[str] = ..., removed_checkpoint_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ForkSandboxRequest(_message.Message):
-    __slots__ = ("checkpoint_id", "name", "labels", "prewarm_hot_pages", "network", "workspace")
+    __slots__ = ("checkpoint_id", "name", "labels", "prewarm_hot_pages", "network", "workspace", "disk")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -611,13 +712,15 @@ class ForkSandboxRequest(_message.Message):
     PREWARM_HOT_PAGES_FIELD_NUMBER: _ClassVar[int]
     NETWORK_FIELD_NUMBER: _ClassVar[int]
     WORKSPACE_FIELD_NUMBER: _ClassVar[int]
+    DISK_FIELD_NUMBER: _ClassVar[int]
     checkpoint_id: str
     name: str
     labels: _containers.ScalarMap[str, str]
     prewarm_hot_pages: bool
     network: NetworkConfig
     workspace: WorkspaceConfig
-    def __init__(self, checkpoint_id: _Optional[str] = ..., name: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., prewarm_hot_pages: _Optional[bool] = ..., network: _Optional[_Union[NetworkConfig, _Mapping]] = ..., workspace: _Optional[_Union[WorkspaceConfig, _Mapping]] = ...) -> None: ...
+    disk: PersistentDiskConfig
+    def __init__(self, checkpoint_id: _Optional[str] = ..., name: _Optional[str] = ..., labels: _Optional[_Mapping[str, str]] = ..., prewarm_hot_pages: _Optional[bool] = ..., network: _Optional[_Union[NetworkConfig, _Mapping]] = ..., workspace: _Optional[_Union[WorkspaceConfig, _Mapping]] = ..., disk: _Optional[_Union[PersistentDiskConfig, _Mapping]] = ...) -> None: ...
 
 class ForkSandboxResponse(_message.Message):
     __slots__ = ("sandbox", "fork_us")
@@ -948,3 +1051,187 @@ class MergeBackWorkspaceResponse(_message.Message):
     git_branch: str
     git_commit_oid: str
     def __init__(self, applied: _Optional[bool] = ..., dry_run: _Optional[bool] = ..., base_tree: _Optional[str] = ..., target_tree: _Optional[str] = ..., stats: _Optional[_Union[WorkspaceDiffStats, _Mapping]] = ..., unified_patch: _Optional[str] = ..., conflicting_drift: _Optional[_Iterable[_Union[WorkspaceDriftEntry, _Mapping]]] = ..., non_conflicting_drift: _Optional[_Iterable[_Union[WorkspaceDriftEntry, _Mapping]]] = ..., git_branch: _Optional[str] = ..., git_commit_oid: _Optional[str] = ...) -> None: ...
+
+class DiskInfo(_message.Message):
+    __slots__ = ("id", "logical_bytes", "allocated_bytes", "created_at_unix_ms", "label", "attached_sandbox_id", "snapshots")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    LOGICAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    ATTACHED_SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOTS_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    logical_bytes: int
+    allocated_bytes: int
+    created_at_unix_ms: int
+    label: str
+    attached_sandbox_id: str
+    snapshots: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, id: _Optional[str] = ..., logical_bytes: _Optional[int] = ..., allocated_bytes: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., label: _Optional[str] = ..., attached_sandbox_id: _Optional[str] = ..., snapshots: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class CreateDiskRequest(_message.Message):
+    __slots__ = ("id", "size_bytes", "label")
+    ID_FIELD_NUMBER: _ClassVar[int]
+    SIZE_BYTES_FIELD_NUMBER: _ClassVar[int]
+    LABEL_FIELD_NUMBER: _ClassVar[int]
+    id: str
+    size_bytes: int
+    label: str
+    def __init__(self, id: _Optional[str] = ..., size_bytes: _Optional[int] = ..., label: _Optional[str] = ...) -> None: ...
+
+class CreateDiskResponse(_message.Message):
+    __slots__ = ("disk",)
+    DISK_FIELD_NUMBER: _ClassVar[int]
+    disk: DiskInfo
+    def __init__(self, disk: _Optional[_Union[DiskInfo, _Mapping]] = ...) -> None: ...
+
+class GetDiskRequest(_message.Message):
+    __slots__ = ("disk_id",)
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    def __init__(self, disk_id: _Optional[str] = ...) -> None: ...
+
+class GetDiskResponse(_message.Message):
+    __slots__ = ("disk",)
+    DISK_FIELD_NUMBER: _ClassVar[int]
+    disk: DiskInfo
+    def __init__(self, disk: _Optional[_Union[DiskInfo, _Mapping]] = ...) -> None: ...
+
+class ListDisksRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ListDisksResponse(_message.Message):
+    __slots__ = ("disks",)
+    DISKS_FIELD_NUMBER: _ClassVar[int]
+    disks: _containers.RepeatedCompositeFieldContainer[DiskInfo]
+    def __init__(self, disks: _Optional[_Iterable[_Union[DiskInfo, _Mapping]]] = ...) -> None: ...
+
+class DeleteDiskRequest(_message.Message):
+    __slots__ = ("disk_id",)
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    def __init__(self, disk_id: _Optional[str] = ...) -> None: ...
+
+class DeleteDiskResponse(_message.Message):
+    __slots__ = ("disk_id",)
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    def __init__(self, disk_id: _Optional[str] = ...) -> None: ...
+
+class SnapshotDiskRequest(_message.Message):
+    __slots__ = ("disk_id", "snapshot_id")
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    snapshot_id: str
+    def __init__(self, disk_id: _Optional[str] = ..., snapshot_id: _Optional[str] = ...) -> None: ...
+
+class SnapshotDiskResponse(_message.Message):
+    __slots__ = ("disk_id", "snapshot_id", "clone_method", "logical_bytes", "allocated_bytes")
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    CLONE_METHOD_FIELD_NUMBER: _ClassVar[int]
+    LOGICAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    snapshot_id: str
+    clone_method: DiskCloneMethod
+    logical_bytes: int
+    allocated_bytes: int
+    def __init__(self, disk_id: _Optional[str] = ..., snapshot_id: _Optional[str] = ..., clone_method: _Optional[_Union[DiskCloneMethod, str]] = ..., logical_bytes: _Optional[int] = ..., allocated_bytes: _Optional[int] = ...) -> None: ...
+
+class CloneDiskRequest(_message.Message):
+    __slots__ = ("source_disk_id", "source_snapshot_id", "new_disk_id")
+    SOURCE_DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    NEW_DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    source_disk_id: str
+    source_snapshot_id: str
+    new_disk_id: str
+    def __init__(self, source_disk_id: _Optional[str] = ..., source_snapshot_id: _Optional[str] = ..., new_disk_id: _Optional[str] = ...) -> None: ...
+
+class CloneDiskResponse(_message.Message):
+    __slots__ = ("disk", "clone_method")
+    DISK_FIELD_NUMBER: _ClassVar[int]
+    CLONE_METHOD_FIELD_NUMBER: _ClassVar[int]
+    disk: DiskInfo
+    clone_method: DiskCloneMethod
+    def __init__(self, disk: _Optional[_Union[DiskInfo, _Mapping]] = ..., clone_method: _Optional[_Union[DiskCloneMethod, str]] = ...) -> None: ...
+
+class RollbackDiskRequest(_message.Message):
+    __slots__ = ("disk_id", "snapshot_id")
+    DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    SNAPSHOT_ID_FIELD_NUMBER: _ClassVar[int]
+    disk_id: str
+    snapshot_id: str
+    def __init__(self, disk_id: _Optional[str] = ..., snapshot_id: _Optional[str] = ...) -> None: ...
+
+class RollbackDiskResponse(_message.Message):
+    __slots__ = ("disk", "clone_method")
+    DISK_FIELD_NUMBER: _ClassVar[int]
+    CLONE_METHOD_FIELD_NUMBER: _ClassVar[int]
+    disk: DiskInfo
+    clone_method: DiskCloneMethod
+    def __init__(self, disk: _Optional[_Union[DiskInfo, _Mapping]] = ..., clone_method: _Optional[_Union[DiskCloneMethod, str]] = ...) -> None: ...
+
+class PtySessionInfo(_message.Message):
+    __slots__ = ("session_id", "sandbox_id", "state", "argv", "cols", "rows", "term", "created_at_unix_ms", "last_attached_unix_ms", "buffered_bytes", "exit", "detach_on_disconnect")
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    STATE_FIELD_NUMBER: _ClassVar[int]
+    ARGV_FIELD_NUMBER: _ClassVar[int]
+    COLS_FIELD_NUMBER: _ClassVar[int]
+    ROWS_FIELD_NUMBER: _ClassVar[int]
+    TERM_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    LAST_ATTACHED_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    BUFFERED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    EXIT_FIELD_NUMBER: _ClassVar[int]
+    DETACH_ON_DISCONNECT_FIELD_NUMBER: _ClassVar[int]
+    session_id: str
+    sandbox_id: str
+    state: PtySessionState
+    argv: _containers.RepeatedScalarFieldContainer[str]
+    cols: int
+    rows: int
+    term: str
+    created_at_unix_ms: int
+    last_attached_unix_ms: int
+    buffered_bytes: int
+    exit: CommandExit
+    detach_on_disconnect: bool
+    def __init__(self, session_id: _Optional[str] = ..., sandbox_id: _Optional[str] = ..., state: _Optional[_Union[PtySessionState, str]] = ..., argv: _Optional[_Iterable[str]] = ..., cols: _Optional[int] = ..., rows: _Optional[int] = ..., term: _Optional[str] = ..., created_at_unix_ms: _Optional[int] = ..., last_attached_unix_ms: _Optional[int] = ..., buffered_bytes: _Optional[int] = ..., exit: _Optional[_Union[CommandExit, _Mapping]] = ..., detach_on_disconnect: _Optional[bool] = ...) -> None: ...
+
+class ListPtySessionsRequest(_message.Message):
+    __slots__ = ("sandbox_id",)
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    def __init__(self, sandbox_id: _Optional[str] = ...) -> None: ...
+
+class ListPtySessionsResponse(_message.Message):
+    __slots__ = ("sessions",)
+    SESSIONS_FIELD_NUMBER: _ClassVar[int]
+    sessions: _containers.RepeatedCompositeFieldContainer[PtySessionInfo]
+    def __init__(self, sessions: _Optional[_Iterable[_Union[PtySessionInfo, _Mapping]]] = ...) -> None: ...
+
+class ClosePtySessionRequest(_message.Message):
+    __slots__ = ("sandbox_id", "session_id", "signal")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    SIGNAL_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    session_id: str
+    signal: int
+    def __init__(self, sandbox_id: _Optional[str] = ..., session_id: _Optional[str] = ..., signal: _Optional[int] = ...) -> None: ...
+
+class ClosePtySessionResponse(_message.Message):
+    __slots__ = ("sandbox_id", "session_id", "closed")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    SESSION_ID_FIELD_NUMBER: _ClassVar[int]
+    CLOSED_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    session_id: str
+    closed: bool
+    def __init__(self, sandbox_id: _Optional[str] = ..., session_id: _Optional[str] = ..., closed: _Optional[bool] = ...) -> None: ...

@@ -147,6 +147,16 @@ class SandboxServiceStub:
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.SerializeToString,
                 response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.FromString,
                 _registered_method=True)
+        self.ListPtySessions = channel.unary_unary(
+                '/pumice.v1.SandboxService/ListPtySessions',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsResponse.FromString,
+                _registered_method=True)
+        self.ClosePtySession = channel.unary_unary(
+                '/pumice.v1.SandboxService/ClosePtySession',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionResponse.FromString,
+                _registered_method=True)
         self.CreateDisk = channel.unary_unary(
                 '/pumice.v1.SandboxService/CreateDisk',
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.CreateDiskRequest.SerializeToString,
@@ -344,6 +354,20 @@ class SandboxServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListPtySessions(self, request, context):
+        """List named persistent PTY sessions inside a sandbox.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ClosePtySession(self, request, context):
+        """Close (terminate and remove) a named persistent PTY session inside a sandbox.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def CreateDisk(self, request, context):
         """Create a sparse CoW persistent workspace disk (`pumice-disk`).
         """
@@ -505,6 +529,16 @@ def add_SandboxServiceServicer_to_server(servicer, server):
                     servicer.RunInteractive,
                     request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.FromString,
                     response_serializer=pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.SerializeToString,
+            ),
+            'ListPtySessions': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListPtySessions,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsResponse.SerializeToString,
+            ),
+            'ClosePtySession': grpc.unary_unary_rpc_method_handler(
+                    servicer.ClosePtySession,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionResponse.SerializeToString,
             ),
             'CreateDisk': grpc.unary_unary_rpc_method_handler(
                     servicer.CreateDisk,
@@ -1139,6 +1173,60 @@ class SandboxService:
             '/pumice.v1.SandboxService/RunInteractive',
             pumice_dot_v1_dot_sandbox__pb2.RunInteractiveRequest.SerializeToString,
             pumice_dot_v1_dot_sandbox__pb2.RunCommandEvent.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListPtySessions(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ListPtySessions',
+            pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ListPtySessionsResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ClosePtySession(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ClosePtySession',
+            pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ClosePtySessionResponse.FromString,
             options,
             channel_credentials,
             insecure,
