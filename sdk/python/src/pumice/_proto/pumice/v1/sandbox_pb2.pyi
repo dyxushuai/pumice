@@ -34,6 +34,27 @@ class CommandExitStatus(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     COMMAND_EXIT_STATUS_CANCELLED: _ClassVar[CommandExitStatus]
     COMMAND_EXIT_STATUS_TIMED_OUT: _ClassVar[CommandExitStatus]
     COMMAND_EXIT_STATUS_SPAWN_ERROR: _ClassVar[CommandExitStatus]
+
+class WorkspaceDiffKind(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    WORKSPACE_DIFF_KIND_UNSPECIFIED: _ClassVar[WorkspaceDiffKind]
+    WORKSPACE_DIFF_KIND_ADDED: _ClassVar[WorkspaceDiffKind]
+    WORKSPACE_DIFF_KIND_DELETED: _ClassVar[WorkspaceDiffKind]
+    WORKSPACE_DIFF_KIND_MODIFIED: _ClassVar[WorkspaceDiffKind]
+
+class WorkspaceDriftPolicy(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    WORKSPACE_DRIFT_POLICY_UNSPECIFIED: _ClassVar[WorkspaceDriftPolicy]
+    WORKSPACE_DRIFT_POLICY_FAIL_ON_CONFLICT: _ClassVar[WorkspaceDriftPolicy]
+    WORKSPACE_DRIFT_POLICY_FAIL_ON_ANY_DRIFT: _ClassVar[WorkspaceDriftPolicy]
+    WORKSPACE_DRIFT_POLICY_FORCE_OVERWRITE: _ClassVar[WorkspaceDriftPolicy]
+
+class WorkspaceGitMergeMode(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    WORKSPACE_GIT_MERGE_MODE_UNSPECIFIED: _ClassVar[WorkspaceGitMergeMode]
+    WORKSPACE_GIT_MERGE_MODE_NONE: _ClassVar[WorkspaceGitMergeMode]
+    WORKSPACE_GIT_MERGE_MODE_WORKING_TREE: _ClassVar[WorkspaceGitMergeMode]
+    WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH: _ClassVar[WorkspaceGitMergeMode]
 SANDBOX_STATE_UNSPECIFIED: SandboxState
 SANDBOX_STATE_STARTING: SandboxState
 SANDBOX_STATE_READY: SandboxState
@@ -53,24 +74,101 @@ COMMAND_EXIT_STATUS_SIGNALED: CommandExitStatus
 COMMAND_EXIT_STATUS_CANCELLED: CommandExitStatus
 COMMAND_EXIT_STATUS_TIMED_OUT: CommandExitStatus
 COMMAND_EXIT_STATUS_SPAWN_ERROR: CommandExitStatus
+WORKSPACE_DIFF_KIND_UNSPECIFIED: WorkspaceDiffKind
+WORKSPACE_DIFF_KIND_ADDED: WorkspaceDiffKind
+WORKSPACE_DIFF_KIND_DELETED: WorkspaceDiffKind
+WORKSPACE_DIFF_KIND_MODIFIED: WorkspaceDiffKind
+WORKSPACE_DRIFT_POLICY_UNSPECIFIED: WorkspaceDriftPolicy
+WORKSPACE_DRIFT_POLICY_FAIL_ON_CONFLICT: WorkspaceDriftPolicy
+WORKSPACE_DRIFT_POLICY_FAIL_ON_ANY_DRIFT: WorkspaceDriftPolicy
+WORKSPACE_DRIFT_POLICY_FORCE_OVERWRITE: WorkspaceDriftPolicy
+WORKSPACE_GIT_MERGE_MODE_UNSPECIFIED: WorkspaceGitMergeMode
+WORKSPACE_GIT_MERGE_MODE_NONE: WorkspaceGitMergeMode
+WORKSPACE_GIT_MERGE_MODE_WORKING_TREE: WorkspaceGitMergeMode
+WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH: WorkspaceGitMergeMode
+
+class SecretPlaceholderConfig(_message.Message):
+    __slots__ = ("name", "allowed_hosts", "host_env_var", "host_file_path", "placeholder", "inject_query", "inject_body")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    HOST_ENV_VAR_FIELD_NUMBER: _ClassVar[int]
+    HOST_FILE_PATH_FIELD_NUMBER: _ClassVar[int]
+    PLACEHOLDER_FIELD_NUMBER: _ClassVar[int]
+    INJECT_QUERY_FIELD_NUMBER: _ClassVar[int]
+    INJECT_BODY_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    allowed_hosts: _containers.RepeatedScalarFieldContainer[str]
+    host_env_var: str
+    host_file_path: str
+    placeholder: str
+    inject_query: bool
+    inject_body: bool
+    def __init__(self, name: _Optional[str] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., host_env_var: _Optional[str] = ..., host_file_path: _Optional[str] = ..., placeholder: _Optional[str] = ..., inject_query: _Optional[bool] = ..., inject_body: _Optional[bool] = ...) -> None: ...
 
 class NetworkConfig(_message.Message):
-    __slots__ = ("enabled", "allowed_hosts")
+    __slots__ = ("enabled", "allowed_hosts", "secrets", "deny_connect")
     ENABLED_FIELD_NUMBER: _ClassVar[int]
     ALLOWED_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    SECRETS_FIELD_NUMBER: _ClassVar[int]
+    DENY_CONNECT_FIELD_NUMBER: _ClassVar[int]
     enabled: bool
     allowed_hosts: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, enabled: _Optional[bool] = ..., allowed_hosts: _Optional[_Iterable[str]] = ...) -> None: ...
+    secrets: _containers.RepeatedCompositeFieldContainer[SecretPlaceholderConfig]
+    deny_connect: bool
+    def __init__(self, enabled: _Optional[bool] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secrets: _Optional[_Iterable[_Union[SecretPlaceholderConfig, _Mapping]]] = ..., deny_connect: _Optional[bool] = ...) -> None: ...
 
 class WorkspaceConfig(_message.Message):
-    __slots__ = ("host_repo_path", "mount_path", "read_only_anchor")
+    __slots__ = ("host_repo_path", "mount_path", "read_only_anchor", "branch", "git_repo")
     HOST_REPO_PATH_FIELD_NUMBER: _ClassVar[int]
     MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
     READ_ONLY_ANCHOR_FIELD_NUMBER: _ClassVar[int]
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GIT_REPO_FIELD_NUMBER: _ClassVar[int]
     host_repo_path: str
     mount_path: str
     read_only_anchor: bool
-    def __init__(self, host_repo_path: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only_anchor: _Optional[bool] = ...) -> None: ...
+    branch: str
+    git_repo: bool
+    def __init__(self, host_repo_path: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only_anchor: _Optional[bool] = ..., branch: _Optional[str] = ..., git_repo: _Optional[bool] = ...) -> None: ...
+
+class SandboxNetworkInfo(_message.Message):
+    __slots__ = ("enabled", "proxy_url", "allowed_hosts", "secret_names", "secret_placeholders", "deny_connect")
+    class SecretPlaceholdersEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    ENABLED_FIELD_NUMBER: _ClassVar[int]
+    PROXY_URL_FIELD_NUMBER: _ClassVar[int]
+    ALLOWED_HOSTS_FIELD_NUMBER: _ClassVar[int]
+    SECRET_NAMES_FIELD_NUMBER: _ClassVar[int]
+    SECRET_PLACEHOLDERS_FIELD_NUMBER: _ClassVar[int]
+    DENY_CONNECT_FIELD_NUMBER: _ClassVar[int]
+    enabled: bool
+    proxy_url: str
+    allowed_hosts: _containers.RepeatedScalarFieldContainer[str]
+    secret_names: _containers.RepeatedScalarFieldContainer[str]
+    secret_placeholders: _containers.ScalarMap[str, str]
+    deny_connect: bool
+    def __init__(self, enabled: _Optional[bool] = ..., proxy_url: _Optional[str] = ..., allowed_hosts: _Optional[_Iterable[str]] = ..., secret_names: _Optional[_Iterable[str]] = ..., secret_placeholders: _Optional[_Mapping[str, str]] = ..., deny_connect: _Optional[bool] = ...) -> None: ...
+
+class SandboxWorkspaceInfo(_message.Message):
+    __slots__ = ("branch", "mount_path", "base_commit", "head_commit", "tree_id", "host_repo_path")
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
+    BASE_COMMIT_FIELD_NUMBER: _ClassVar[int]
+    HEAD_COMMIT_FIELD_NUMBER: _ClassVar[int]
+    TREE_ID_FIELD_NUMBER: _ClassVar[int]
+    HOST_REPO_PATH_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    mount_path: str
+    base_commit: str
+    head_commit: str
+    tree_id: str
+    host_repo_path: str
+    def __init__(self, branch: _Optional[str] = ..., mount_path: _Optional[str] = ..., base_commit: _Optional[str] = ..., head_commit: _Optional[str] = ..., tree_id: _Optional[str] = ..., host_repo_path: _Optional[str] = ...) -> None: ...
 
 class PtyConfig(_message.Message):
     __slots__ = ("enabled", "rows", "cols", "term")
@@ -85,7 +183,7 @@ class PtyConfig(_message.Message):
     def __init__(self, enabled: _Optional[bool] = ..., rows: _Optional[int] = ..., cols: _Optional[int] = ..., term: _Optional[str] = ...) -> None: ...
 
 class SandboxInfo(_message.Message):
-    __slots__ = ("id", "name", "state", "parent_checkpoint_id", "epoch_id", "vcpu_count", "mem_size_mib", "created_at_unix_ms", "labels", "vmm_pid", "exit_reason", "serial_log_tail", "rollback_count", "last_rollback_us")
+    __slots__ = ("id", "name", "state", "parent_checkpoint_id", "epoch_id", "vcpu_count", "mem_size_mib", "created_at_unix_ms", "labels", "vmm_pid", "exit_reason", "serial_log_tail", "rollback_count", "last_rollback_us", "network", "workspace")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -107,6 +205,8 @@ class SandboxInfo(_message.Message):
     SERIAL_LOG_TAIL_FIELD_NUMBER: _ClassVar[int]
     ROLLBACK_COUNT_FIELD_NUMBER: _ClassVar[int]
     LAST_ROLLBACK_US_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
+    WORKSPACE_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     state: SandboxState
@@ -121,7 +221,9 @@ class SandboxInfo(_message.Message):
     serial_log_tail: str
     rollback_count: int
     last_rollback_us: int
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[SandboxState, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., epoch_id: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., vmm_pid: _Optional[int] = ..., exit_reason: _Optional[str] = ..., serial_log_tail: _Optional[str] = ..., rollback_count: _Optional[int] = ..., last_rollback_us: _Optional[int] = ...) -> None: ...
+    network: SandboxNetworkInfo
+    workspace: SandboxWorkspaceInfo
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[SandboxState, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., epoch_id: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., vmm_pid: _Optional[int] = ..., exit_reason: _Optional[str] = ..., serial_log_tail: _Optional[str] = ..., rollback_count: _Optional[int] = ..., last_rollback_us: _Optional[int] = ..., network: _Optional[_Union[SandboxNetworkInfo, _Mapping]] = ..., workspace: _Optional[_Union[SandboxWorkspaceInfo, _Mapping]] = ...) -> None: ...
 
 class CheckpointInfo(_message.Message):
     __slots__ = ("id", "name", "source_sandbox_id", "vcpu_count", "mem_size_mib", "memory_file_bytes", "created_at_unix_ms", "ref_count", "labels", "asset_version", "parent_checkpoint_id", "depth", "child_count", "descendant_ref_count")
@@ -542,3 +644,307 @@ class RollbackSandboxResponse(_message.Message):
     dirty_pages_discarded: int
     rollback_us: int
     def __init__(self, sandbox: _Optional[_Union[SandboxInfo, _Mapping]] = ..., epoch_id: _Optional[int] = ..., dirty_pages_discarded: _Optional[int] = ..., rollback_us: _Optional[int] = ...) -> None: ...
+
+class WorkspaceCommitInfo(_message.Message):
+    __slots__ = ("commit_id", "tree_id", "parents", "message", "author", "created_at_unix_ms", "metadata")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    COMMIT_ID_FIELD_NUMBER: _ClassVar[int]
+    TREE_ID_FIELD_NUMBER: _ClassVar[int]
+    PARENTS_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    AUTHOR_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    commit_id: str
+    tree_id: str
+    parents: _containers.RepeatedScalarFieldContainer[str]
+    message: str
+    author: str
+    created_at_unix_ms: int
+    metadata: _containers.ScalarMap[str, str]
+    def __init__(self, commit_id: _Optional[str] = ..., tree_id: _Optional[str] = ..., parents: _Optional[_Iterable[str]] = ..., message: _Optional[str] = ..., author: _Optional[str] = ..., created_at_unix_ms: _Optional[int] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class WorkspaceBranchInfo(_message.Message):
+    __slots__ = ("name", "head_commit_id", "tree_id", "message", "created_at_unix_ms", "metadata")
+    class MetadataEntry(_message.Message):
+        __slots__ = ("key", "value")
+        KEY_FIELD_NUMBER: _ClassVar[int]
+        VALUE_FIELD_NUMBER: _ClassVar[int]
+        key: str
+        value: str
+        def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    HEAD_COMMIT_ID_FIELD_NUMBER: _ClassVar[int]
+    TREE_ID_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    CREATED_AT_UNIX_MS_FIELD_NUMBER: _ClassVar[int]
+    METADATA_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    head_commit_id: str
+    tree_id: str
+    message: str
+    created_at_unix_ms: int
+    metadata: _containers.ScalarMap[str, str]
+    def __init__(self, name: _Optional[str] = ..., head_commit_id: _Optional[str] = ..., tree_id: _Optional[str] = ..., message: _Optional[str] = ..., created_at_unix_ms: _Optional[int] = ..., metadata: _Optional[_Mapping[str, str]] = ...) -> None: ...
+
+class WorkspaceDiffEntry(_message.Message):
+    __slots__ = ("path", "kind", "old_kind", "new_kind", "old_size", "new_size")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    KIND_FIELD_NUMBER: _ClassVar[int]
+    OLD_KIND_FIELD_NUMBER: _ClassVar[int]
+    NEW_KIND_FIELD_NUMBER: _ClassVar[int]
+    OLD_SIZE_FIELD_NUMBER: _ClassVar[int]
+    NEW_SIZE_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    kind: WorkspaceDiffKind
+    old_kind: str
+    new_kind: str
+    old_size: int
+    new_size: int
+    def __init__(self, path: _Optional[str] = ..., kind: _Optional[_Union[WorkspaceDiffKind, str]] = ..., old_kind: _Optional[str] = ..., new_kind: _Optional[str] = ..., old_size: _Optional[int] = ..., new_size: _Optional[int] = ...) -> None: ...
+
+class WorkspaceDiffStats(_message.Message):
+    __slots__ = ("added", "deleted", "modified", "bytes_added", "bytes_deleted")
+    ADDED_FIELD_NUMBER: _ClassVar[int]
+    DELETED_FIELD_NUMBER: _ClassVar[int]
+    MODIFIED_FIELD_NUMBER: _ClassVar[int]
+    BYTES_ADDED_FIELD_NUMBER: _ClassVar[int]
+    BYTES_DELETED_FIELD_NUMBER: _ClassVar[int]
+    added: int
+    deleted: int
+    modified: int
+    bytes_added: int
+    bytes_deleted: int
+    def __init__(self, added: _Optional[int] = ..., deleted: _Optional[int] = ..., modified: _Optional[int] = ..., bytes_added: _Optional[int] = ..., bytes_deleted: _Optional[int] = ...) -> None: ...
+
+class WorkspaceDriftEntry(_message.Message):
+    __slots__ = ("path", "reason")
+    PATH_FIELD_NUMBER: _ClassVar[int]
+    REASON_FIELD_NUMBER: _ClassVar[int]
+    path: str
+    reason: str
+    def __init__(self, path: _Optional[str] = ..., reason: _Optional[str] = ...) -> None: ...
+
+class SnapshotWorkspaceRequest(_message.Message):
+    __slots__ = ("host_path", "branch", "message", "author", "git_repo")
+    HOST_PATH_FIELD_NUMBER: _ClassVar[int]
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    AUTHOR_FIELD_NUMBER: _ClassVar[int]
+    GIT_REPO_FIELD_NUMBER: _ClassVar[int]
+    host_path: str
+    branch: str
+    message: str
+    author: str
+    git_repo: bool
+    def __init__(self, host_path: _Optional[str] = ..., branch: _Optional[str] = ..., message: _Optional[str] = ..., author: _Optional[str] = ..., git_repo: _Optional[bool] = ...) -> None: ...
+
+class SnapshotWorkspaceResponse(_message.Message):
+    __slots__ = ("branch", "commit", "file_count", "total_bytes", "new_blobs", "reused_blobs", "git_head_oid", "git_branch", "git_is_clean")
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    FILE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    NEW_BLOBS_FIELD_NUMBER: _ClassVar[int]
+    REUSED_BLOBS_FIELD_NUMBER: _ClassVar[int]
+    GIT_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
+    GIT_BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GIT_IS_CLEAN_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    commit: WorkspaceCommitInfo
+    file_count: int
+    total_bytes: int
+    new_blobs: int
+    reused_blobs: int
+    git_head_oid: str
+    git_branch: str
+    git_is_clean: bool
+    def __init__(self, branch: _Optional[str] = ..., commit: _Optional[_Union[WorkspaceCommitInfo, _Mapping]] = ..., file_count: _Optional[int] = ..., total_bytes: _Optional[int] = ..., new_blobs: _Optional[int] = ..., reused_blobs: _Optional[int] = ..., git_head_oid: _Optional[str] = ..., git_branch: _Optional[str] = ..., git_is_clean: _Optional[bool] = ...) -> None: ...
+
+class ListWorkspaceBranchesRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ListWorkspaceBranchesResponse(_message.Message):
+    __slots__ = ("branches",)
+    BRANCHES_FIELD_NUMBER: _ClassVar[int]
+    branches: _containers.RepeatedCompositeFieldContainer[WorkspaceBranchInfo]
+    def __init__(self, branches: _Optional[_Iterable[_Union[WorkspaceBranchInfo, _Mapping]]] = ...) -> None: ...
+
+class ForkWorkspaceBranchRequest(_message.Message):
+    __slots__ = ("source_branch", "new_branch")
+    SOURCE_BRANCH_FIELD_NUMBER: _ClassVar[int]
+    NEW_BRANCH_FIELD_NUMBER: _ClassVar[int]
+    source_branch: str
+    new_branch: str
+    def __init__(self, source_branch: _Optional[str] = ..., new_branch: _Optional[str] = ...) -> None: ...
+
+class ForkWorkspaceBranchResponse(_message.Message):
+    __slots__ = ("branch",)
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    branch: WorkspaceBranchInfo
+    def __init__(self, branch: _Optional[_Union[WorkspaceBranchInfo, _Mapping]] = ...) -> None: ...
+
+class DeleteWorkspaceBranchRequest(_message.Message):
+    __slots__ = ("branch",)
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    def __init__(self, branch: _Optional[str] = ...) -> None: ...
+
+class DeleteWorkspaceBranchResponse(_message.Message):
+    __slots__ = ("branch",)
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    def __init__(self, branch: _Optional[str] = ...) -> None: ...
+
+class DiffWorkspaceRequest(_message.Message):
+    __slots__ = ("base_ref", "target_ref", "include_patch", "context_lines")
+    BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    TARGET_REF_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_PATCH_FIELD_NUMBER: _ClassVar[int]
+    CONTEXT_LINES_FIELD_NUMBER: _ClassVar[int]
+    base_ref: str
+    target_ref: str
+    include_patch: bool
+    context_lines: int
+    def __init__(self, base_ref: _Optional[str] = ..., target_ref: _Optional[str] = ..., include_patch: _Optional[bool] = ..., context_lines: _Optional[int] = ...) -> None: ...
+
+class DiffWorkspaceResponse(_message.Message):
+    __slots__ = ("base_tree", "target_tree", "entries", "stats", "unified_patch")
+    BASE_TREE_FIELD_NUMBER: _ClassVar[int]
+    TARGET_TREE_FIELD_NUMBER: _ClassVar[int]
+    ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
+    UNIFIED_PATCH_FIELD_NUMBER: _ClassVar[int]
+    base_tree: str
+    target_tree: str
+    entries: _containers.RepeatedCompositeFieldContainer[WorkspaceDiffEntry]
+    stats: WorkspaceDiffStats
+    unified_patch: str
+    def __init__(self, base_tree: _Optional[str] = ..., target_tree: _Optional[str] = ..., entries: _Optional[_Iterable[_Union[WorkspaceDiffEntry, _Mapping]]] = ..., stats: _Optional[_Union[WorkspaceDiffStats, _Mapping]] = ..., unified_patch: _Optional[str] = ...) -> None: ...
+
+class SyncWorkspaceToSandboxRequest(_message.Message):
+    __slots__ = ("sandbox_id", "branch", "guest_path", "full_sync")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GUEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    FULL_SYNC_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    branch: str
+    guest_path: str
+    full_sync: bool
+    def __init__(self, sandbox_id: _Optional[str] = ..., branch: _Optional[str] = ..., guest_path: _Optional[str] = ..., full_sync: _Optional[bool] = ...) -> None: ...
+
+class SyncWorkspaceToSandboxResponse(_message.Message):
+    __slots__ = ("branch", "commit_id", "tree_id", "guest_path", "incremental", "written_entries", "deleted_entries", "unchanged_entries", "bytes_transferred")
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_ID_FIELD_NUMBER: _ClassVar[int]
+    TREE_ID_FIELD_NUMBER: _ClassVar[int]
+    GUEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    INCREMENTAL_FIELD_NUMBER: _ClassVar[int]
+    WRITTEN_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    DELETED_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    UNCHANGED_ENTRIES_FIELD_NUMBER: _ClassVar[int]
+    BYTES_TRANSFERRED_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    commit_id: str
+    tree_id: str
+    guest_path: str
+    incremental: bool
+    written_entries: int
+    deleted_entries: int
+    unchanged_entries: int
+    bytes_transferred: int
+    def __init__(self, branch: _Optional[str] = ..., commit_id: _Optional[str] = ..., tree_id: _Optional[str] = ..., guest_path: _Optional[str] = ..., incremental: _Optional[bool] = ..., written_entries: _Optional[int] = ..., deleted_entries: _Optional[int] = ..., unchanged_entries: _Optional[int] = ..., bytes_transferred: _Optional[int] = ...) -> None: ...
+
+class SyncWorkspaceFromSandboxRequest(_message.Message):
+    __slots__ = ("sandbox_id", "branch", "guest_path", "message", "author")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GUEST_PATH_FIELD_NUMBER: _ClassVar[int]
+    MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    AUTHOR_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    branch: str
+    guest_path: str
+    message: str
+    author: str
+    def __init__(self, sandbox_id: _Optional[str] = ..., branch: _Optional[str] = ..., guest_path: _Optional[str] = ..., message: _Optional[str] = ..., author: _Optional[str] = ...) -> None: ...
+
+class SyncWorkspaceFromSandboxResponse(_message.Message):
+    __slots__ = ("branch", "commit", "parent_commit_id", "file_count", "total_bytes", "new_blobs", "reused_blobs", "diff_from_parent")
+    BRANCH_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_FIELD_NUMBER: _ClassVar[int]
+    PARENT_COMMIT_ID_FIELD_NUMBER: _ClassVar[int]
+    FILE_COUNT_FIELD_NUMBER: _ClassVar[int]
+    TOTAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    NEW_BLOBS_FIELD_NUMBER: _ClassVar[int]
+    REUSED_BLOBS_FIELD_NUMBER: _ClassVar[int]
+    DIFF_FROM_PARENT_FIELD_NUMBER: _ClassVar[int]
+    branch: str
+    commit: WorkspaceCommitInfo
+    parent_commit_id: str
+    file_count: int
+    total_bytes: int
+    new_blobs: int
+    reused_blobs: int
+    diff_from_parent: WorkspaceDiffStats
+    def __init__(self, branch: _Optional[str] = ..., commit: _Optional[_Union[WorkspaceCommitInfo, _Mapping]] = ..., parent_commit_id: _Optional[str] = ..., file_count: _Optional[int] = ..., total_bytes: _Optional[int] = ..., new_blobs: _Optional[int] = ..., reused_blobs: _Optional[int] = ..., diff_from_parent: _Optional[_Union[WorkspaceDiffStats, _Mapping]] = ...) -> None: ...
+
+class MergeBackWorkspaceRequest(_message.Message):
+    __slots__ = ("base_ref", "target_ref", "host_dir", "dry_run", "drift_policy", "git_mode", "git_branch", "git_base_rev", "git_allow_dirty", "commit_message", "author_name", "author_email")
+    BASE_REF_FIELD_NUMBER: _ClassVar[int]
+    TARGET_REF_FIELD_NUMBER: _ClassVar[int]
+    HOST_DIR_FIELD_NUMBER: _ClassVar[int]
+    DRY_RUN_FIELD_NUMBER: _ClassVar[int]
+    DRIFT_POLICY_FIELD_NUMBER: _ClassVar[int]
+    GIT_MODE_FIELD_NUMBER: _ClassVar[int]
+    GIT_BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GIT_BASE_REV_FIELD_NUMBER: _ClassVar[int]
+    GIT_ALLOW_DIRTY_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    AUTHOR_NAME_FIELD_NUMBER: _ClassVar[int]
+    AUTHOR_EMAIL_FIELD_NUMBER: _ClassVar[int]
+    base_ref: str
+    target_ref: str
+    host_dir: str
+    dry_run: bool
+    drift_policy: WorkspaceDriftPolicy
+    git_mode: WorkspaceGitMergeMode
+    git_branch: str
+    git_base_rev: str
+    git_allow_dirty: bool
+    commit_message: str
+    author_name: str
+    author_email: str
+    def __init__(self, base_ref: _Optional[str] = ..., target_ref: _Optional[str] = ..., host_dir: _Optional[str] = ..., dry_run: _Optional[bool] = ..., drift_policy: _Optional[_Union[WorkspaceDriftPolicy, str]] = ..., git_mode: _Optional[_Union[WorkspaceGitMergeMode, str]] = ..., git_branch: _Optional[str] = ..., git_base_rev: _Optional[str] = ..., git_allow_dirty: _Optional[bool] = ..., commit_message: _Optional[str] = ..., author_name: _Optional[str] = ..., author_email: _Optional[str] = ...) -> None: ...
+
+class MergeBackWorkspaceResponse(_message.Message):
+    __slots__ = ("applied", "dry_run", "base_tree", "target_tree", "stats", "unified_patch", "conflicting_drift", "non_conflicting_drift", "git_branch", "git_commit_oid")
+    APPLIED_FIELD_NUMBER: _ClassVar[int]
+    DRY_RUN_FIELD_NUMBER: _ClassVar[int]
+    BASE_TREE_FIELD_NUMBER: _ClassVar[int]
+    TARGET_TREE_FIELD_NUMBER: _ClassVar[int]
+    STATS_FIELD_NUMBER: _ClassVar[int]
+    UNIFIED_PATCH_FIELD_NUMBER: _ClassVar[int]
+    CONFLICTING_DRIFT_FIELD_NUMBER: _ClassVar[int]
+    NON_CONFLICTING_DRIFT_FIELD_NUMBER: _ClassVar[int]
+    GIT_BRANCH_FIELD_NUMBER: _ClassVar[int]
+    GIT_COMMIT_OID_FIELD_NUMBER: _ClassVar[int]
+    applied: bool
+    dry_run: bool
+    base_tree: str
+    target_tree: str
+    stats: WorkspaceDiffStats
+    unified_patch: str
+    conflicting_drift: _containers.RepeatedCompositeFieldContainer[WorkspaceDriftEntry]
+    non_conflicting_drift: _containers.RepeatedCompositeFieldContainer[WorkspaceDriftEntry]
+    git_branch: str
+    git_commit_oid: str
+    def __init__(self, applied: _Optional[bool] = ..., dry_run: _Optional[bool] = ..., base_tree: _Optional[str] = ..., target_tree: _Optional[str] = ..., stats: _Optional[_Union[WorkspaceDiffStats, _Mapping]] = ..., unified_patch: _Optional[str] = ..., conflicting_drift: _Optional[_Iterable[_Union[WorkspaceDriftEntry, _Mapping]]] = ..., non_conflicting_drift: _Optional[_Iterable[_Union[WorkspaceDriftEntry, _Mapping]]] = ..., git_branch: _Optional[str] = ..., git_commit_oid: _Optional[str] = ...) -> None: ...

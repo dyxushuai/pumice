@@ -102,6 +102,46 @@ class SandboxServiceStub:
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxRequest.SerializeToString,
                 response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxResponse.FromString,
                 _registered_method=True)
+        self.SnapshotWorkspace = channel.unary_unary(
+                '/pumice.v1.SandboxService/SnapshotWorkspace',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceResponse.FromString,
+                _registered_method=True)
+        self.ListWorkspaceBranches = channel.unary_unary(
+                '/pumice.v1.SandboxService/ListWorkspaceBranches',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesResponse.FromString,
+                _registered_method=True)
+        self.ForkWorkspaceBranch = channel.unary_unary(
+                '/pumice.v1.SandboxService/ForkWorkspaceBranch',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchResponse.FromString,
+                _registered_method=True)
+        self.DeleteWorkspaceBranch = channel.unary_unary(
+                '/pumice.v1.SandboxService/DeleteWorkspaceBranch',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchResponse.FromString,
+                _registered_method=True)
+        self.DiffWorkspace = channel.unary_unary(
+                '/pumice.v1.SandboxService/DiffWorkspace',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceResponse.FromString,
+                _registered_method=True)
+        self.SyncWorkspaceToSandbox = channel.unary_unary(
+                '/pumice.v1.SandboxService/SyncWorkspaceToSandbox',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxResponse.FromString,
+                _registered_method=True)
+        self.SyncWorkspaceFromSandbox = channel.unary_unary(
+                '/pumice.v1.SandboxService/SyncWorkspaceFromSandbox',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxResponse.FromString,
+                _registered_method=True)
+        self.MergeBackWorkspace = channel.unary_unary(
+                '/pumice.v1.SandboxService/MergeBackWorkspace',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.FromString,
+                _registered_method=True)
 
 
 class SandboxServiceServicer:
@@ -201,6 +241,62 @@ class SandboxServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def SnapshotWorkspace(self, request, context):
+        """Snapshot a host directory or Git worktree into the host-side CAS workspace store.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListWorkspaceBranches(self, request, context):
+        """List branches stored in the host-side CAS workspace store.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ForkWorkspaceBranch(self, request, context):
+        """Zero-copy fork an existing CAS workspace branch.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteWorkspaceBranch(self, request, context):
+        """Delete a CAS workspace branch reference.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DiffWorkspace(self, request, context):
+        """Compute structured diff and optional unified patch between two workspace refs.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SyncWorkspaceToSandbox(self, request, context):
+        """Incrementally sync a CAS workspace branch/commit into a READY sandbox.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def SyncWorkspaceFromSandbox(self, request, context):
+        """Pull a workspace directory from a READY sandbox and commit it to a CAS branch.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MergeBackWorkspace(self, request, context):
+        """Drift-checked merge-back from a CAS workspace branch to a host directory or Git repo.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SandboxServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -268,6 +364,46 @@ def add_SandboxServiceServicer_to_server(servicer, server):
                     servicer.RollbackSandbox,
                     request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxRequest.FromString,
                     response_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxResponse.SerializeToString,
+            ),
+            'SnapshotWorkspace': grpc.unary_unary_rpc_method_handler(
+                    servicer.SnapshotWorkspace,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceResponse.SerializeToString,
+            ),
+            'ListWorkspaceBranches': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListWorkspaceBranches,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesResponse.SerializeToString,
+            ),
+            'ForkWorkspaceBranch': grpc.unary_unary_rpc_method_handler(
+                    servicer.ForkWorkspaceBranch,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchResponse.SerializeToString,
+            ),
+            'DeleteWorkspaceBranch': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteWorkspaceBranch,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchResponse.SerializeToString,
+            ),
+            'DiffWorkspace': grpc.unary_unary_rpc_method_handler(
+                    servicer.DiffWorkspace,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceResponse.SerializeToString,
+            ),
+            'SyncWorkspaceToSandbox': grpc.unary_unary_rpc_method_handler(
+                    servicer.SyncWorkspaceToSandbox,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxResponse.SerializeToString,
+            ),
+            'SyncWorkspaceFromSandbox': grpc.unary_unary_rpc_method_handler(
+                    servicer.SyncWorkspaceFromSandbox,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxResponse.SerializeToString,
+            ),
+            'MergeBackWorkspace': grpc.unary_unary_rpc_method_handler(
+                    servicer.MergeBackWorkspace,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -624,6 +760,222 @@ class SandboxService:
             '/pumice.v1.SandboxService/RollbackSandbox',
             pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxRequest.SerializeToString,
             pumice_dot_v1_dot_sandbox__pb2.RollbackSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SnapshotWorkspace(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/SnapshotWorkspace',
+            pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.SnapshotWorkspaceResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListWorkspaceBranches(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ListWorkspaceBranches',
+            pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ListWorkspaceBranchesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ForkWorkspaceBranch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ForkWorkspaceBranch',
+            pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ForkWorkspaceBranchResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteWorkspaceBranch(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/DeleteWorkspaceBranch',
+            pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.DeleteWorkspaceBranchResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DiffWorkspace(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/DiffWorkspace',
+            pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.DiffWorkspaceResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SyncWorkspaceToSandbox(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/SyncWorkspaceToSandbox',
+            pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceToSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def SyncWorkspaceFromSandbox(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/SyncWorkspaceFromSandbox',
+            pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.SyncWorkspaceFromSandboxResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MergeBackWorkspace(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/MergeBackWorkspace',
+            pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.MergeBackWorkspaceResponse.FromString,
             options,
             channel_credentials,
             insecure,
