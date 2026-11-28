@@ -1850,6 +1850,7 @@ dependencies = [
  "flate2",
  "hyper-util",
  "libc",
+ "pumice-cas",
  "pumice-daemon",
  "pumice-proto",
  "serde",

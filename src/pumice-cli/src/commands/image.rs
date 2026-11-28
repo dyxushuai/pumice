@@ -1,4 +1,4 @@
-//! Offline OCI image management commands (`pumice image import|ls|inspect|rm`).
+//! Offline OCI image management commands (`pumice image import|ls|inspect|rm|gc`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::client::{connect_uds, resolve_assets_dir};
 use crate::commands::CommandContext;
 use crate::image_build::{
-    ImageRootfsFs, ImportOptions, derive_image_name, import_oci_image, inspect_image, list_images,
-    remove_image, resolve_images_dir,
+    ImageRootfsFs, ImportOptions, derive_image_name, gc_images, import_oci_image, inspect_image,
+    list_images, remove_image, resolve_images_dir,
 };
 use crate::output::print_json;
 
@@ -34,6 +34,8 @@ pub enum ImageAction {
     Inspect(InspectImageArgs),
     /// Remove a locally imported image.
     Rm(RemoveImageArgs),
+    /// Reclaim unreferenced chunk blobs from the host multi-image CAS store.
+    Gc(GcImagesArgs),
 }
 
 #[derive(Debug, Args)]
@@ -118,6 +120,13 @@ pub struct RemoveImageArgs {
     pub images_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct GcImagesArgs {
+    /// Directory where imported images are stored.
+    #[arg(long, env = "PUMICE_IMAGES_DIR")]
+    pub images_dir: Option<PathBuf>,
+}
+
 #[derive(Debug, Serialize)]
 struct RemoveImageView {
     name: String,
@@ -131,6 +140,7 @@ pub async fn execute(ctx: &CommandContext, args: ImageArgs) -> Result<ExitCode> 
         ImageAction::Ls(a) => run_ls(ctx, a),
         ImageAction::Inspect(a) => run_inspect(ctx, a),
         ImageAction::Rm(a) => run_rm(ctx, a),
+        ImageAction::Gc(a) => run_gc(ctx, a),
     }
 }
 
@@ -182,6 +192,15 @@ async fn run_import(ctx: &CommandContext, args: ImportArgs) -> Result<ExitCode> 
         }
         println!("  env vars:   {}", summary.env_count);
         println!("  oci digest: {}", summary.oci_digest);
+        println!(
+            "  cas store:  {} (logical {}, unique {}, saved {}, {}/{} shared/unique blobs)",
+            summary.cas.store_dir,
+            format_bytes_human(summary.cas.logical_bytes),
+            format_bytes_human(summary.cas.unique_stored_bytes),
+            format_bytes_human(summary.cas.dedup_bytes_saved),
+            summary.cas.shared_blob_count,
+            summary.cas.unique_blob_count
+        );
         if let Some(ref cp_id) = summary.warm_checkpoint_id {
             println!("  warm C0:    {cp_id}");
         }
@@ -263,21 +282,27 @@ fn run_ls(ctx: &CommandContext, args: ListImagesArgs) -> Result<ExitCode> {
         println!("No imported images found in {}", images_dir.display());
     } else {
         println!(
-            "{:<24} {:<7} {:<10} {:<16} SOURCE",
-            "NAME", "FS", "SIZE", "WORKDIR"
+            "{:<24} {:<7} {:<10} {:<12} {:<16} SOURCE",
+            "NAME", "FS", "SIZE", "DEDUP SAVED", "WORKDIR"
         );
         for img in &images {
             let size = format!(
                 "{:.1} MiB",
                 img.rootfs_size_bytes as f64 / (1024.0 * 1024.0)
             );
+            let saved = img
+                .cas
+                .as_ref()
+                .map(|c| format_bytes_human(c.dedup_bytes_saved))
+                .unwrap_or_else(|| "-".to_string());
             let wd = img.working_dir.as_deref().unwrap_or("/");
             let src = img.source_ref.as_deref().unwrap_or("-");
             println!(
-                "{:<24} {:<7} {:<10} {:<16} {}",
+                "{:<24} {:<7} {:<10} {:<12} {:<16} {}",
                 img.name,
                 img.rootfs_fs.as_str(),
                 size,
+                saved,
                 wd,
                 src
             );
@@ -313,6 +338,24 @@ fn run_inspect(ctx: &CommandContext, args: InspectImageArgs) -> Result<ExitCode>
             "Workdir:     {}",
             view.image_config.working_dir.as_deref().unwrap_or("/")
         );
+        if let Some(ref cas) = view.cas {
+            println!("CAS Store:   {}", cas.store_dir);
+            println!(
+                "CAS Logical: {} ({} bytes)",
+                format_bytes_human(cas.logical_bytes),
+                cas.logical_bytes
+            );
+            println!(
+                "CAS Unique:  {} ({} blobs)",
+                format_bytes_human(cas.unique_stored_bytes),
+                cas.unique_blob_count
+            );
+            println!(
+                "CAS Shared:  {} blobs (saved {})",
+                cas.shared_blob_count,
+                format_bytes_human(cas.dedup_bytes_saved)
+            );
+        }
         if !view.image_config.env.is_empty() {
             println!("Env:");
             for (k, v) in &view.image_config.env {
@@ -336,4 +379,38 @@ fn run_rm(ctx: &CommandContext, args: RemoveImageArgs) -> Result<ExitCode> {
         println!("removed image '{}' ({})", args.name, removed_dir.display());
     }
     Ok(ExitCode::SUCCESS)
+}
+
+fn run_gc(ctx: &CommandContext, args: GcImagesArgs) -> Result<ExitCode> {
+    let images_dir = resolve_images_dir(args.images_dir.as_deref());
+    let report = gc_images(&images_dir)?;
+    if ctx.json {
+        print_json(&report)?;
+    } else {
+        println!(
+            "image gc ({}): removed {} blob(s), reclaimed {}, remaining {} image(s) / {} blob(s)",
+            report.cas_dir,
+            report.removed_blobs,
+            format_bytes_human(report.reclaimed_bytes),
+            report.remaining_images,
+            report.remaining_blobs
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn format_bytes_human(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+
+    if bytes >= GIB {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} MiB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KiB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
 }

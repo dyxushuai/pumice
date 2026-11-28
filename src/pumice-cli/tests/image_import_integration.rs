@@ -100,6 +100,306 @@ fn build_docker_save_tgz(dest: &Path) {
     fs::write(dest, outer).unwrap();
 }
 
+fn build_layered_oci_tarball(
+    dest: &Path,
+    repo_tag: &str,
+    shared_payload: &[u8],
+    unique_filename: &str,
+    unique_payload: &[u8],
+) {
+    let base_layer = make_tar(
+        &[
+            ("usr", EntryType::Directory, b"", None),
+            ("usr/lib", EntryType::Directory, b"", None),
+            (
+                "usr/lib/shared-base.bin",
+                EntryType::Regular,
+                shared_payload,
+                None,
+            ),
+        ],
+        false,
+    );
+    let app_layer = make_tar(
+        &[
+            ("app", EntryType::Directory, b"", None),
+            (unique_filename, EntryType::Regular, unique_payload, None),
+        ],
+        true,
+    );
+
+    let config_json = serde_json::json!({
+        "architecture": pumice_cli::oci::host_oci_arch(),
+        "os": "linux",
+        "config": {
+            "Env": ["PATH=/usr/local/bin:/usr/bin:/bin"],
+            "WorkingDir": "/app"
+        }
+    })
+    .to_string()
+    .into_bytes();
+
+    let manifest_json = serde_json::json!([{
+        "Config": "config.json",
+        "RepoTags": [repo_tag],
+        "Layers": ["layers/base.tar", "layers/app.tar.gz"]
+    }])
+    .to_string()
+    .into_bytes();
+
+    let outer = make_tar(
+        &[
+            ("config.json", EntryType::Regular, &config_json, None),
+            ("manifest.json", EntryType::Regular, &manifest_json, None),
+            ("layers/base.tar", EntryType::Regular, &base_layer, None),
+            ("layers/app.tar.gz", EntryType::Regular, &app_layer, None),
+        ],
+        true,
+    );
+    fs::write(dest, outer).unwrap();
+}
+
+fn run_multi_image_cas_lifecycle(fs_flag: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let images_dir = tmp.path().join("images");
+    let cas_dir = tmp.path().join("image-cas");
+    let fake_agent = tmp.path().join("pumice-agent");
+    let fake_kernel = tmp.path().join("vmlinux");
+
+    fs::write(&fake_agent, b"\x7fELF-fake-static-pumice-agent").unwrap();
+    fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&fake_kernel, b"fake-vmlinux-kernel-image").unwrap();
+
+    // 12 KiB shared payload (3 x 4 KiB chunks) plus distinct per-image payloads.
+    let mut shared_payload = Vec::with_capacity(12 * 1024);
+    for idx in 0..3u8 {
+        shared_payload.extend(std::iter::repeat_n(0x40 + idx, 4096));
+    }
+    let unique_one = vec![0x91u8; 2500];
+    let unique_two = vec![0x92u8; 3100];
+
+    let tar_one = tmp.path().join("img-one.tar.gz");
+    let tar_two = tmp.path().join("img-two.tar.gz");
+    build_layered_oci_tarball(
+        &tar_one,
+        "demo/one:v1",
+        &shared_payload,
+        "app/one-only.bin",
+        &unique_one,
+    );
+    build_layered_oci_tarball(
+        &tar_two,
+        "demo/two:v1",
+        &shared_payload,
+        "app/two-only.bin",
+        &unique_two,
+    );
+
+    let pumice_bin = env!("CARGO_BIN_EXE_pumice");
+
+    // 1. Import first image.
+    let imp1 = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "import",
+            tar_one.to_str().unwrap(),
+            "--name",
+            "img-one",
+            "--fs",
+            fs_flag,
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+            "--agent-bin",
+            fake_agent.to_str().unwrap(),
+            "--kernel",
+            fake_kernel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("import img-one");
+    assert!(
+        imp1.status.success(),
+        "img-one import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&imp1.stdout),
+        String::from_utf8_lossy(&imp1.stderr)
+    );
+    let sum1: Value = serde_json::from_slice(&imp1.stdout).unwrap();
+    assert_eq!(sum1["rootfs_fs"], fs_flag);
+    assert!(
+        cas_dir.is_dir(),
+        "image-cas store should sit beside images dir"
+    );
+    assert!(sum1["cas"]["logical_bytes"].as_u64().unwrap() >= 12 * 1024 + 2500);
+    assert!(sum1["cas"]["unique_blob_count"].as_u64().unwrap() >= 4);
+
+    // 2. Import second image sharing the 12 KiB base layer + runtime files.
+    let imp2 = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "import",
+            tar_two.to_str().unwrap(),
+            "--name",
+            "img-two",
+            "--fs",
+            fs_flag,
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+            "--agent-bin",
+            fake_agent.to_str().unwrap(),
+            "--kernel",
+            fake_kernel.to_str().unwrap(),
+        ])
+        .output()
+        .expect("import img-two");
+    assert!(
+        imp2.status.success(),
+        "img-two import failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&imp2.stdout),
+        String::from_utf8_lossy(&imp2.stderr)
+    );
+    let sum2: Value = serde_json::from_slice(&imp2.stdout).unwrap();
+    assert_eq!(sum2["rootfs_fs"], fs_flag);
+    assert!(
+        sum2["cas"]["shared_blob_count"].as_u64().unwrap() >= 3,
+        "expected >= 3 shared 4 KiB chunks from shared-base.bin, got {}",
+        sum2["cas"]
+    );
+    assert!(
+        sum2["cas"]["dedup_bytes_saved"].as_u64().unwrap() >= 12 * 1024,
+        "expected >= 12 KiB dedup savings, got {}",
+        sum2["cas"]
+    );
+    assert!(sum2["cas"]["unique_blob_count"].as_u64().unwrap() >= 1);
+
+    // 3. `image ls` (--json and human)
+    let ls_json = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "ls",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ls_json.status.success());
+    let list: Value = serde_json::from_slice(&ls_json.stdout).unwrap();
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["name"], "img-one");
+    assert_eq!(arr[1]["name"], "img-two");
+    assert!(arr[1]["cas"]["dedup_bytes_saved"].as_u64().unwrap() >= 12 * 1024);
+
+    let ls_human = Command::new(pumice_bin)
+        .args(["image", "ls", "--images-dir", images_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(ls_human.status.success());
+    let ls_stdout = String::from_utf8_lossy(&ls_human.stdout);
+    assert!(ls_stdout.contains("DEDUP SAVED"), "stdout={ls_stdout}");
+    assert!(ls_stdout.contains("img-two"), "stdout={ls_stdout}");
+
+    // 4. `image inspect` (--json and human)
+    let insp_json = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "inspect",
+            "img-two",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_json.status.success());
+    let inspected: Value = serde_json::from_slice(&insp_json.stdout).unwrap();
+    assert_eq!(inspected["rootfs_fs"], fs_flag);
+    assert!(inspected["cas"]["shared_blob_count"].as_u64().unwrap() >= 3);
+
+    let insp_human = Command::new(pumice_bin)
+        .args([
+            "image",
+            "inspect",
+            "img-two",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(insp_human.status.success());
+    let insp_stdout = String::from_utf8_lossy(&insp_human.stdout);
+    assert!(insp_stdout.contains("CAS Shared:"), "stdout={insp_stdout}");
+
+    // 5. `image rm img-one` preserves shared blobs referenced by `img-two`.
+    let rm1 = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "rm",
+            "img-one",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rm1.status.success());
+    assert!(!images_dir.join("img-one").exists());
+
+    let store = pumice_cas::ImageCasStore::open(&cas_dir).unwrap();
+    let shared_chunk_0 = pumice_cas::Digest::from_bytes(&shared_payload[..4096]);
+    let unique_one_digest = pumice_cas::Digest::from_bytes(&unique_one);
+    assert!(store.has_blob(shared_chunk_0));
+    assert_eq!(store.refcount(shared_chunk_0).unwrap(), 1);
+    assert_eq!(store.refcount(unique_one_digest).unwrap(), 0);
+
+    // 6. `image gc` reclaims `img-one` unique blobs while retaining `img-two` blobs.
+    let gc1 = Command::new(pumice_bin)
+        .args([
+            "--json",
+            "image",
+            "gc",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(gc1.status.success());
+    let gc1_val: Value = serde_json::from_slice(&gc1.stdout).unwrap();
+    assert!(gc1_val["removed_blobs"].as_u64().unwrap() >= 1);
+    assert!(gc1_val["reclaimed_bytes"].as_u64().unwrap() >= 2500);
+    assert_eq!(gc1_val["remaining_images"], 1);
+    assert!(gc1_val["remaining_blobs"].as_u64().unwrap() >= 4);
+    assert!(store.has_blob(shared_chunk_0));
+    assert!(!store.has_blob(unique_one_digest));
+
+    // 7. Remove `img-two` and run `image gc` again (human output check as well).
+    let rm2 = Command::new(pumice_bin)
+        .args([
+            "image",
+            "rm",
+            "img-two",
+            "--images-dir",
+            images_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(rm2.status.success());
+
+    let gc2_human = Command::new(pumice_bin)
+        .args(["image", "gc", "--images-dir", images_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(gc2_human.status.success());
+    let gc2_stdout = String::from_utf8_lossy(&gc2_human.stdout);
+    assert!(gc2_stdout.contains("image gc"), "stdout={gc2_stdout}");
+    assert!(
+        gc2_stdout.contains("remaining 0 image(s) / 0 blob(s)"),
+        "stdout={gc2_stdout}"
+    );
+    assert!(!store.has_blob(shared_chunk_0));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,5 +829,30 @@ mod tests {
         let rel_erofs = tmp.path().join("rel-images/demo-erofs-rel/rootfs.erofs");
         pumice_cli::image_build::validate_erofs_dax_superblock(&rel_erofs)
             .expect("relative-dir imported rootfs.erofs must pass DAX superblock validation");
+    }
+
+    #[test]
+    fn multi_image_ext4_cas_dedup_ls_inspect_rm_and_gc() {
+        run_multi_image_cas_lifecycle("ext4");
+    }
+
+    #[test]
+    fn multi_image_erofs_cas_dedup_ls_inspect_rm_and_gc() {
+        let has_host_mkfs = Command::new("mkfs.erofs")
+            .arg("--help")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let has_docker = Command::new("docker")
+            .arg("info")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_host_mkfs && !has_docker {
+            eprintln!(
+                "skipping EROFS multi-image CAS test: neither mkfs.erofs nor docker daemon \
+                 available"
+            );
+            return;
+        }
+        run_multi_image_cas_lifecycle("erofs");
     }
 }

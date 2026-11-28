@@ -15,6 +15,7 @@ pub mod diff;
 pub mod error;
 pub mod git;
 mod host_fs;
+pub mod image_store;
 pub mod merge;
 pub mod object;
 pub mod patch;
@@ -28,6 +29,10 @@ pub use error::{CasError, DriftReason, HostDriftConflict, Result};
 pub use git::{
     AllowDirtyWorktree, GitMergeMode, GitMergeResult, GitRepoStatus, GitSnapshotResult,
     inspect_git_repo,
+};
+pub use image_store::{
+    IMAGE_CHUNK_SIZE, ImageCasStore, ImageChunkRef, ImageEntryKind, ImageGcStats, ImageInputEntry,
+    ImageManifest, ImageManifestEntry, ImageStoreStats, ImageTreeInput, validate_image_name,
 };
 pub use merge::{
     BranchMergeOutcome, MergeBackOptions, MergeBackPlan, MergeBackResult, MergeConflict,
@@ -54,6 +59,10 @@ const _: () = {
     assert_send_sync::<BranchName>();
     assert_send_sync::<ObjectStore>();
     assert_send_sync::<WorkspaceStore>();
+    assert_send_sync::<ImageCasStore>();
+    assert_send_sync::<ImageManifest>();
+    assert_send_sync::<ImageGcStats>();
+    assert_send_sync::<ImageStoreStats>();
     assert_send_sync::<TreeDiff>();
     assert_send_sync::<DeltaPlan>();
     assert_send_sync::<DeltaBundle>();

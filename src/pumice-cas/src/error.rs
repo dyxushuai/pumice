@@ -46,6 +46,14 @@ pub enum CasError {
     #[error("invalid branch name: {0}")]
     InvalidBranchName(String),
 
+    /// An image name failed validation.
+    #[error("invalid image name: {0}")]
+    InvalidImageName(String),
+
+    /// An image manifest could not be found in the image CAS store.
+    #[error("image not found: {0}")]
+    ImageNotFound(String),
+
     /// An entry violated Invariant I7 path or symlink confinement rules.
     #[error("unsafe path or symlink rejected: {0}")]
     UnsafePath(String),

@@ -13,6 +13,7 @@ use std::{env, fmt};
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
+use pumice_cas::{CasError, ImageCasStore, ImageGcStats, ImageManifest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -113,6 +114,29 @@ pub struct ImageConfigManifest {
     pub cmd: Vec<String>,
 }
 
+/// Content-addressed deduplication summary for an imported image.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageCasSummary {
+    pub store_dir: String,
+    pub logical_bytes: u64,
+    pub unique_stored_bytes: u64,
+    pub shared_blob_count: u64,
+    pub unique_blob_count: u64,
+    pub dedup_bytes_saved: u64,
+    pub chunk_count: usize,
+    pub entry_count: usize,
+}
+
+/// Summary returned by `pumice image gc`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImageGcReport {
+    pub cas_dir: String,
+    pub removed_blobs: u64,
+    pub reclaimed_bytes: u64,
+    pub remaining_images: u64,
+    pub remaining_blobs: u64,
+}
+
 /// Summary returned after importing an OCI image.
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportedImageSummary {
@@ -128,6 +152,7 @@ pub struct ImportedImageSummary {
     pub working_dir: Option<String>,
     pub env_count: usize,
     pub layers: FlattenStats,
+    pub cas: ImageCasSummary,
     pub warm_checkpoint_id: Option<String>,
 }
 
@@ -142,6 +167,8 @@ pub struct ImageListEntry {
     pub rootfs_size_bytes: u64,
     pub working_dir: Option<String>,
     pub image_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cas: Option<ImageCasSummary>,
 }
 
 /// Full inspection payload for `pumice image inspect`.
@@ -156,6 +183,8 @@ pub struct ImageInspectView {
     pub rootfs_sha256: String,
     pub kernel_sha256: String,
     pub image_config: ImageConfigManifest,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cas: Option<ImageCasSummary>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -220,6 +249,35 @@ pub fn resolve_images_dir(explicit: Option<&Path>) -> PathBuf {
             .join("images");
     }
     PathBuf::from(".local/share/pumice/images")
+}
+
+/// Resolve the host multi-image CAS store directory beside `images_dir` (`<parent>/image-cas`).
+#[must_use]
+pub fn resolve_image_cas_dir(images_dir: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(images_dir) {
+        return match canon.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join("image-cas"),
+            _ => canon.join(".image-cas"),
+        };
+    }
+    match images_dir.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("image-cas"),
+        Some(_) => PathBuf::from("image-cas"),
+        None => images_dir.join(".image-cas"),
+    }
+}
+
+fn cas_summary_from_manifest(store_dir: &Path, manifest: &ImageManifest) -> ImageCasSummary {
+    ImageCasSummary {
+        store_dir: store_dir.display().to_string(),
+        logical_bytes: manifest.logical_bytes,
+        unique_stored_bytes: manifest.unique_stored_bytes,
+        shared_blob_count: manifest.shared_blob_count,
+        unique_blob_count: manifest.unique_blob_count,
+        dedup_bytes_saved: manifest.dedup_bytes_saved,
+        chunk_count: manifest.chunks.len(),
+        entry_count: manifest.entries.len(),
+    }
 }
 
 /// Validate a local imported image name (safe single path component).
@@ -491,6 +549,26 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
     }
 
     let canonical_dir = fs::canonicalize(&final_dir).unwrap_or(final_dir);
+    make_tree_owner_writable(&rootfs_dir);
+    let cas_dir = resolve_image_cas_dir(&opts.images_dir);
+    let cas_store = ImageCasStore::open(&cas_dir)
+        .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
+    let cas_manifest = cas_store
+        .import_rootfs_dir(
+            &opts.name,
+            opts.fs.as_str(),
+            Some(&canonical_dir),
+            &rootfs_dir,
+        )
+        .with_context(|| {
+            format!(
+                "failed to index rootfs for '{}' into image CAS store {}",
+                opts.name,
+                cas_dir.display()
+            )
+        })?;
+    let cas = cas_summary_from_manifest(cas_store.root(), &cas_manifest);
+
     Ok(ImportedImageSummary {
         name: opts.name.clone(),
         image_dir: canonical_dir.display().to_string(),
@@ -504,6 +582,7 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
         working_dir: outcome.config.working_dir,
         env_count: outcome.config.env.len(),
         layers: outcome.stats,
+        cas,
         warm_checkpoint_id: None,
     })
 }
@@ -513,6 +592,23 @@ pub fn list_images(images_dir: &Path) -> Result<Vec<ImageListEntry>> {
     if !images_dir.exists() {
         return Ok(Vec::new());
     }
+    let cas_dir = resolve_image_cas_dir(images_dir);
+    let cas_manifests: BTreeMap<String, (PathBuf, ImageManifest)> =
+        if cas_dir.join("manifests").is_dir() {
+            let store = ImageCasStore::open(&cas_dir).with_context(|| {
+                format!("failed to open image CAS store at {}", cas_dir.display())
+            })?;
+            let root = store.root().to_path_buf();
+            store
+                .list_images()
+                .context("failed to list image CAS manifests")?
+                .into_iter()
+                .map(|m| (m.name.clone(), (root.clone(), m)))
+                .collect()
+        } else {
+            BTreeMap::new()
+        };
+
     let mut entries = Vec::new();
     for item in fs::read_dir(images_dir)? {
         let item = item?;
@@ -544,6 +640,9 @@ pub fn list_images(images_dir: &Path) -> Result<Vec<ImageListEntry>> {
                     .map(|m| m.len())
             })
             .unwrap_or(0);
+        let cas = cas_manifests
+            .get(&name)
+            .map(|(root, m)| cas_summary_from_manifest(root, m));
         entries.push(ImageListEntry {
             name,
             asset_version: manifest.asset_version.unwrap_or_else(|| "unknown".into()),
@@ -553,6 +652,7 @@ pub fn list_images(images_dir: &Path) -> Result<Vec<ImageListEntry>> {
             rootfs_size_bytes,
             working_dir: cfg.working_dir,
             image_dir: path.display().to_string(),
+            cas,
         });
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -595,6 +695,19 @@ pub fn inspect_image(images_dir: &Path, name: &str) -> Result<ImageInspectView> 
         .or_else(|| manifest.sha256.get("vmlinux").cloned())
         .unwrap_or_default();
 
+    let cas_dir = resolve_image_cas_dir(images_dir);
+    let cas = if cas_dir.join("manifests").is_dir() {
+        let store = ImageCasStore::open(&cas_dir)
+            .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
+        match store.get_image(name) {
+            Ok(m) => Some(cas_summary_from_manifest(store.root(), &m)),
+            Err(CasError::ImageNotFound(_)) => None,
+            Err(err) => return Err(err).context("failed to read image CAS manifest"),
+        }
+    } else {
+        None
+    };
+
     Ok(ImageInspectView {
         name: name.to_string(),
         image_dir: dir.display().to_string(),
@@ -607,6 +720,7 @@ pub fn inspect_image(images_dir: &Path, name: &str) -> Result<ImageInspectView> 
         rootfs_sha256,
         kernel_sha256,
         image_config: manifest.image_config.unwrap_or_default(),
+        cas,
     })
 }
 
@@ -628,7 +742,7 @@ fn infer_stored_rootfs_fs(image_dir: &Path, rootfs: Option<&StoredManifestFile>)
     ImageRootfsFs::Ext4
 }
 
-/// Remove an imported image directory.
+/// Remove an imported image directory and its CAS manifest (keeping shared blobs intact).
 pub fn remove_image(images_dir: &Path, name: &str) -> Result<PathBuf> {
     validate_image_name(name)?;
     let dir = images_dir.join(name);
@@ -637,7 +751,40 @@ pub fn remove_image(images_dir: &Path, name: &str) -> Result<PathBuf> {
     }
     fs::remove_dir_all(&dir)
         .with_context(|| format!("failed to remove image directory {}", dir.display()))?;
+    let cas_dir = resolve_image_cas_dir(images_dir);
+    if cas_dir.join("manifests").is_dir() {
+        let store = ImageCasStore::open(&cas_dir)
+            .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
+        match store.remove_image(name) {
+            Ok(_) | Err(CasError::ImageNotFound(_)) => {}
+            Err(err) => return Err(err).context("failed to remove image CAS manifest"),
+        }
+    }
     Ok(dir)
+}
+
+/// Garbage-collect unreferenced chunk blobs from the host multi-image CAS store.
+pub fn gc_images(images_dir: &Path) -> Result<ImageGcReport> {
+    let cas_dir = resolve_image_cas_dir(images_dir);
+    if !cas_dir.is_dir() {
+        return Ok(ImageGcReport {
+            cas_dir: cas_dir.display().to_string(),
+            removed_blobs: 0,
+            reclaimed_bytes: 0,
+            remaining_images: 0,
+            remaining_blobs: 0,
+        });
+    }
+    let store = ImageCasStore::open(&cas_dir)
+        .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
+    let stats: ImageGcStats = store.gc().context("failed to garbage-collect image CAS")?;
+    Ok(ImageGcReport {
+        cas_dir: store.root().display().to_string(),
+        removed_blobs: stats.removed_blobs,
+        reclaimed_bytes: stats.reclaimed_bytes,
+        remaining_images: stats.remaining_images,
+        remaining_blobs: stats.remaining_blobs,
+    })
 }
 
 fn inject_pumice_runtime(
