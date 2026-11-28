@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import queue
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -26,12 +27,20 @@ from pumice.types import (
     Capabilities,
     CheckpointInfo,
     CheckpointNode,
+    CommandExit,
     CommandExitStatus,
     CopyResult,
+    DiskCloneResult,
+    DiskInfo,
+    DiskRollbackResult,
+    DiskSnapshotResult,
     NetworkConfig,
+    PersistentDiskConfig,
+    PtyConfig,
     RollbackResult,
     RunEvent,
     RunResult,
+    SandboxDiskInfo,
     SandboxInfo,
     SandboxNetworkInfo,
     SandboxState,
@@ -54,6 +63,8 @@ from pumice.types import (
 T = TypeVar("T")
 R = TypeVar("R")
 
+_PTY_STREAM_END = object()
+
 _DEFAULT_CHANNEL_OPTIONS = [
     # Rust `tonic`/`hyper` enforces strict RFC 3986 HTTP/2 `:authority`; UDS targets otherwise
     # emit percent-encoded paths that trigger HTTP/2 PROTOCOL_ERROR (`RST_STREAM` code 1).
@@ -61,6 +72,196 @@ _DEFAULT_CHANNEL_OPTIONS = [
     ("grpc.max_send_message_length", 64 * 1024 * 1024),
     ("grpc.max_receive_message_length", 64 * 1024 * 1024),
 ]
+
+
+class PtySession:
+    """Synchronous interactive PTY session backed by `SandboxService.RunInteractive`."""
+
+    def __init__(
+        self,
+        stub: pb_grpc.SandboxServiceStub,
+        sandbox_id: str,
+        argv: Sequence[str],
+        *,
+        cols: int = 80,
+        rows: int = 24,
+        term: str = "xterm-256color",
+        env: Mapping[str, str] | None = None,
+        cwd: str = "",
+        timeout_ms: int = 0,
+        rpc_timeout: float | None = 60.0,
+    ) -> None:
+        if not argv:
+            raise ValueError("argv must not be empty")
+        pty_cfg = PtyConfig(enabled=True, rows=rows, cols=cols, term=term)
+        self._send_queue: queue.Queue[pb.RunInteractiveRequest | None] = queue.Queue()
+        self._recv_queue: queue.Queue[RunEvent | BaseException | object] = queue.Queue()
+        self._state_lock = threading.Lock()
+        self._closed = False
+        self._eof_sent = False
+        self._recv_done = False
+        self._recv_error: BaseException | None = None
+        self._last_exit: CommandExit | None = None
+
+        start_req = pb.RunCommandRequest(
+            sandbox_id=sandbox_id,
+            argv=list(argv),
+            env=dict(env) if env else {},
+            cwd=cwd,
+            timeout_ms=timeout_ms,
+            pty=pty_cfg.to_proto(),
+        )
+        self._send_queue.put(pb.RunInteractiveRequest(start=start_req))
+
+        def _request_iter() -> Iterator[pb.RunInteractiveRequest]:
+            while True:
+                item = self._send_queue.get()
+                if item is None:
+                    return
+                yield item
+
+        try:
+            self._call = stub.RunInteractive(_request_iter(), timeout=rpc_timeout)
+        except grpc.RpcError as err:
+            self._closed = True
+            self._send_queue.put(None)
+            raise_for_rpc_error(err)
+
+        self._reader_thread = threading.Thread(
+            target=self._read_loop,
+            name=f"pumice-pty-{sandbox_id}",
+            daemon=True,
+        )
+        self._reader_thread.start()
+
+    def _read_loop(self) -> None:
+        try:
+            for msg in self._call:
+                self._recv_queue.put(RunEvent.from_proto(msg))
+        except BaseException as err:
+            with self._state_lock:
+                closed = self._closed
+            if not closed:
+                self._recv_queue.put(err)
+        finally:
+            self._recv_queue.put(_PTY_STREAM_END)
+
+    def _raise_if_recv_error_locked(self) -> None:
+        if self._recv_error is not None:
+            err = self._recv_error
+            if isinstance(err, grpc.RpcError):
+                raise_for_rpc_error(err)
+            raise err
+
+    def write(self, data: bytes | str) -> None:
+        if isinstance(data, str):
+            payload = data.encode("utf-8")
+        elif isinstance(data, (bytes, bytearray, memoryview)):
+            payload = bytes(data)
+        else:
+            raise TypeError("data must be bytes or str")
+        with self._state_lock:
+            if self._closed:
+                raise PumiceError("PTY session is closed")
+            self._raise_if_recv_error_locked()
+            if self._eof_sent:
+                raise PumiceError("cannot write to PTY after send_eof()")
+            if not payload:
+                return
+            self._send_queue.put(pb.RunInteractiveRequest(stdin=payload))
+
+    def send_eof(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                raise PumiceError("PTY session is closed")
+            self._raise_if_recv_error_locked()
+            if self._eof_sent:
+                return
+            self._eof_sent = True
+            self._send_queue.put(pb.RunInteractiveRequest(stdin_eof=True))
+
+    def resize(self, cols: int, rows: int) -> None:
+        if cols <= 0 or rows <= 0:
+            raise ValueError(f"cols and rows must be > 0, got cols={cols}, rows={rows}")
+        with self._state_lock:
+            if self._closed:
+                raise PumiceError("PTY session is closed")
+            self._raise_if_recv_error_locked()
+            self._send_queue.put(
+                pb.RunInteractiveRequest(resize=pb.PtyResizeRequest(cols=cols, rows=rows))
+            )
+
+    def events(self) -> Iterator[RunEvent]:
+        while True:
+            with self._state_lock:
+                self._raise_if_recv_error_locked()
+                if self._recv_done:
+                    return
+            item = self._recv_queue.get()
+            if item is _PTY_STREAM_END:
+                with self._state_lock:
+                    self._recv_done = True
+                return
+            if isinstance(item, BaseException):
+                with self._state_lock:
+                    self._recv_error = item
+                    self._recv_done = True
+                if isinstance(item, grpc.RpcError):
+                    raise_for_rpc_error(item)
+                raise item
+            event = cast(RunEvent, item)
+            if event.exit is not None:
+                self._last_exit = event.exit
+            yield event
+
+    def read_until_exit(self) -> RunResult:
+        stdout_buf = bytearray()
+        stderr_buf = bytearray()
+        exit_info: CommandExit | None = None
+        for event in self.events():
+            if event.stdout is not None:
+                stdout_buf.extend(event.stdout)
+            elif event.stderr is not None:
+                stderr_buf.extend(event.stderr)
+            elif event.exit is not None:
+                exit_info = event.exit
+
+        if exit_info is None:
+            exit_info = self._last_exit
+        if exit_info is None:
+            raise PumiceError("RunInteractive stream ended without a terminal CommandExit event")
+        return RunResult(
+            stdout_bytes=bytes(stdout_buf),
+            stderr_bytes=bytes(stderr_buf),
+            exit_code=exit_info.exit_code,
+            signal=exit_info.signal,
+            status=exit_info.status,
+            duration_ms=exit_info.duration_ms,
+            error_message=exit_info.error_message,
+        )
+
+    def close(self) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            self._closed = True
+            recv_done = self._recv_done
+        self._send_queue.put(None)
+        if not recv_done:
+            try:
+                self._call.cancel()
+            except Exception:
+                pass
+        if threading.current_thread() is not self._reader_thread:
+            self._reader_thread.join(timeout=2.0)
+        if self._reader_thread.is_alive():
+            self._recv_queue.put(_PTY_STREAM_END)
+
+    def __enter__(self) -> PtySession:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
 
 
 class Sandbox:
@@ -107,6 +308,10 @@ class Sandbox:
     def workspace(self) -> SandboxWorkspaceInfo | None:
         return self.info.workspace
 
+    @property
+    def disk(self) -> SandboxDiskInfo | None:
+        return self.info.disk
+
     def refresh(self) -> SandboxInfo:
         self.info = self._client.get(self.id)
         return self.info
@@ -142,6 +347,29 @@ class Sandbox:
     ) -> Iterator[RunEvent]:
         self._validate_run_env(env)
         return self._client.run_stream(self.id, argv, cwd=cwd, env=env, timeout_ms=timeout_ms)
+
+    def open_pty(
+        self,
+        argv: Sequence[str],
+        *,
+        cols: int = 80,
+        rows: int = 24,
+        term: str = "xterm-256color",
+        env: Mapping[str, str] | None = None,
+        cwd: str = "",
+        timeout_ms: int = 0,
+    ) -> PtySession:
+        self._validate_run_env(env)
+        return self._client.open_pty(
+            self.id,
+            argv,
+            cols=cols,
+            rows=rows,
+            term=term,
+            env=env,
+            cwd=cwd,
+            timeout_ms=timeout_ms,
+        )
 
     def rollback(self) -> RollbackResult:
         res = self._client.rollback(self.id)
@@ -459,6 +687,7 @@ class PumiceClient:
         network: NetworkConfig | None = None,
         secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
         workspace: WorkspaceConfig | None = None,
+        disk: PersistentDiskConfig | None = None,
     ) -> Sandbox:
         if image is not None and assets_dir is not None:
             raise ValueError("pass either `image` or `assets_dir`, not both")
@@ -470,6 +699,7 @@ class PumiceClient:
 
         network_pb = resolve_network_config(network, secret_placeholders, env=env)
         workspace_pb = workspace.to_proto() if workspace is not None else None
+        disk_pb = disk.to_proto() if disk is not None else None
 
         try:
             resp = self._stub.CreateSandbox(
@@ -483,6 +713,7 @@ class PumiceClient:
                     boot_timeout_ms=boot_timeout_ms,
                     network=network_pb,
                     workspace=workspace_pb,
+                    disk=disk_pb,
                 ),
                 timeout=self.timeout,
             )
@@ -543,9 +774,11 @@ class PumiceClient:
         network: NetworkConfig | None = None,
         secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
         workspace: WorkspaceConfig | None = None,
+        disk: PersistentDiskConfig | None = None,
     ) -> Sandbox:
         network_pb = resolve_network_config(network, secret_placeholders)
         workspace_pb = workspace.to_proto() if workspace is not None else None
+        disk_pb = disk.to_proto() if disk is not None else None
         try:
             resp = self._stub.ForkSandbox(
                 pb.ForkSandboxRequest(
@@ -555,6 +788,7 @@ class PumiceClient:
                     prewarm_hot_pages=prewarm_hot_pages,
                     network=network_pb,
                     workspace=workspace_pb,
+                    disk=disk_pb,
                 ),
                 timeout=self.timeout,
             )
@@ -782,6 +1016,36 @@ class PumiceClient:
             status=exit_info.status,
             duration_ms=exit_info.duration_ms,
             error_message=exit_info.error_message,
+        )
+
+    def open_pty(
+        self,
+        sandbox_id: str,
+        argv: Sequence[str],
+        *,
+        cols: int = 80,
+        rows: int = 24,
+        term: str = "xterm-256color",
+        env: Mapping[str, str] | None = None,
+        cwd: str = "",
+        timeout_ms: int = 0,
+    ) -> PtySession:
+        rpc_timeout = (
+            max(self.timeout or 60.0, (timeout_ms / 1000.0) + 10.0)
+            if timeout_ms > 0
+            else self.timeout
+        )
+        return PtySession(
+            self._stub,
+            sandbox_id,
+            argv,
+            cols=cols,
+            rows=rows,
+            term=term,
+            env=env,
+            cwd=cwd,
+            timeout_ms=timeout_ms,
+            rpc_timeout=rpc_timeout,
         )
 
     def copy_in(
@@ -1080,5 +1344,113 @@ class PumiceClient:
                 timeout=self.timeout,
             )
             return WorkspaceMergeBackResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def create_disk(
+        self,
+        disk_id: str,
+        *,
+        size_bytes: int,
+        label: str = "",
+    ) -> DiskInfo:
+        if not disk_id or not disk_id.strip():
+            raise ValueError("disk_id must not be empty")
+        if size_bytes <= 0:
+            raise ValueError(f"size_bytes must be > 0, got {size_bytes}")
+        try:
+            resp = self._stub.CreateDisk(
+                pb.CreateDiskRequest(
+                    id=disk_id,
+                    size_bytes=size_bytes,
+                    label=label,
+                ),
+                timeout=self.timeout,
+            )
+            return DiskInfo.from_proto(resp.disk)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def get_disk(self, disk_id: str) -> DiskInfo:
+        if not disk_id or not disk_id.strip():
+            raise ValueError("disk_id must not be empty")
+        try:
+            resp = self._stub.GetDisk(
+                pb.GetDiskRequest(disk_id=disk_id),
+                timeout=self.timeout,
+            )
+            return DiskInfo.from_proto(resp.disk)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def list_disks(self) -> list[DiskInfo]:
+        try:
+            resp = self._stub.ListDisks(pb.ListDisksRequest(), timeout=self.timeout)
+            return [DiskInfo.from_proto(d) for d in resp.disks]
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def delete_disk(self, disk_id: str) -> None:
+        if not disk_id or not disk_id.strip():
+            raise ValueError("disk_id must not be empty")
+        try:
+            self._stub.DeleteDisk(
+                pb.DeleteDiskRequest(disk_id=disk_id),
+                timeout=self.timeout,
+            )
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def snapshot_disk(self, disk_id: str, snapshot_id: str) -> DiskSnapshotResult:
+        if not disk_id or not disk_id.strip():
+            raise ValueError("disk_id must not be empty")
+        if not snapshot_id or not snapshot_id.strip():
+            raise ValueError("snapshot_id must not be empty")
+        try:
+            resp = self._stub.SnapshotDisk(
+                pb.SnapshotDiskRequest(disk_id=disk_id, snapshot_id=snapshot_id),
+                timeout=self.timeout,
+            )
+            return DiskSnapshotResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def clone_disk(
+        self,
+        source_disk_id: str,
+        new_disk_id: str,
+        *,
+        source_snapshot_id: str = "",
+    ) -> DiskCloneResult:
+        if not source_disk_id or not source_disk_id.strip():
+            raise ValueError("source_disk_id must not be empty")
+        if not new_disk_id or not new_disk_id.strip():
+            raise ValueError("new_disk_id must not be empty")
+        if source_snapshot_id and not source_snapshot_id.strip():
+            raise ValueError("source_snapshot_id must not be whitespace")
+        try:
+            resp = self._stub.CloneDisk(
+                pb.CloneDiskRequest(
+                    source_disk_id=source_disk_id,
+                    source_snapshot_id=source_snapshot_id,
+                    new_disk_id=new_disk_id,
+                ),
+                timeout=self.timeout,
+            )
+            return DiskCloneResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def rollback_disk(self, disk_id: str, snapshot_id: str) -> DiskRollbackResult:
+        if not disk_id or not disk_id.strip():
+            raise ValueError("disk_id must not be empty")
+        if not snapshot_id or not snapshot_id.strip():
+            raise ValueError("snapshot_id must not be empty")
+        try:
+            resp = self._stub.RollbackDisk(
+                pb.RollbackDiskRequest(disk_id=disk_id, snapshot_id=snapshot_id),
+                timeout=self.timeout,
+            )
+            return DiskRollbackResult.from_proto(resp)
         except grpc.RpcError as err:
             raise_for_rpc_error(err)

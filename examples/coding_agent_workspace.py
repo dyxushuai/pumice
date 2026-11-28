@@ -27,6 +27,8 @@ if _SDK_SRC.is_dir() and str(_SDK_SRC) not in sys.path:
 
 from pumice import (  # noqa: E402
     NetworkConfig,
+    PersistentDiskConfig,
+    ProxyUpstreamTlsMode,
     PumiceClient,
     SecretPlaceholderConfig,
     WorkspaceConfig,
@@ -58,6 +60,16 @@ def parse_args() -> argparse.Namespace:
         "--git-branch",
         default="pumice/agent-proposal",
         help="Target Git branch created by drift-checked merge-back",
+    )
+    parser.add_argument(
+        "--enable-mitm",
+        action="store_true",
+        help="Enable Wave 3 opt-in TLS MITM secret injection for api.openai.com",
+    )
+    parser.add_argument(
+        "--disk-id",
+        default="",
+        help="Optional existing persistent disk ID to attach at /mnt/persist",
     )
     return parser.parse_args()
 
@@ -108,8 +120,19 @@ def main() -> int:
 
             try:
                 # 2. Fork sandbox with default-deny egress + zero-trust secret placeholder + workspace.
-                network = NetworkConfig(enabled=True, allowed_hosts=["api.openai.com:443"])
+                network = NetworkConfig(
+                    enabled=True,
+                    allowed_hosts=["api.openai.com:443"],
+                    upstream_tls_mode=ProxyUpstreamTlsMode.ALL_ALLOWLISTED,
+                    enable_mitm=args.enable_mitm,
+                    mitm_hosts=["api.openai.com"] if args.enable_mitm else (),
+                )
                 workspace = WorkspaceConfig(branch=agent_branch, mount_path="/workspace")
+                disk = (
+                    PersistentDiskConfig(disk_id=args.disk_id, mount_path="/mnt/persist")
+                    if args.disk_id
+                    else None
+                )
 
                 with client.fork(
                     args.checkpoint,
@@ -117,8 +140,13 @@ def main() -> int:
                     network=network,
                     secret_placeholders=[secret],
                     workspace=workspace,
+                    disk=disk,
                 ) as sb:
                     print(f"Sandbox {sb.id} proxy={sb.network.proxy_url if sb.network else 'none'}")
+                    if sb.network and sb.network.mitm_enabled:
+                        print(f"MITM CA guest path: {sb.network.mitm_ca_guest_path}")
+                    if sb.disk:
+                        print(f"Attached persistent disk {sb.disk.disk_id} at {sb.disk.mount_path}")
                     print(f"Guest sees opaque placeholder only: {sb.secret_placeholders}")
 
                     # 3. Simulate an agent editing `/workspace` inside the microVM.

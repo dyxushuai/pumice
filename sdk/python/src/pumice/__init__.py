@@ -1,7 +1,7 @@
 """Pumice Python SDK (`pumice-py`) — thin sync & async gRPC client for `pumiced`."""
 
-from pumice.aio import AsyncPumiceClient, AsyncRolloutPool, AsyncSandbox
-from pumice.client import PumiceClient, RolloutPool, Sandbox
+from pumice.aio import AsyncPtySession, AsyncPumiceClient, AsyncRolloutPool, AsyncSandbox
+from pumice.client import PtySession, PumiceClient, RolloutPool, Sandbox
 from pumice.errors import (
     InvalidArgumentError,
     PreconditionError,
@@ -24,10 +24,19 @@ from pumice.types import (
     CommandExit,
     CommandExitStatus,
     CopyResult,
+    DiskCloneMethod,
+    DiskCloneResult,
+    DiskInfo,
+    DiskRollbackResult,
+    DiskSnapshotResult,
     NetworkConfig,
+    PersistentDiskConfig,
+    ProxyUpstreamTlsMode,
+    PtyConfig,
     RollbackResult,
     RunEvent,
     RunResult,
+    SandboxDiskInfo,
     SandboxInfo,
     SandboxNetworkInfo,
     SandboxState,
@@ -51,6 +60,7 @@ from pumice.types import (
 )
 
 __all__ = [
+    "AsyncPtySession",
     "AsyncPumiceClient",
     "AsyncRolloutPool",
     "AsyncSandbox",
@@ -61,9 +71,18 @@ __all__ = [
     "CommandExit",
     "CommandExitStatus",
     "CopyResult",
+    "DiskCloneMethod",
+    "DiskCloneResult",
+    "DiskInfo",
+    "DiskRollbackResult",
+    "DiskSnapshotResult",
     "InvalidArgumentError",
     "NetworkConfig",
+    "PersistentDiskConfig",
     "PreconditionError",
+    "ProxyUpstreamTlsMode",
+    "PtyConfig",
+    "PtySession",
     "PumiceClient",
     "PumiceError",
     "PumiceTimeoutError",
@@ -72,6 +91,7 @@ __all__ = [
     "RunEvent",
     "RunResult",
     "Sandbox",
+    "SandboxDiskInfo",
     "SandboxInfo",
     "SandboxNetworkInfo",
     "SandboxNotFoundError",

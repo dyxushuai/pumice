@@ -13,8 +13,10 @@ Pumice separates runtime execution (**Layer A**) from agent-platform extensions 
   - Warm `C0` (`MAP_PRIVATE`) shared-memory baseline checkpoints, `SpareVmmPool` pre-warmed VMMs, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` + coalesced `process_madvise(MADV_DONTNEED)` in-place rollback (`PUT /vm/rollback`), and reconnect-free `VirtioConsole` (`epoch_id` isolation).
 - **Layer B — Host-Side Platform Extensions (`ADR-0001`, `ADR-0003`, `ADR-0004`)**:
   - **`pumiced` control plane**: Local Unix domain socket gRPC API (`pumice.v1.SandboxService`) managing sandbox lifecycles, multi-level checkpoint trees (`C0 -> C1 -> C2`), and `pumice-proxy` / `pumice-cas` coordination.
-  - **Zero-root proxy tunnel & zero-trust secret injection (`ADR-0004`)**: Guest outbound proxy traffic (`127.0.0.1:3128`) multiplexes over `VirtioConsole` Port 1 (`NetOpen`/`NetOpenAck`/`NetData`/`NetClose`) to host-side `pumice-proxy`. Requires zero `root`/`CAP_NET_ADMIN` or TAP/`virtio-net` devices. Real credentials stay on the host (`host_env_var` / `host_file_path`) and only opaque placeholders enter the guest.
+  - **Zero-root proxy tunnel & zero-trust secret injection (`ADR-0004`)**: Guest outbound proxy traffic (`127.0.0.1:3128`) multiplexes over `VirtioConsole` Port 1 (`NetOpen`/`NetOpenAck`/`NetData`/`NetClose`) to host-side `pumice-proxy`. Requires zero `root`/`CAP_NET_ADMIN` or TAP/`virtio-net` devices. Real credentials stay on the host (`host_env_var` / `host_file_path`) and only opaque placeholders enter the guest. Supports HTTPS upstream TLS (`ProxyUpstreamTlsMode`: `ALL_ALLOWLISTED` / `MATCHED_HOSTS`) and opt-in TLS MITM inspection (`enable_mitm` + ephemeral guest CA cert) for host-side secret replacement over HTTPS.
   - **Host-side workspace CAS (`pumice-cas`, `ADR-0003`)**: Content-addressed snapshots, `O(1)` branch forks, structured diffs / unified patches, incremental delta sync to/from sandboxes, and drift-checked Git merge-back.
+  - **Persistent CoW workspace disks (`pumice-disk`)**: Optional sparse `ext4` `virtio-blk` disk tier for multi-GB caches (`target/`, `node_modules/`) with host-side `FICLONE` reflink (or sparse-copy fallback) snapshots, clones, and rollback — without degrading Path A's `<1 ms` pure-RAM rollback tier.
+  - **Interactive PTY streaming (`RunInteractive`)**: Bidirectional gRPC PTY sessions (`open_pty`) supporting streaming `stdin`/`stdout`, `stdin_eof`, and live `TIOCSWINSZ` terminal resize (`resize(cols, rows)`).
   - **Developer surfaces**: `pumice` CLI, `pumice mcp` stdio JSON-RPC 2.0 server, and `pumice-py` sync/async Python SDK.
 
 ```text
@@ -22,12 +24,13 @@ Pumice separates runtime execution (**Layer A**) from agent-platform extensions 
   +-----------------------------------+           +--------------------------------------+
   | pumice CLI / pumice mcp / pumice-py           |                                      |
   |              | UDS gRPC           |           |  pumice-agent (PID 1, static musl)   |
-  |              v                    |           |   - Port 0: exec / copy / rollback   |
+  |              v                    |           |   - Port 0: exec / PTY / copy / rb   |
   |           pumiced ----------------+-VirtioCon-+-> - Port 1: 127.0.0.1:3128 proxy mux |
-  |        /           \              |           |   - RO DAX rootfs (ext4 / EROFS)     |
-  |  pumice-proxy   pumice-cas        |           |   - tmpfs (huge=always) overlay      |
-  |  (egress +      (branches, diff,  |           +--------------------------------------+
-  |   secrets)       delta sync, git) |
+  |      /       |       \            |           |   - RO DAX rootfs (ext4 / EROFS)     |
+  | pumice-   pumice-  pumice-        |           |   - tmpfs (huge=always) overlay      |
+  | proxy     cas      disk           |           |   - optional virtio-blk (pumice-disk)|
+  | (TLS/MITM,(branches,(CoW sparse   |           +--------------------------------------+
+  |  secrets)  diff,git) snapshots)   |
   +-----------------------------------+
 ```
 
@@ -100,4 +103,60 @@ cd sdk/python && uv venv .venv && uv pip install --python .venv/bin/python -e ".
 
 See runnable end-to-end scripts under `examples/`:
 - [`examples/rl_rollout_pool.py`](examples/rl_rollout_pool.py) — parallel sibling `RolloutPool` with `<1 ms` in-place rollbacks and multi-level `C0 -> C1` checkpoint trees.
-- [`examples/coding_agent_workspace.py`](examples/coding_agent_workspace.py) — host-side CAS workspace branching, zero-trust secret placeholders, egress allowlisting, diffing, and drift-checked Git merge-back.
+- [`examples/coding_agent_workspace.py`](examples/coding_agent_workspace.py) — host-side CAS workspace branching, zero-trust secret placeholders, egress allowlisting (with optional Wave 3 HTTPS TLS / MITM & persistent disk flags), diffing, and drift-checked Git merge-back.
+
+#### Wave 3 Python SDK Highlights (`pumice-py`)
+
+- **HTTPS Upstream TLS & Opt-In MITM (`NetworkConfig`)**:
+  - **Mode 1 (`ProxyUpstreamTlsMode.ALL_ALLOWLISTED`)**: Guest sends plaintext HTTP to the local tunnel proxy (`http://127.0.0.1:3128`); `pumice-proxy` upgrades to HTTPS upstream for allowlisted hosts (`upstream_tls_hosts` optional filter with `ProxyUpstreamTlsMode.MATCHED_HOSTS`) and injects real secrets on the host without MITM certs.
+  - **Mode 2 (`enable_mitm=True`)**: Guest speaks standard HTTPS `CONNECT` through `127.0.0.1:3128`; `pumice-proxy` terminates TLS only for `mitm_hosts` using an ephemeral per-sandbox CA (`SandboxNetworkInfo.mitm_ca_cert_pem` / `mitm_ca_guest_path`) so placeholder secrets can be swapped transparently in headers, query params, or bodies:
+
+```python
+from pumice import NetworkConfig, ProxyUpstreamTlsMode, PumiceClient, SecretPlaceholderConfig
+
+net = NetworkConfig(
+    enabled=True,
+    allowed_hosts=["api.openai.com:443"],
+    upstream_tls_mode=ProxyUpstreamTlsMode.MATCHED_HOSTS,
+    upstream_tls_hosts=["api.openai.com"],
+    enable_mitm=True,
+    mitm_hosts=["api.openai.com"],
+    mitm_ca_guest_path="/etc/ssl/pumice-mitm-ca.pem",
+)
+secret = SecretPlaceholderConfig(
+    name="OPENAI_API_KEY",
+    allowed_hosts=["api.openai.com"],
+    host_env_var="HOST_OPENAI_KEY",
+)
+```
+
+- **Persistent CoW Workspace Disks (`pumice-disk`)**:
+  Create sparse `ext4` disks, attach them via `PersistentDiskConfig` on `create()` / `fork()`, and manage `FICLONE` reflink snapshots, clones, and rollbacks on `PumiceClient` / `AsyncPumiceClient`:
+
+```python
+from pumice import PersistentDiskConfig, PumiceClient
+
+with PumiceClient() as client:
+    disk = client.create_disk("cargo-cache", size_bytes=2 * 1024**3, label="deps")
+    with client.fork(
+        checkpoint_id,
+        disk=PersistentDiskConfig(disk_id=disk.id, mount_path="/mnt/persist"),
+    ) as sb:
+        sb.run(["/bin/sh", "-c", "echo cached > /mnt/persist/build.stamp"])
+    client.snapshot_disk(disk.id, "warm-deps")
+    cloned = client.clone_disk(disk.id, "cargo-cache-branch", source_snapshot_id="warm-deps")
+    client.rollback_disk(disk.id, "warm-deps")
+```
+
+- **Interactive PTY Streaming (`open_pty`)**:
+  Open a bidirectional `PtySession` (`Sandbox.open_pty`) or `AsyncPtySession` (`AsyncSandbox.open_pty`) backed by `SandboxService.RunInteractive`:
+
+```python
+with sb.open_pty(["/bin/sh"], cols=100, rows=32) as pty:
+    pty.write("stty size\n")
+    pty.resize(120, 40)
+    pty.write("stty size\nexit\n")
+    pty.send_eof()
+    res = pty.read_until_exit()
+    print(res.stdout)
+```

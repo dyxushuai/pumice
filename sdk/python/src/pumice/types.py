@@ -52,6 +52,18 @@ class WorkspaceGitMergeMode(IntEnum):
     NEW_BRANCH = pb.WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH
 
 
+class ProxyUpstreamTlsMode(IntEnum):
+    UNSPECIFIED = pb.PROXY_UPSTREAM_TLS_MODE_UNSPECIFIED
+    ALL_ALLOWLISTED = pb.PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED
+    MATCHED_HOSTS = pb.PROXY_UPSTREAM_TLS_MODE_MATCHED_HOSTS
+
+
+class DiskCloneMethod(IntEnum):
+    UNSPECIFIED = pb.DISK_CLONE_METHOD_UNSPECIFIED
+    REFLINK = pb.DISK_CLONE_METHOD_REFLINK
+    SPARSE_COPY = pb.DISK_CLONE_METHOD_SPARSE_COPY
+
+
 _RESERVED_PROXY_ENV_NAMES = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"})
 
 
@@ -119,6 +131,11 @@ class NetworkConfig:
     allowed_hosts: Sequence[str] = ()
     secrets: Sequence[SecretPlaceholderConfig] = ()
     deny_connect: bool = False
+    upstream_tls_mode: ProxyUpstreamTlsMode = ProxyUpstreamTlsMode.UNSPECIFIED
+    upstream_tls_hosts: Sequence[str] = ()
+    enable_mitm: bool = False
+    mitm_hosts: Sequence[str] = ()
+    mitm_ca_guest_path: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.allowed_hosts, (str, bytes)):
@@ -127,9 +144,32 @@ class NetworkConfig:
             )
         if any(not h or not h.strip() for h in self.allowed_hosts):
             raise ValueError("NetworkConfig.allowed_hosts must not contain empty entries")
-        if not self.enabled and (self.allowed_hosts or self.secrets or self.deny_connect):
+        if isinstance(self.upstream_tls_hosts, (str, bytes)):
             raise ValueError(
-                "NetworkConfig.enabled must be True when allowed_hosts, secrets, or deny_connect are set"
+                "NetworkConfig.upstream_tls_hosts must be a sequence of host strings, not a bare string"
+            )
+        if any(not h or not h.strip() for h in self.upstream_tls_hosts):
+            raise ValueError("NetworkConfig.upstream_tls_hosts must not contain empty entries")
+        if isinstance(self.mitm_hosts, (str, bytes)):
+            raise ValueError(
+                "NetworkConfig.mitm_hosts must be a sequence of host strings, not a bare string"
+            )
+        if any(not h or not h.strip() for h in self.mitm_hosts):
+            raise ValueError("NetworkConfig.mitm_hosts must not contain empty entries")
+        if self.mitm_ca_guest_path and not self.mitm_ca_guest_path.strip():
+            raise ValueError("NetworkConfig.mitm_ca_guest_path must not be whitespace")
+        if not self.enabled and (
+            self.allowed_hosts
+            or self.secrets
+            or self.deny_connect
+            or self.upstream_tls_mode != ProxyUpstreamTlsMode.UNSPECIFIED
+            or self.upstream_tls_hosts
+            or self.enable_mitm
+            or self.mitm_hosts
+            or self.mitm_ca_guest_path
+        ):
+            raise ValueError(
+                "NetworkConfig.enabled must be True when proxy rules, secrets, TLS, or MITM options are set"
             )
         seen: set[str] = set()
         for secret in self.secrets:
@@ -143,6 +183,11 @@ class NetworkConfig:
             allowed_hosts=list(self.allowed_hosts),
             secrets=[secret.to_proto() for secret in self.secrets],
             deny_connect=self.deny_connect,
+            upstream_tls_mode=int(self.upstream_tls_mode),
+            upstream_tls_hosts=list(self.upstream_tls_hosts),
+            enable_mitm=self.enable_mitm,
+            mitm_hosts=list(self.mitm_hosts),
+            mitm_ca_guest_path=self.mitm_ca_guest_path,
         )
 
 
@@ -172,6 +217,52 @@ class WorkspaceConfig:
             read_only_anchor=self.read_only_anchor,
             branch=self.branch,
             git_repo=self.git_repo,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PersistentDiskConfig:
+    """Persistent CoW virtio-blk disk attachment configuration (`pumice-disk`)."""
+
+    disk_id: str
+    mount_path: str = ""
+    read_only: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.disk_id or not self.disk_id.strip():
+            raise ValueError("PersistentDiskConfig.disk_id must not be empty")
+        if self.mount_path and not self.mount_path.strip():
+            raise ValueError("PersistentDiskConfig.mount_path must not be whitespace")
+
+    def to_proto(self) -> pb.PersistentDiskConfig:
+        return pb.PersistentDiskConfig(
+            disk_id=self.disk_id,
+            mount_path=self.mount_path,
+            read_only=self.read_only,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PtyConfig:
+    """Interactive PTY configuration for `RunInteractive` / `RunCommandRequest`."""
+
+    enabled: bool = True
+    rows: int = 24
+    cols: int = 80
+    term: str = "xterm-256color"
+
+    def __post_init__(self) -> None:
+        if self.rows < 0 or self.cols < 0:
+            raise ValueError("PtyConfig rows and cols must be non-negative")
+        if self.enabled and (self.rows == 0 or self.cols == 0):
+            raise ValueError("PtyConfig rows and cols must be > 0 when enabled")
+
+    def to_proto(self) -> pb.PtyConfig:
+        return pb.PtyConfig(
+            enabled=self.enabled,
+            rows=self.rows,
+            cols=self.cols,
+            term=self.term,
         )
 
 
@@ -205,6 +296,11 @@ def resolve_network_config(
             allowed_hosts=network.allowed_hosts,
             secrets=(*network.secrets, *extra_secrets),
             deny_connect=network.deny_connect,
+            upstream_tls_mode=network.upstream_tls_mode,
+            upstream_tls_hosts=network.upstream_tls_hosts,
+            enable_mitm=network.enable_mitm,
+            mitm_hosts=network.mitm_hosts,
+            mitm_ca_guest_path=network.mitm_ca_guest_path,
         )
     else:
         effective = network
@@ -227,6 +323,11 @@ class SandboxNetworkInfo:
     secret_names: tuple[str, ...] = ()
     secret_placeholders: dict[str, str] = field(default_factory=dict)
     deny_connect: bool = False
+    upstream_tls_mode: ProxyUpstreamTlsMode = ProxyUpstreamTlsMode.UNSPECIFIED
+    mitm_enabled: bool = False
+    mitm_ca_cert_pem: str = ""
+    mitm_ca_guest_path: str = ""
+    mitm_hosts: tuple[str, ...] = ()
 
     @classmethod
     def from_proto(cls, msg: pb.SandboxNetworkInfo) -> SandboxNetworkInfo:
@@ -237,6 +338,28 @@ class SandboxNetworkInfo:
             secret_names=tuple(msg.secret_names),
             secret_placeholders=dict(msg.secret_placeholders),
             deny_connect=msg.deny_connect,
+            upstream_tls_mode=ProxyUpstreamTlsMode(msg.upstream_tls_mode),
+            mitm_enabled=msg.mitm_enabled,
+            mitm_ca_cert_pem=msg.mitm_ca_cert_pem,
+            mitm_ca_guest_path=msg.mitm_ca_guest_path,
+            mitm_hosts=tuple(msg.mitm_hosts),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxDiskInfo:
+    disk_id: str = ""
+    mount_path: str = ""
+    read_only: bool = False
+    device_path: str = ""
+
+    @classmethod
+    def from_proto(cls, msg: pb.SandboxDiskInfo) -> SandboxDiskInfo:
+        return cls(
+            disk_id=msg.disk_id,
+            mount_path=msg.mount_path,
+            read_only=msg.read_only,
+            device_path=msg.device_path,
         )
 
 
@@ -337,6 +460,7 @@ class SandboxInfo:
     last_rollback_us: int = 0
     network: SandboxNetworkInfo | None = None
     workspace: SandboxWorkspaceInfo | None = None
+    disk: SandboxDiskInfo | None = None
 
     @classmethod
     def from_proto(cls, msg: pb.SandboxInfo) -> SandboxInfo:
@@ -363,6 +487,7 @@ class SandboxInfo:
                 if msg.HasField("workspace")
                 else None
             ),
+            disk=SandboxDiskInfo.from_proto(msg.disk) if msg.HasField("disk") else None,
         )
 
 
@@ -784,4 +909,72 @@ class WorkspaceMergeBackResult:
             ),
             git_branch=msg.git_branch,
             git_commit_oid=msg.git_commit_oid,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DiskInfo:
+    id: str
+    logical_bytes: int
+    allocated_bytes: int
+    created_at_unix_ms: int = 0
+    label: str = ""
+    attached_sandbox_id: str = ""
+    snapshots: tuple[str, ...] = ()
+
+    @classmethod
+    def from_proto(cls, msg: pb.DiskInfo) -> DiskInfo:
+        return cls(
+            id=msg.id,
+            logical_bytes=msg.logical_bytes,
+            allocated_bytes=msg.allocated_bytes,
+            created_at_unix_ms=msg.created_at_unix_ms,
+            label=msg.label,
+            attached_sandbox_id=msg.attached_sandbox_id,
+            snapshots=tuple(msg.snapshots),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DiskSnapshotResult:
+    disk_id: str
+    snapshot_id: str
+    clone_method: DiskCloneMethod
+    logical_bytes: int
+    allocated_bytes: int
+
+    @classmethod
+    def from_proto(cls, msg: pb.SnapshotDiskResponse) -> DiskSnapshotResult:
+        return cls(
+            disk_id=msg.disk_id,
+            snapshot_id=msg.snapshot_id,
+            clone_method=DiskCloneMethod(msg.clone_method),
+            logical_bytes=msg.logical_bytes,
+            allocated_bytes=msg.allocated_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DiskCloneResult:
+    disk: DiskInfo
+    clone_method: DiskCloneMethod
+
+    @classmethod
+    def from_proto(cls, msg: pb.CloneDiskResponse) -> DiskCloneResult:
+        return cls(
+            disk=DiskInfo.from_proto(msg.disk),
+            clone_method=DiskCloneMethod(msg.clone_method),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class DiskRollbackResult:
+    disk: DiskInfo
+    clone_method: DiskCloneMethod
+
+    @classmethod
+    def from_proto(cls, msg: pb.RollbackDiskResponse) -> DiskRollbackResult:
+        return cls(
+            disk=DiskInfo.from_proto(msg.disk),
+            clone_method=DiskCloneMethod(msg.clone_method),
         )

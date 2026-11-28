@@ -14,10 +14,15 @@ import pytest
 from pumice import (
     AsyncPumiceClient,
     CommandExitStatus,
+    DiskCloneMethod,
     InvalidArgumentError,
     NetworkConfig,
+    PersistentDiskConfig,
     PreconditionError,
+    ProxyUpstreamTlsMode,
+    PtyConfig,
     PumiceClient,
+    PumiceError,
     SandboxNotFoundError,
     SandboxState,
     SecretPlaceholderConfig,
@@ -53,6 +58,13 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         self.branches: dict[str, pb.WorkspaceBranchInfo] = {}
         self.branch_files: dict[str, dict[str, bytes]] = {}
         self.synced_commits: dict[tuple[str, str], str] = {}
+        self._next_disk_seq = 0
+        self.disks: dict[str, pb.DiskInfo] = {}
+        self.disk_snapshots: dict[str, dict[str, int]] = {}
+        self.last_interactive_start: pb.RunCommandRequest | None = None
+        self.interactive_inputs: list[bytes] = []
+        self.interactive_resizes: list[tuple[int, int]] = []
+        self.interactive_eof: bool = False
 
     @staticmethod
     def _build_network_info(net: pb.NetworkConfig, idx: int) -> pb.SandboxNetworkInfo | None:
@@ -68,6 +80,38 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 for s in net.secrets
             },
             deny_connect=net.deny_connect,
+            upstream_tls_mode=net.upstream_tls_mode,
+            mitm_enabled=net.enable_mitm,
+            mitm_ca_cert_pem=(
+                "-----BEGIN CERTIFICATE-----\nMOCK-CA\n-----END CERTIFICATE-----\n"
+                if net.enable_mitm
+                else ""
+            ),
+            mitm_ca_guest_path=(
+                net.mitm_ca_guest_path
+                or ("/etc/ssl/pumice-mitm-ca.pem" if net.enable_mitm else "")
+            ),
+            mitm_hosts=list(net.mitm_hosts),
+        )
+
+    def _attach_disk_locked(
+        self, disk_cfg: pb.PersistentDiskConfig, sb_id: str, context
+    ) -> pb.SandboxDiskInfo:
+        disk = self.disks.get(disk_cfg.disk_id)
+        if disk is None:
+            context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {disk_cfg.disk_id}")
+        if disk.attached_sandbox_id and not disk_cfg.read_only:
+            context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                f"disk {disk_cfg.disk_id} already attached to {disk.attached_sandbox_id}",
+            )
+        if not disk.attached_sandbox_id:
+            disk.attached_sandbox_id = sb_id
+        return pb.SandboxDiskInfo(
+            disk_id=disk.id,
+            mount_path=disk_cfg.mount_path or "/mnt/disk",
+            read_only=disk_cfg.read_only,
+            device_path="/dev/vdb",
         )
 
     @staticmethod
@@ -102,6 +146,9 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 pure_ram_overlay=True,
                 file_copy=True,
                 mcp_server=True,
+                user_space_network=True,
+                interactive_pty=True,
+                workspace_cow=True,
             ),
         )
 
@@ -111,6 +158,11 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             sb_id = f"sb-{self._next_sb}"
             self.last_assets_dir = request.assets_dir
             self.last_create_request = request
+            disk_info = (
+                self._attach_disk_locked(request.disk, sb_id, context)
+                if request.HasField("disk")
+                else None
+            )
             info = pb.SandboxInfo(
                 id=sb_id,
                 name=request.name or sb_id,
@@ -124,6 +176,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 workspace=self._build_workspace_info(request.workspace, sb_id)
                 if request.HasField("workspace")
                 else None,
+                disk=disk_info,
             )
             self.sandboxes[sb_id] = info
             self.files[sb_id] = {}
@@ -156,6 +209,10 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             del self.sandboxes[request.sandbox_id]
             self.files.pop(request.sandbox_id, None)
+            if sb.HasField("disk") and sb.disk.disk_id in self.disks:
+                disk = self.disks[sb.disk.disk_id]
+                if disk.attached_sandbox_id == request.sandbox_id:
+                    disk.attached_sandbox_id = ""
             if sb.parent_checkpoint_id and sb.parent_checkpoint_id in self.checkpoints:
                 cp = self.checkpoints[sb.parent_checkpoint_id]
                 if cp.ref_count > 0:
@@ -293,6 +350,11 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self._next_sb += 1
             self.last_fork_request = request
             sb_id = f"sb-fork-{self._next_sb}"
+            disk_info = (
+                self._attach_disk_locked(request.disk, sb_id, context)
+                if request.HasField("disk")
+                else None
+            )
             info = pb.SandboxInfo(
                 id=sb_id,
                 name=request.name or sb_id,
@@ -308,6 +370,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 workspace=self._build_workspace_info(request.workspace, sb_id)
                 if request.HasField("workspace")
                 else None,
+                disk=disk_info,
             )
             self.sandboxes[sb_id] = info
             self.files[sb_id] = {}
@@ -655,6 +718,189 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 unified_patch=patch,
                 git_branch=request.git_branch if (applied and is_new_branch) else "",
                 git_commit_oid=("b" * 40) if (applied and is_new_branch) else "",
+            )
+
+    def RunInteractive(self, request_iterator, context):
+        first = next(request_iterator, None)
+        if first is None or first.WhichOneof("input") != "start":
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first message must be start")
+        start = first.start
+        with self._lock:
+            if start.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {start.sandbox_id}")
+            if not start.argv:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
+            self.last_interactive_start = start
+            self.interactive_inputs = []
+            self.interactive_resizes = []
+            self.interactive_eof = False
+
+        seq = 1
+        banner = (
+            f"pty:{start.pty.cols}x{start.pty.rows}:{start.pty.term}:"
+            f"cwd={start.cwd}:cmd={' '.join(start.argv)}\n"
+        ).encode("utf-8")
+        yield pb.RunCommandEvent(seq=seq, stdout=banner)
+
+        for req in request_iterator:
+            which = req.WhichOneof("input")
+            if which == "stdin":
+                seq += 1
+                with self._lock:
+                    self.interactive_inputs.append(bytes(req.stdin))
+                yield pb.RunCommandEvent(seq=seq, stdout=b"echo:" + bytes(req.stdin))
+            elif which == "resize":
+                seq += 1
+                with self._lock:
+                    self.interactive_resizes.append((req.resize.cols, req.resize.rows))
+                yield pb.RunCommandEvent(
+                    seq=seq,
+                    stdout=f"resize:{req.resize.cols}x{req.resize.rows}\n".encode("utf-8"),
+                )
+            elif which == "stdin_eof":
+                seq += 1
+                with self._lock:
+                    self.interactive_eof = True
+                yield pb.RunCommandEvent(
+                    seq=seq,
+                    exit=pb.CommandExit(
+                        exit_code=0,
+                        status=pb.COMMAND_EXIT_STATUS_EXITED,
+                        duration_ms=3,
+                    ),
+                )
+                return
+
+        seq += 1
+        yield pb.RunCommandEvent(
+            seq=seq,
+            exit=pb.CommandExit(
+                exit_code=0,
+                status=pb.COMMAND_EXIT_STATUS_EXITED,
+                duration_ms=1,
+            ),
+        )
+
+    def CreateDisk(self, request, context):
+        with self._lock:
+            if not request.id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "disk id must not be empty")
+            if request.size_bytes == 0:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "size_bytes must be > 0")
+            if request.id in self.disks:
+                context.abort(grpc.StatusCode.ALREADY_EXISTS, f"disk exists {request.id}")
+            self._next_disk_seq += 1
+            disk = pb.DiskInfo(
+                id=request.id,
+                logical_bytes=request.size_bytes,
+                allocated_bytes=4096,
+                created_at_unix_ms=1_700_000_030_000 + self._next_disk_seq,
+                label=request.label,
+            )
+            self.disks[request.id] = disk
+            self.disk_snapshots[request.id] = {}
+            return pb.CreateDiskResponse(disk=disk)
+
+    def GetDisk(self, request, context):
+        with self._lock:
+            disk = self.disks.get(request.disk_id)
+            if disk is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+            return pb.GetDiskResponse(disk=disk)
+
+    def ListDisks(self, request, context):
+        with self._lock:
+            ordered = [self.disks[k] for k in sorted(self.disks)]
+            return pb.ListDisksResponse(disks=ordered)
+
+    def DeleteDisk(self, request, context):
+        with self._lock:
+            disk = self.disks.get(request.disk_id)
+            if disk is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+            if disk.attached_sandbox_id:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"disk {request.disk_id} is attached to {disk.attached_sandbox_id}",
+                )
+            del self.disks[request.disk_id]
+            self.disk_snapshots.pop(request.disk_id, None)
+            return pb.DeleteDiskResponse(disk_id=request.disk_id)
+
+    def SnapshotDisk(self, request, context):
+        with self._lock:
+            disk = self.disks.get(request.disk_id)
+            if disk is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+            if not request.snapshot_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "snapshot_id must not be empty")
+            snaps = self.disk_snapshots[request.disk_id]
+            if request.snapshot_id in snaps:
+                context.abort(
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    f"snapshot exists {request.snapshot_id}",
+                )
+            snaps[request.snapshot_id] = disk.allocated_bytes
+            disk.snapshots.append(request.snapshot_id)
+            return pb.SnapshotDiskResponse(
+                disk_id=disk.id,
+                snapshot_id=request.snapshot_id,
+                clone_method=pb.DISK_CLONE_METHOD_REFLINK,
+                logical_bytes=disk.logical_bytes,
+                allocated_bytes=disk.allocated_bytes,
+            )
+
+    def CloneDisk(self, request, context):
+        with self._lock:
+            src = self.disks.get(request.source_disk_id)
+            if src is None:
+                context.abort(
+                    grpc.StatusCode.NOT_FOUND, f"unknown disk {request.source_disk_id}"
+                )
+            if request.source_snapshot_id:
+                if request.source_snapshot_id not in self.disk_snapshots[src.id]:
+                    context.abort(
+                        grpc.StatusCode.NOT_FOUND,
+                        f"unknown snapshot {request.source_snapshot_id}",
+                    )
+            if request.new_disk_id in self.disks:
+                context.abort(
+                    grpc.StatusCode.ALREADY_EXISTS, f"disk exists {request.new_disk_id}"
+                )
+            self._next_disk_seq += 1
+            cloned = pb.DiskInfo(
+                id=request.new_disk_id,
+                logical_bytes=src.logical_bytes,
+                allocated_bytes=src.allocated_bytes,
+                created_at_unix_ms=1_700_000_030_000 + self._next_disk_seq,
+                label=src.label,
+            )
+            self.disks[cloned.id] = cloned
+            self.disk_snapshots[cloned.id] = {}
+            return pb.CloneDiskResponse(
+                disk=cloned,
+                clone_method=pb.DISK_CLONE_METHOD_REFLINK,
+            )
+
+    def RollbackDisk(self, request, context):
+        with self._lock:
+            disk = self.disks.get(request.disk_id)
+            if disk is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+            if disk.attached_sandbox_id:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"disk {request.disk_id} is attached to {disk.attached_sandbox_id}",
+                )
+            snaps = self.disk_snapshots[disk.id]
+            if request.snapshot_id not in snaps:
+                context.abort(
+                    grpc.StatusCode.NOT_FOUND, f"unknown snapshot {request.snapshot_id}"
+                )
+            disk.allocated_bytes = snaps[request.snapshot_id]
+            return pb.RollbackDiskResponse(
+                disk=disk,
+                clone_method=pb.DISK_CLONE_METHOD_SPARSE_COPY,
             )
 
 
@@ -1435,3 +1681,353 @@ async def test_async_path_b_network_and_workspace_lifecycle(mock_uds_server, tmp
         assert (repo_dir / "agent_edit.py").exists()
 
         assert await client.workspace_delete_branch("async-agent") == "async-agent"
+
+
+def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
+    sock_path, servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        caps = client.capabilities()
+        assert caps.capabilities.interactive_pty is True
+
+        # Mode 1: ALL_ALLOWLISTED upstream TLS.
+        mode1_net = NetworkConfig(
+            enabled=True,
+            allowed_hosts=["api.openai.com:443"],
+            upstream_tls_mode=ProxyUpstreamTlsMode.ALL_ALLOWLISTED,
+            upstream_tls_hosts=["api.openai.com"],
+        )
+        with client.create(
+            name="tls-mode1",
+            network=mode1_net,
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="OPENAI_API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_env_var="HOST_OPENAI_KEY",
+                )
+            ],
+        ) as sb1:
+            assert servicer.last_create_request is not None
+            req_net = servicer.last_create_request.network
+            assert req_net.upstream_tls_mode == pb.PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED
+            assert list(req_net.upstream_tls_hosts) == ["api.openai.com"]
+            assert req_net.enable_mitm is False
+            assert sb1.network is not None
+            assert sb1.network.upstream_tls_mode == ProxyUpstreamTlsMode.ALL_ALLOWLISTED
+            assert sb1.network.mitm_enabled is False
+
+            c0 = sb1.checkpoint(name="c0-tls")
+
+            # Mode 2: MATCHED_HOSTS + opt-in MITM inspection with CA path.
+            mode2_net = NetworkConfig(
+                enabled=True,
+                allowed_hosts=["api.github.com:443"],
+                upstream_tls_mode=ProxyUpstreamTlsMode.MATCHED_HOSTS,
+                upstream_tls_hosts=["api.github.com"],
+                enable_mitm=True,
+                mitm_hosts=["api.github.com"],
+                mitm_ca_guest_path="/etc/ssl/certs/pumice-ca.pem",
+            )
+            with client.fork(
+                c0.id,
+                name="tls-mode2-mitm",
+                network=mode2_net,
+                secret_placeholders=[
+                    SecretPlaceholderConfig(
+                        name="GITHUB_TOKEN",
+                        allowed_hosts=["api.github.com"],
+                        host_env_var="HOST_GITHUB_TOKEN",
+                    )
+                ],
+            ) as sb2:
+                assert servicer.last_fork_request is not None
+                f_net = servicer.last_fork_request.network
+                assert f_net.upstream_tls_mode == pb.PROXY_UPSTREAM_TLS_MODE_MATCHED_HOSTS
+                assert list(f_net.upstream_tls_hosts) == ["api.github.com"]
+                assert f_net.enable_mitm is True
+                assert list(f_net.mitm_hosts) == ["api.github.com"]
+                assert f_net.mitm_ca_guest_path == "/etc/ssl/certs/pumice-ca.pem"
+                assert sb2.network is not None
+                assert sb2.network.upstream_tls_mode == ProxyUpstreamTlsMode.MATCHED_HOSTS
+                assert sb2.network.mitm_enabled is True
+                assert "BEGIN CERTIFICATE" in sb2.network.mitm_ca_cert_pem
+                assert sb2.network.mitm_ca_guest_path == "/etc/ssl/certs/pumice-ca.pem"
+                assert sb2.network.mitm_hosts == ("api.github.com",)
+
+    # Validation edge cases for Wave 3 config types.
+    with pytest.raises(ValueError, match="upstream_tls_hosts"):
+        NetworkConfig(upstream_tls_hosts="api.openai.com")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="empty entries"):
+        NetworkConfig(upstream_tls_hosts=[""])
+    with pytest.raises(ValueError, match="mitm_hosts"):
+        NetworkConfig(mitm_hosts="api.openai.com")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="empty entries"):
+        NetworkConfig(mitm_hosts=["   "])
+    with pytest.raises(ValueError, match="whitespace"):
+        NetworkConfig(mitm_ca_guest_path="   ")
+    with pytest.raises(ValueError, match="enabled must be True"):
+        NetworkConfig(enabled=False, enable_mitm=True)
+    with pytest.raises(ValueError, match="disk_id"):
+        PersistentDiskConfig(disk_id="  ")
+    with pytest.raises(ValueError, match="whitespace"):
+        PersistentDiskConfig(disk_id="d1", mount_path="  ")
+    with pytest.raises(ValueError, match="rows and cols"):
+        PtyConfig(enabled=True, cols=0, rows=24)
+
+
+def test_sync_persistent_disk_lifecycle_and_attachment(mock_uds_server):
+    sock_path, _servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        with pytest.raises(ValueError, match="disk_id"):
+            client.create_disk("", size_bytes=1024)
+        with pytest.raises(ValueError, match="size_bytes"):
+            client.create_disk("d1", size_bytes=0)
+
+        d1 = client.create_disk("ws-disk-1", size_bytes=128 * 1024 * 1024, label="cargo-cache")
+        assert d1.id == "ws-disk-1"
+        assert d1.logical_bytes == 128 * 1024 * 1024
+        assert d1.label == "cargo-cache"
+        assert d1.attached_sandbox_id == ""
+
+        got = client.get_disk("ws-disk-1")
+        assert got.id == d1.id
+        assert [d.id for d in client.list_disks()] == ["ws-disk-1"]
+
+        snap = client.snapshot_disk("ws-disk-1", "clean-deps")
+        assert snap.disk_id == "ws-disk-1"
+        assert snap.snapshot_id == "clean-deps"
+        assert snap.clone_method == DiskCloneMethod.REFLINK
+
+        # Attach disk to a created sandbox and verify .disk metadata + attach guards.
+        disk_cfg = PersistentDiskConfig(disk_id="ws-disk-1", mount_path="/mnt/persist")
+        with client.create(name="disk-sb", disk=disk_cfg) as sb:
+            assert sb.disk is not None
+            assert sb.disk.disk_id == "ws-disk-1"
+            assert sb.disk.mount_path == "/mnt/persist"
+            assert sb.disk.device_path == "/dev/vdb"
+            assert client.get_disk("ws-disk-1").attached_sandbox_id == sb.id
+
+            with pytest.raises(PreconditionError):
+                client.delete_disk("ws-disk-1")
+            with pytest.raises(PreconditionError):
+                client.rollback_disk("ws-disk-1", "clean-deps")
+
+            c0 = sb.checkpoint(name="c0-disk")
+
+        # Detached on sandbox removal; fork can attach it cleanly too.
+        assert client.get_disk("ws-disk-1").attached_sandbox_id == ""
+        with client.fork(
+            c0.id,
+            name="disk-fork",
+            disk=PersistentDiskConfig(disk_id="ws-disk-1", mount_path="/data", read_only=True),
+        ) as forked:
+            assert forked.disk is not None
+            assert forked.disk.read_only is True
+            assert forked.disk.mount_path == "/data"
+
+        cloned = client.clone_disk(
+            "ws-disk-1", "ws-disk-clone", source_snapshot_id="clean-deps"
+        )
+        assert cloned.disk.id == "ws-disk-clone"
+        assert cloned.clone_method == DiskCloneMethod.REFLINK
+
+        cloned_head = client.clone_disk("ws-disk-1", "ws-disk-head")
+        assert cloned_head.disk.id == "ws-disk-head"
+
+        rb = client.rollback_disk("ws-disk-1", "clean-deps")
+        assert rb.disk.id == "ws-disk-1"
+        assert rb.clone_method == DiskCloneMethod.SPARSE_COPY
+
+        client.delete_disk("ws-disk-clone")
+        client.delete_disk("ws-disk-head")
+        client.delete_disk("ws-disk-1")
+        assert client.list_disks() == []
+
+        with pytest.raises(SandboxNotFoundError):
+            client.get_disk("ws-disk-1")
+
+
+@pytest.mark.asyncio
+async def test_async_persistent_disk_lifecycle_and_attachment(mock_uds_server):
+    sock_path, _servicer = mock_uds_server
+    async with AsyncPumiceClient(sock_path) as client:
+        d = await client.create_disk("async-disk-1", size_bytes=64 * 1024 * 1024, label="node")
+        assert d.id == "async-disk-1"
+        assert (await client.get_disk("async-disk-1")).label == "node"
+        assert [x.id for x in await client.list_disks()] == ["async-disk-1"]
+
+        snap = await client.snapshot_disk("async-disk-1", "s1")
+        assert snap.snapshot_id == "s1"
+
+        async with await client.create(
+            name="async-disk-sb",
+            disk=PersistentDiskConfig(disk_id="async-disk-1", mount_path="/mnt/work"),
+        ) as sb:
+            assert sb.disk is not None
+            assert sb.disk.disk_id == "async-disk-1"
+            assert sb.disk.mount_path == "/mnt/work"
+            with pytest.raises(PreconditionError):
+                await client.delete_disk("async-disk-1")
+
+        cloned = await client.clone_disk("async-disk-1", "async-disk-2", source_snapshot_id="s1")
+        assert cloned.disk.id == "async-disk-2"
+        rb = await client.rollback_disk("async-disk-1", "s1")
+        assert rb.disk.id == "async-disk-1"
+
+        await client.delete_disk("async-disk-2")
+        await client.delete_disk("async-disk-1")
+        assert await client.list_disks() == []
+
+
+def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server):
+    sock_path, servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        with client.create(
+            name="pty-sb",
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="OPENAI_API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_env_var="HOST_OPENAI",
+                )
+            ],
+        ) as sb:
+            with pytest.raises(ValueError, match="conflicts with declared secret"):
+                sb.open_pty(["/bin/sh"], env={"OPENAI_API_KEY": "sk-leak"})
+            with pytest.raises(ValueError, match="argv"):
+                sb.open_pty([])
+
+            with sb.open_pty(
+                ["/bin/sh", "-i"],
+                cols=100,
+                rows=32,
+                term="vt100",
+                cwd="/workspace",
+                env={"FOO": "bar"},
+            ) as pty:
+                with pytest.raises(ValueError, match="cols and rows"):
+                    pty.resize(0, 24)
+
+                pty.write("hello ")
+                pty.write(b"world\n")
+                pty.resize(132, 48)
+                pty.send_eof()
+
+                with pytest.raises(PumiceError, match="send_eof"):
+                    pty.write("after-eof")
+
+                res = pty.read_until_exit()
+                assert res.ok
+                assert res.exit_code == 0
+                assert "pty:100x32:vt100:cwd=/workspace:cmd=/bin/sh -i" in res.stdout
+                assert "echo:hello echo:world\n" in res.stdout
+                assert "resize:132x48" in res.stdout
+
+            assert servicer.last_interactive_start is not None
+            assert servicer.last_interactive_start.pty.enabled is True
+            assert servicer.last_interactive_start.pty.cols == 100
+            assert servicer.last_interactive_start.pty.rows == 32
+            assert servicer.last_interactive_start.pty.term == "vt100"
+            assert servicer.interactive_inputs == [b"hello ", b"world\n"]
+            assert servicer.interactive_resizes == [(132, 48)]
+            assert servicer.interactive_eof is True
+
+            with pytest.raises(PumiceError, match="closed"):
+                pty.write("after-close")
+
+            # Test streaming `events()` and early context manager exit cleanup.
+            with sb.open_pty(["/bin/sh"]) as pty2:
+                ev_iter = pty2.events()
+                first_ev = next(ev_iter)
+                assert first_ev.stdout is not None
+                assert b"pty:80x24:xterm-256color" in first_ev.stdout
+                pty2.write("ping\n")
+                second_ev = next(ev_iter)
+                assert second_ev.stdout == b"echo:ping\n"
+
+        with client.open_pty("sb-missing", ["/bin/sh"]) as missing_pty:
+            with pytest.raises(SandboxNotFoundError):
+                missing_pty.read_until_exit()
+
+
+@pytest.mark.asyncio
+async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_uds_server):
+    import asyncio
+
+    sock_path, servicer = mock_uds_server
+    async with AsyncPumiceClient(sock_path) as client:
+        async with await client.create(
+            name="async-pty-sb",
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_env_var="HOST_KEY",
+                )
+            ],
+        ) as sb:
+            with pytest.raises(ValueError, match="conflicts with declared secret"):
+                sb.open_pty(["/bin/sh"], env={"API_KEY": "sk-leak"})
+
+            async with sb.open_pty(
+                ["/bin/sh"], cols=90, rows=30, term="xterm-256color", cwd="/app"
+            ) as pty:
+                with pytest.raises(ValueError, match="cols and rows"):
+                    await pty.resize(80, 0)
+
+                await pty.write("ls -la\n")
+                await pty.resize(120, 40)
+                await pty.send_eof()
+
+                with pytest.raises(PumiceError, match="send_eof"):
+                    await pty.write("late")
+
+                seen_events = []
+                async for ev in pty.events():
+                    seen_events.append(ev)
+
+                assert any(e.stdout and b"pty:90x30:xterm-256color:cwd=/app" in e.stdout for e in seen_events)
+                assert any(e.stdout and b"echo:ls -la\n" in e.stdout for e in seen_events)
+                assert any(e.stdout and b"resize:120x40" in e.stdout for e in seen_events)
+                assert seen_events[-1].exit is not None
+                assert seen_events[-1].exit.exit_code == 0
+
+            assert servicer.interactive_resizes == [(120, 40)]
+            assert servicer.interactive_eof is True
+
+            # Verify `read_until_exit()` helper and clean early exit without leaked tasks.
+            async with sb.open_pty(["/bin/cat"]) as pty2:
+                await pty2.write(b"abc")
+                await pty2.send_eof()
+                res = await pty2.read_until_exit()
+                assert res.ok and "echo:abc" in res.stdout
+
+            async with sb.open_pty(["/bin/sh"]) as pty3:
+                ev_gen = pty3.events()
+                first = await anext(ev_gen)
+                assert first.stdout is not None and b"pty:80x24" in first.stdout
+
+            # Interleaved streaming: write & resize while consuming events(), then send_eof().
+            async with sb.open_pty(["/bin/sh"]) as pty4:
+                await pty4.write("step1\n")
+                out_chunks: list[bytes] = []
+                sent_resize = False
+                async for ev in pty4.events():
+                    if ev.stdout:
+                        out_chunks.append(ev.stdout)
+                        if not sent_resize and b"echo:step1\n" in ev.stdout:
+                            sent_resize = True
+                            await pty4.resize(110, 40)
+                            await pty4.send_eof()
+                    if ev.exit is not None:
+                        assert ev.exit.exit_code == 0
+                joined = b"".join(out_chunks)
+                assert b"echo:step1\n" in joined
+                assert b"resize:110x40\n" in joined
+
+        async with client.open_pty("sb-missing", ["/bin/sh"]) as missing_pty:
+            with pytest.raises(SandboxNotFoundError):
+                await missing_pty.read_until_exit()
+
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert pending == []

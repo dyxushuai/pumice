@@ -46,6 +46,55 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+## Wave 3 Features (TLS/MITM Proxy, Persistent CoW Disks, Interactive PTY)
+
+```python
+from pumice import (
+    NetworkConfig,
+    PersistentDiskConfig,
+    ProxyUpstreamTlsMode,
+    PumiceClient,
+    SecretPlaceholderConfig,
+)
+
+with PumiceClient() as client:
+    # 1. Persistent CoW disk CRUD + snapshot/clone/rollback
+    disk = client.create_disk("build-cache", size_bytes=512 * 1024 * 1024, label="cache")
+
+    # 2. HTTPS upstream TLS / opt-in MITM secret injection + disk attachment
+    net = NetworkConfig(
+        enabled=True,
+        allowed_hosts=["api.openai.com:443"],
+        upstream_tls_mode=ProxyUpstreamTlsMode.ALL_ALLOWLISTED,
+        enable_mitm=True,
+        mitm_hosts=["api.openai.com"],
+    )
+    with client.fork(
+        "cp-...",
+        network=net,
+        secret_placeholders=[
+            SecretPlaceholderConfig(
+                name="OPENAI_API_KEY",
+                allowed_hosts=["api.openai.com"],
+                host_env_var="HOST_OPENAI_KEY",
+            )
+        ],
+        disk=PersistentDiskConfig(disk_id=disk.id, mount_path="/mnt/persist"),
+    ) as sb:
+        # 3. Interactive PTY session with resize & streaming events
+        with sb.open_pty(["/bin/sh"], cols=100, rows=32) as pty:
+            pty.write("stty size\n")
+            pty.resize(120, 40)
+            pty.write("stty size\nexit\n")
+            pty.send_eof()
+            res = pty.read_until_exit()
+            print(res.stdout)
+
+    client.snapshot_disk(disk.id, "clean")
+    client.rollback_disk(disk.id, "clean")
+    client.delete_disk(disk.id)
+```
+
 ## Regenerating Protobuf Stubs
 
 ```bash

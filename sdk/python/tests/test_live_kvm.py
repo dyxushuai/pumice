@@ -13,7 +13,9 @@ import pytest
 from pumice import (
     AsyncPumiceClient,
     NetworkConfig,
+    PersistentDiskConfig,
     PumiceClient,
+    PumiceError,
     SecretPlaceholderConfig,
     WorkspaceConfig,
     WorkspaceDriftPolicy,
@@ -274,3 +276,101 @@ def test_live_kvm_path_b_network_secrets_and_workspace(tmp_path: Path):
                     client.workspace_delete_branch(branch)
                 except Exception:
                     pass
+
+
+def test_live_kvm_persistent_disk_lifecycle():
+    """Verify persistent CoW disk attach -> write -> persist across replacement -> rollback."""
+    import uuid
+
+    import grpc
+
+    suffix = uuid.uuid4().hex[:8]
+    disk_id = f"live-disk-{suffix}"
+
+    with PumiceClient(LIVE_SOCKET) as client:
+        try:
+            disk = client.create_disk(
+                disk_id, size_bytes=64 * 1024 * 1024, label="live-kvm-test"
+            )
+        except PumiceError as err:
+            if err.code == grpc.StatusCode.UNIMPLEMENTED:
+                pytest.skip("live pumiced does not implement Disk RPCs")
+            raise
+        assert disk.id == disk_id
+
+        try:
+            disk_cfg = PersistentDiskConfig(disk_id=disk_id, mount_path="/mnt/persist")
+            with client.fork(
+                LIVE_CHECKPOINT, name=f"disk-sb1-{suffix}", disk=disk_cfg
+            ) as sb1:
+                assert sb1.disk is not None and sb1.disk.disk_id == disk_id
+                w = sb1.run(
+                    ["/bin/sh", "-c", "echo v1-persistent > /mnt/persist/state.txt"]
+                )
+                assert w.ok, w.stderr
+
+            snap = client.snapshot_disk(disk_id, "snap-v1")
+            assert snap.snapshot_id == "snap-v1"
+
+            # Attach to a brand-new sandbox and verify state persisted across replacement.
+            with client.fork(
+                LIVE_CHECKPOINT, name=f"disk-sb2-{suffix}", disk=disk_cfg
+            ) as sb2:
+                r = sb2.run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "cat /mnt/persist/state.txt && echo v2-dirty > /mnt/persist/state.txt && echo extra > /mnt/persist/extra.txt",
+                    ]
+                )
+                assert r.ok, r.stderr
+                assert r.stdout.strip() == "v1-persistent"
+
+            # Roll disk back to snap-v1 and verify dirty mutations are reverted.
+            client.rollback_disk(disk_id, "snap-v1")
+            with client.fork(
+                LIVE_CHECKPOINT, name=f"disk-sb3-{suffix}", disk=disk_cfg
+            ) as sb3:
+                check = sb3.run(
+                    [
+                        "/bin/sh",
+                        "-c",
+                        "cat /mnt/persist/state.txt && test ! -e /mnt/persist/extra.txt && echo rolled-back",
+                    ]
+                )
+                assert check.ok, check.stderr
+                assert check.stdout.splitlines() == ["v1-persistent", "rolled-back"]
+        finally:
+            try:
+                client.delete_disk(disk_id)
+            except Exception:
+                pass
+
+
+def test_live_kvm_interactive_pty_and_resize():
+    """Verify live KVM interactive PTY streaming and TIOCSWINSZ resize (`stty size`)."""
+    with PumiceClient(LIVE_SOCKET) as client:
+        caps = client.capabilities()
+        if not caps.capabilities.interactive_pty:
+            pytest.skip("live pumiced does not advertise interactive_pty capability")
+
+        with client.fork(LIVE_CHECKPOINT, name="py-pty-live") as sb:
+            with sb.open_pty(["/bin/sh"], cols=80, rows=24) as pty:
+                pty.write("stty size\n")
+                seen = bytearray()
+                resized = False
+                for ev in pty.events():
+                    if ev.stdout:
+                        seen.extend(ev.stdout)
+                        text = seen.decode("utf-8", errors="replace")
+                        if not resized and "24 80" in text:
+                            resized = True
+                            pty.resize(100, 35)
+                            pty.write("stty size\nexit\n")
+                    if ev.exit is not None:
+                        assert ev.exit.exit_code == 0
+                        break
+
+                output = seen.decode("utf-8", errors="replace")
+                assert "24 80" in output
+                assert "35 100" in output
