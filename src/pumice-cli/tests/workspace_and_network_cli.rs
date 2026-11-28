@@ -767,3 +767,309 @@ async fn cli_workspace_push_and_pull_against_real_pumiced_and_mock_guest() {
     let _ = spawned.shutdown_tx.send(());
     spawned.task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn cli_sandbox_update_network_and_reload_secrets_against_mock() {
+    use std::sync::atomic::Ordering;
+
+    let server = MockServer::start().await;
+
+    // 1. Create a sandbox without networking.
+    let create_out = run_pumice(
+        &server.socket_path,
+        &["--json", "sandbox", "create", "--name", "hot-reload-cli"],
+    )
+    .await;
+    assert!(
+        create_out.status.success(),
+        "create failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: Value = serde_json::from_slice(&create_out.stdout).unwrap();
+    let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+    assert!(created["sandbox"].get("network").is_none());
+
+    // 2. Conflicting `--disable` combinations and empty `update-network` must fail before RPC.
+    let rpcs_before_bad = server.state.total_rpcs.load(Ordering::Relaxed);
+    for bad_args in [
+        vec!["sandbox", "update-network", &sb_id],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--network",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--allow-host",
+            "api.openai.com:443",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--deny-connect",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--secret",
+            "K=env:HOST_K@api.openai.com",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--upstream-tls",
+            "all",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--enable-mitm",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--upstream-tls-host",
+            "api.openai.com",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--mitm-host",
+            "api.openai.com:443",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--mitm-ca-guest-path",
+            "/etc/ssl/mitm.pem",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--upstream-tls",
+            "matched",
+        ],
+        vec![
+            "sandbox",
+            "reload-secrets",
+            &sb_id,
+            "--secret",
+            "DUP=env:A@api.openai.com",
+            "--secret",
+            "DUP=env:B@api.openai.com",
+        ],
+        vec![
+            "sandbox",
+            "reload-secrets",
+            &sb_id,
+            "--secret",
+            "HTTP_PROXY=env:A@api.openai.com",
+        ],
+    ] {
+        let bad_out = run_pumice(&server.socket_path, &bad_args).await;
+        assert!(
+            !bad_out.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+    assert_eq!(
+        server.state.total_rpcs.load(Ordering::Relaxed),
+        rpcs_before_bad,
+        "client-side validation failures must not issue RPCs"
+    );
+
+    // 3. `reload-secrets` before networking is enabled must fail via RPC precondition.
+    let pre_reload = run_pumice(&server.socket_path, &["sandbox", "reload-secrets", &sb_id]).await;
+    assert!(!pre_reload.status.success());
+
+    // 4. Enable networking + secret + TLS/MITM via `sandbox update-network --json`.
+    let enable_out = run_pumice(
+        &server.socket_path,
+        &[
+            "--json",
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--allow-host",
+            "api.openai.com:443",
+            "--secret",
+            "OPENAI_API_KEY=env:HOST_OPENAI@api.openai.com",
+            "--upstream-tls",
+            "matched",
+            "--upstream-tls-host",
+            "api.openai.com",
+            "--enable-mitm",
+            "--mitm-host",
+            "api.openai.com:443",
+            "--mitm-ca-guest-path",
+            "/etc/ssl/pumice-mitm.crt",
+        ],
+    )
+    .await;
+    assert!(
+        enable_out.status.success(),
+        "enable update-network failed: {}",
+        String::from_utf8_lossy(&enable_out.stderr)
+    );
+    let enabled: Value = serde_json::from_slice(&enable_out.stdout).unwrap();
+    assert_eq!(enabled["network"]["enabled"], true);
+    assert_eq!(
+        enabled["network"]["allowed_hosts"],
+        serde_json::json!(["api.openai.com:443"])
+    );
+    assert_eq!(
+        enabled["network"]["secret_names"],
+        serde_json::json!(["OPENAI_API_KEY"])
+    );
+    assert_eq!(enabled["network"]["upstream_tls_mode"], "MATCHED_HOSTS");
+    assert_eq!(enabled["network"]["mitm_enabled"], true);
+    assert_eq!(
+        enabled["network"]["mitm_hosts"],
+        serde_json::json!(["api.openai.com:443"])
+    );
+    assert_eq!(
+        enabled["network"]["mitm_ca_guest_path"],
+        "/etc/ssl/pumice-mitm.crt"
+    );
+    assert_eq!(enabled["sandbox"]["network"]["enabled"], true);
+
+    // 5. In-place `reload-secrets` (no `--secret` flags, JSON output).
+    let inplace_out = run_pumice(
+        &server.socket_path,
+        &["--json", "sandbox", "reload-secrets", &sb_id],
+    )
+    .await;
+    assert!(
+        inplace_out.status.success(),
+        "in-place reload-secrets failed: {}",
+        String::from_utf8_lossy(&inplace_out.stderr)
+    );
+    let inplace: Value = serde_json::from_slice(&inplace_out.stdout).unwrap();
+    assert_eq!(
+        inplace["reloaded_secret_names"],
+        serde_json::json!(["OPENAI_API_KEY"])
+    );
+    assert_eq!(
+        inplace["network"]["secret_names"],
+        serde_json::json!(["OPENAI_API_KEY"])
+    );
+
+    // 6. Replacement `reload-secrets` with `--secret` (JSON output).
+    let replace_out = run_pumice(
+        &server.socket_path,
+        &[
+            "--json",
+            "sandbox",
+            "reload-secrets",
+            &sb_id,
+            "--secret",
+            "ANTHROPIC_API_KEY=file:/run/secrets/anthropic.key@api.anthropic.com;body",
+        ],
+    )
+    .await;
+    assert!(
+        replace_out.status.success(),
+        "replacement reload-secrets failed: {}",
+        String::from_utf8_lossy(&replace_out.stderr)
+    );
+    let replaced: Value = serde_json::from_slice(&replace_out.stdout).unwrap();
+    assert_eq!(
+        replaced["reloaded_secret_names"],
+        serde_json::json!(["ANTHROPIC_API_KEY"])
+    );
+    assert_eq!(
+        replaced["network"]["secret_names"],
+        serde_json::json!(["ANTHROPIC_API_KEY"])
+    );
+    assert!(
+        replaced["network"]["secret_placeholders"]["ANTHROPIC_API_KEY"]
+            .as_str()
+            .unwrap()
+            .starts_with("pumice_secret_")
+    );
+
+    // 7. Human-readable `reload-secrets` and `update-network`.
+    let reload_human =
+        run_pumice(&server.socket_path, &["sandbox", "reload-secrets", &sb_id]).await;
+    assert!(reload_human.status.success());
+    let reload_text = String::from_utf8_lossy(&reload_human.stdout);
+    assert!(
+        reload_text.contains("ANTHROPIC_API_KEY"),
+        "reload_text: {reload_text}"
+    );
+
+    let update_human = run_pumice(
+        &server.socket_path,
+        &[
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--allow-host",
+            "api.anthropic.com:443",
+            "--deny-connect",
+            "--upstream-tls-mode",
+            "all",
+        ],
+    )
+    .await;
+    assert!(update_human.status.success());
+    let update_text = String::from_utf8_lossy(&update_human.stdout);
+    assert!(
+        update_text.contains("Updated network")
+            && update_text.contains("api.anthropic.com:443")
+            && update_text.contains("ALL_ALLOWLISTED")
+            && update_text.contains("Deny CONNECT:  enabled"),
+        "update_text: {update_text}"
+    );
+
+    // 8. Disable networking via `--disable` (`--json` + human summary).
+    let disable_out = run_pumice(
+        &server.socket_path,
+        &["--json", "sandbox", "update-network", &sb_id, "--disable"],
+    )
+    .await;
+    assert!(
+        disable_out.status.success(),
+        "disable update-network failed: {}",
+        String::from_utf8_lossy(&disable_out.stderr)
+    );
+    let disabled: Value = serde_json::from_slice(&disable_out.stdout).unwrap();
+    assert!(disabled["network"].is_null());
+    assert!(disabled["sandbox"].get("network").is_none());
+
+    let disable_human = run_pumice(
+        &server.socket_path,
+        &["sandbox", "update-network", &sb_id, "--disable"],
+    )
+    .await;
+    assert!(disable_human.status.success());
+    let disable_text = String::from_utf8_lossy(&disable_human.stdout);
+    assert!(
+        disable_text.contains("disabled"),
+        "disable_text: {disable_text}"
+    );
+
+    let post_disable_reload =
+        run_pumice(&server.socket_path, &["sandbox", "reload-secrets", &sb_id]).await;
+    assert!(!post_disable_reload.status.success());
+}

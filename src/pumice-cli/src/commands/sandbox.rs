@@ -1,6 +1,6 @@
 //! Sandbox lifecycle, streaming command execution, file copy, fork, and rollback commands.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -15,9 +15,9 @@ use pumice_proto::v1::{
     ClosePtySessionRequest, CommandExit, CommandExitStatus, CreateSandboxRequest,
     ForkSandboxRequest, GetSandboxRequest, ListPtySessionsRequest, ListSandboxesRequest,
     NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig, PtyResizeRequest,
-    RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest, RunInteractiveRequest,
-    SandboxState, SecretPlaceholderConfig, WorkspaceConfig, run_command_event,
-    run_interactive_request,
+    ReloadSecretsRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
+    RunInteractiveRequest, SandboxNetworkInfo, SandboxState, SecretPlaceholderConfig,
+    UpdateSandboxNetworkRequest, WorkspaceConfig, run_command_event, run_interactive_request,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -35,8 +35,9 @@ use crate::commands::{CommandContext, parse_key_val, resolve_host_path_string};
 use crate::exit_code_from_i32;
 use crate::output::{
     CopyView, CreateSandboxView, ForkSandboxView, PtySessionView, RollbackSandboxView,
-    RunStreamEventView, SandboxView, print_json, print_ndjson, print_pty_sessions_table,
-    print_sandbox_attachments, print_sandbox_detail, print_sandbox_table,
+    RunStreamEventView, SandboxNetworkView, SandboxView, print_json, print_ndjson,
+    print_pty_sessions_table, print_sandbox_attachments, print_sandbox_detail, print_sandbox_table,
+    upstream_tls_mode_name,
 };
 
 #[derive(Debug, Args)]
@@ -71,6 +72,10 @@ pub enum SandboxAction {
     Sessions(SessionsArgs),
     /// Close (terminate and remove) a named persistent PTY session inside a sandbox.
     CloseSession(CloseSessionArgs),
+    /// Hot-update network egress policy, TLS/MITM settings, or disable networking on a sandbox.
+    UpdateNetwork(UpdateNetworkArgs),
+    /// Hot-reload host-side secret values (or replace secret bindings) for a networked sandbox.
+    ReloadSecrets(ReloadSecretsArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -161,29 +166,6 @@ pub struct SandboxExtensionArgs {
 
 impl SandboxExtensionArgs {
     fn to_network_config(&self) -> Result<Option<NetworkConfig>> {
-        if self.upstream_tls_hosts.iter().any(|h| h.trim().is_empty()) {
-            bail!("--upstream-tls-host must not be empty");
-        }
-        if !self.upstream_tls_hosts.is_empty()
-            && self.upstream_tls_mode != Some(UpstreamTlsModeArg::Matched)
-        {
-            bail!("--upstream-tls-host requires --upstream-tls-mode matched");
-        }
-        if self.mitm_hosts.iter().any(|h| h.trim().is_empty()) {
-            bail!("--mitm-host must not be empty");
-        }
-        if !self.enable_mitm && !self.mitm_hosts.is_empty() {
-            bail!("--mitm-host requires --enable-mitm");
-        }
-        if let Some(ref ca_path) = self.mitm_ca_guest_path {
-            if ca_path.trim().is_empty() {
-                bail!("--mitm-ca-guest-path must not be empty");
-            }
-            if !self.enable_mitm {
-                bail!("--mitm-ca-guest-path requires --enable-mitm");
-            }
-        }
-
         let has_active_tls_mode = matches!(
             self.upstream_tls_mode,
             Some(UpstreamTlsModeArg::All | UpstreamTlsModeArg::Matched)
@@ -194,33 +176,18 @@ impl SandboxExtensionArgs {
             || self.deny_connect
             || has_active_tls_mode
             || self.enable_mitm;
-        if !enabled {
-            return Ok(None);
-        }
-        let mut secrets = Vec::with_capacity(self.secrets.len());
-        for secret in &self.secrets {
-            let mut resolved = secret.clone();
-            if !resolved.host_file_path.is_empty() {
-                resolved.host_file_path =
-                    resolve_host_path_string(Path::new(&resolved.host_file_path))?;
-            }
-            secrets.push(resolved);
-        }
-        let upstream_tls_mode = self.upstream_tls_mode.map_or(
-            ProxyUpstreamTlsMode::Unspecified,
-            ProxyUpstreamTlsMode::from,
-        );
-        Ok(Some(NetworkConfig {
-            enabled: true,
-            allowed_hosts: self.allow_hosts.clone(),
-            secrets,
-            deny_connect: self.deny_connect,
-            upstream_tls_mode: upstream_tls_mode as i32,
-            upstream_tls_hosts: self.upstream_tls_hosts.clone(),
-            enable_mitm: self.enable_mitm,
-            mitm_hosts: self.mitm_hosts.clone(),
-            mitm_ca_guest_path: self.mitm_ca_guest_path.clone().unwrap_or_default(),
-        }))
+
+        build_network_config_inner(
+            enabled,
+            &self.allow_hosts,
+            self.deny_connect,
+            &self.secrets,
+            self.upstream_tls_mode,
+            &self.upstream_tls_hosts,
+            self.enable_mitm,
+            &self.mitm_hosts,
+            self.mitm_ca_guest_path.as_deref(),
+        )
     }
 
     fn to_workspace_config(&self) -> Result<Option<WorkspaceConfig>> {
@@ -463,6 +430,118 @@ pub struct RollbackArgs {
     pub sandbox_id: String,
 }
 
+#[derive(Debug, Args, Default)]
+pub struct UpdateNetworkArgs {
+    /// Sandbox ID.
+    pub sandbox_id: String,
+
+    /// Disable networking on this sandbox (conflicts with any enabling/allow/secret/TLS/MITM flag).
+    #[arg(long)]
+    pub disable: bool,
+
+    /// Enable host-side default-deny egress proxy for this sandbox.
+    #[arg(long)]
+    pub network: bool,
+
+    /// Allowlisted outbound host/CIDR/port spec (repeatable).
+    #[arg(long = "allow-host")]
+    pub allow_hosts: Vec<String>,
+
+    /// Deny HTTP `CONNECT` tunneling even to allowlisted hosts.
+    #[arg(long)]
+    pub deny_connect: bool,
+
+    /// Zero-trust host-side secret placeholder binding (repeatable).
+    /// Format: `NAME=env:HOST_VAR@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`
+    /// or `NAME=file:/path/to/secret@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`.
+    #[arg(long = "secret", value_parser = parse_secret_placeholder_spec)]
+    pub secrets: Vec<SecretPlaceholderConfig>,
+
+    /// Mode 1 upstream HTTP->HTTPS TLS upgrade policy (`none`, `all`, or `matched`).
+    #[arg(long = "upstream-tls-mode", alias = "upstream-tls", value_enum)]
+    pub upstream_tls_mode: Option<UpstreamTlsModeArg>,
+
+    /// Host spec for `--upstream-tls-mode matched` HTTP->HTTPS upgrade (repeatable).
+    #[arg(long = "upstream-tls-host")]
+    pub upstream_tls_hosts: Vec<String>,
+
+    /// Mode 2 opt-in TLS `CONNECT` MITM inspection with an ephemeral host-only root CA.
+    #[arg(long)]
+    pub enable_mitm: bool,
+
+    /// Host/port spec opted into `CONNECT` MITM inspection (repeatable; requires `--enable-mitm`).
+    #[arg(long = "mitm-host")]
+    pub mitm_hosts: Vec<String>,
+
+    /// Guest path where the ephemeral MITM root CA PEM certificate is exposed (requires
+    /// `--enable-mitm`).
+    #[arg(long)]
+    pub mitm_ca_guest_path: Option<String>,
+}
+
+impl UpdateNetworkArgs {
+    fn to_network_config(&self) -> Result<NetworkConfig> {
+        if self.sandbox_id.trim().is_empty() {
+            bail!("sandbox ID must not be empty");
+        }
+        let has_policy_flags = self.network
+            || !self.allow_hosts.is_empty()
+            || self.deny_connect
+            || !self.secrets.is_empty()
+            || self.upstream_tls_mode.is_some()
+            || !self.upstream_tls_hosts.is_empty()
+            || self.enable_mitm
+            || !self.mitm_hosts.is_empty()
+            || self.mitm_ca_guest_path.is_some();
+
+        if self.disable && has_policy_flags {
+            bail!(
+                "--disable cannot be combined with --network, --allow-host, --deny-connect, \
+                 --secret, TLS, or MITM flags"
+            );
+        }
+        if self.disable {
+            return Ok(NetworkConfig {
+                enabled: false,
+                ..Default::default()
+            });
+        }
+        if !has_policy_flags {
+            bail!(
+                "specify --disable or at least one network policy flag (e.g. --network, \
+                 --allow-host, --secret)"
+            );
+        }
+
+        let cfg = build_network_config_inner(
+            true,
+            &self.allow_hosts,
+            self.deny_connect,
+            &self.secrets,
+            self.upstream_tls_mode,
+            &self.upstream_tls_hosts,
+            self.enable_mitm,
+            &self.mitm_hosts,
+            self.mitm_ca_guest_path.as_deref(),
+        )?
+        .context("enabled network config unexpectedly produced None")?;
+        Ok(cfg)
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ReloadSecretsArgs {
+    /// Sandbox ID.
+    pub sandbox_id: String,
+
+    /// Optional replacement secret placeholder binding (repeatable). When omitted, `pumiced`
+    /// re-reads existing host-side secret sources in place.
+    /// Format: `NAME=env:HOST_VAR@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`
+    /// or `NAME=file:/path/to/secret@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`.
+    #[arg(long = "secret", value_parser = parse_secret_placeholder_spec)]
+    pub secrets: Vec<SecretPlaceholderConfig>,
+}
+
 #[derive(Debug, Serialize)]
 struct RemoveSandboxView {
     sandbox_id: String,
@@ -474,6 +553,110 @@ struct ClosePtySessionView {
     sandbox_id: String,
     session_id: String,
     closed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct UpdateSandboxNetworkView {
+    sandbox: Option<SandboxView>,
+    network: Option<SandboxNetworkView>,
+}
+
+#[derive(Debug, Serialize)]
+struct ReloadSecretsView {
+    sandbox: Option<SandboxView>,
+    network: Option<SandboxNetworkView>,
+    reloaded_secret_names: Vec<String>,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared network policy builder for create, fork, and update-network"
+)]
+fn build_network_config_inner(
+    enabled: bool,
+    allow_hosts: &[String],
+    deny_connect: bool,
+    raw_secrets: &[SecretPlaceholderConfig],
+    upstream_tls_mode: Option<UpstreamTlsModeArg>,
+    upstream_tls_hosts: &[String],
+    enable_mitm: bool,
+    mitm_hosts: &[String],
+    mitm_ca_guest_path: Option<&str>,
+) -> Result<Option<NetworkConfig>> {
+    if allow_hosts.iter().any(|h| h.trim().is_empty()) {
+        bail!("--allow-host must not be empty");
+    }
+    if upstream_tls_hosts.iter().any(|h| h.trim().is_empty()) {
+        bail!("--upstream-tls-host must not be empty");
+    }
+    if !upstream_tls_hosts.is_empty() && upstream_tls_mode != Some(UpstreamTlsModeArg::Matched) {
+        bail!("--upstream-tls-host requires --upstream-tls-mode matched");
+    }
+    if upstream_tls_mode == Some(UpstreamTlsModeArg::Matched) && upstream_tls_hosts.is_empty() {
+        bail!("--upstream-tls-mode matched requires at least one --upstream-tls-host");
+    }
+    if mitm_hosts.iter().any(|h| h.trim().is_empty()) {
+        bail!("--mitm-host must not be empty");
+    }
+    if !enable_mitm && !mitm_hosts.is_empty() {
+        bail!("--mitm-host requires --enable-mitm");
+    }
+    if let Some(ca_path) = mitm_ca_guest_path {
+        if ca_path.trim().is_empty() {
+            bail!("--mitm-ca-guest-path must not be empty");
+        }
+        if !enable_mitm {
+            bail!("--mitm-ca-guest-path requires --enable-mitm");
+        }
+    }
+    if !enabled {
+        return Ok(None);
+    }
+
+    let secrets = resolve_and_validate_secrets(raw_secrets)?;
+    let upstream_tls_mode = upstream_tls_mode.map_or(
+        ProxyUpstreamTlsMode::Unspecified,
+        ProxyUpstreamTlsMode::from,
+    );
+    Ok(Some(NetworkConfig {
+        enabled: true,
+        allowed_hosts: allow_hosts.to_vec(),
+        secrets,
+        deny_connect,
+        upstream_tls_mode: upstream_tls_mode as i32,
+        upstream_tls_hosts: upstream_tls_hosts.to_vec(),
+        enable_mitm,
+        mitm_hosts: mitm_hosts.to_vec(),
+        mitm_ca_guest_path: mitm_ca_guest_path.unwrap_or_default().to_string(),
+    }))
+}
+
+fn resolve_and_validate_secrets(
+    raw_secrets: &[SecretPlaceholderConfig],
+) -> Result<Vec<SecretPlaceholderConfig>> {
+    let mut seen_names = HashSet::with_capacity(raw_secrets.len());
+    let mut secrets = Vec::with_capacity(raw_secrets.len());
+    for secret in raw_secrets {
+        if matches!(
+            secret.name.to_ascii_uppercase().as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+        ) {
+            bail!(
+                "secret placeholder '{}' conflicts with reserved proxy env var",
+                secret.name
+            );
+        }
+        if !seen_names.insert(secret.name.clone()) {
+            bail!("duplicate secret placeholder '{}'", secret.name);
+        }
+        let mut resolved = secret.clone();
+        if !resolved.host_file_path.is_empty() {
+            resolved.host_file_path =
+                resolve_host_path_string(Path::new(&resolved.host_file_path))?;
+        }
+        secrets.push(resolved);
+    }
+    Ok(secrets)
 }
 
 pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode> {
@@ -490,6 +673,8 @@ pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode
         SandboxAction::Attach(a) => run_attach(ctx, a).await,
         SandboxAction::Sessions(a) => run_sessions(ctx, a).await,
         SandboxAction::CloseSession(a) => run_close_session(ctx, a).await,
+        SandboxAction::UpdateNetwork(a) => run_update_network(ctx, a).await,
+        SandboxAction::ReloadSecrets(a) => run_reload_secrets(ctx, a).await,
     }
 }
 
@@ -1364,6 +1549,122 @@ pub async fn run_rollback(ctx: &CommandContext, args: RollbackArgs) -> Result<Ex
     Ok(ExitCode::SUCCESS)
 }
 
+pub async fn run_update_network(ctx: &CommandContext, args: UpdateNetworkArgs) -> Result<ExitCode> {
+    let network = args.to_network_config()?;
+    let sandbox_id = args.sandbox_id;
+
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let resp = client
+        .update_sandbox_network(UpdateSandboxNetworkRequest {
+            sandbox_id: sandbox_id.clone(),
+            network: Some(network),
+        })
+        .await
+        .context("UpdateSandboxNetwork RPC failed")?
+        .into_inner();
+
+    if ctx.json {
+        print_json(&UpdateSandboxNetworkView {
+            sandbox: resp.sandbox.as_ref().map(SandboxView::from),
+            network: resp.network.as_ref().map(SandboxNetworkView::from),
+        })?;
+    } else {
+        let id = resp
+            .sandbox
+            .as_ref()
+            .map_or(sandbox_id.as_str(), |s| s.id.as_str());
+        match resp.network.as_ref() {
+            Some(net) if net.enabled => {
+                println!("Updated network for sandbox {id} (enabled)");
+                print_network_summary(net);
+            }
+            _ => {
+                println!("Updated network for sandbox {id} (disabled)");
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn run_reload_secrets(ctx: &CommandContext, args: ReloadSecretsArgs) -> Result<ExitCode> {
+    if args.sandbox_id.trim().is_empty() {
+        bail!("sandbox ID must not be empty");
+    }
+    let secrets = resolve_and_validate_secrets(&args.secrets)?;
+    let sandbox_id = args.sandbox_id;
+
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let resp = client
+        .reload_secrets(ReloadSecretsRequest {
+            sandbox_id: sandbox_id.clone(),
+            secrets,
+        })
+        .await
+        .context("ReloadSecrets RPC failed")?
+        .into_inner();
+
+    if ctx.json {
+        print_json(&ReloadSecretsView {
+            sandbox: resp.sandbox.as_ref().map(SandboxView::from),
+            network: resp.network.as_ref().map(SandboxNetworkView::from),
+            reloaded_secret_names: resp.reloaded_secret_names,
+        })?;
+    } else {
+        let id = resp
+            .sandbox
+            .as_ref()
+            .map_or(sandbox_id.as_str(), |s| s.id.as_str());
+        let names = if resp.reloaded_secret_names.is_empty() {
+            "(none)".to_string()
+        } else {
+            resp.reloaded_secret_names.join(", ")
+        };
+        println!("Reloaded secrets for sandbox {id}: {names}");
+        if let Some(ref net) = resp.network
+            && net.enabled
+        {
+            print_network_summary(net);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn print_network_summary(net: &SandboxNetworkInfo) {
+    println!("Proxy URL:     {}", net.proxy_url);
+    println!(
+        "Allowlist:     {}",
+        if net.allowed_hosts.is_empty() {
+            "(default-deny)".to_string()
+        } else {
+            net.allowed_hosts.join(", ")
+        }
+    );
+    if !net.secret_names.is_empty() {
+        println!("Secrets:       {}", net.secret_names.join(", "));
+    }
+    if net.deny_connect {
+        println!("Deny CONNECT:  enabled");
+    }
+    println!(
+        "Upstream TLS:  {}",
+        upstream_tls_mode_name(net.upstream_tls_mode)
+    );
+    println!(
+        "MITM:          {}",
+        if net.mitm_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    if !net.mitm_hosts.is_empty() {
+        println!("MITM Hosts:    {}", net.mitm_hosts.join(", "));
+    }
+    if !net.mitm_ca_guest_path.is_empty() {
+        println!("MITM CA Path:  {}", net.mitm_ca_guest_path);
+    }
+}
+
 /// Convert a guest `CommandExit` into the CLI process exit code.
 pub fn map_command_exit_code(exit: &CommandExit) -> ExitCode {
     match CommandExitStatus::try_from(exit.status).unwrap_or(CommandExitStatus::Unspecified) {
@@ -1705,5 +2006,149 @@ mod tests {
             ..Default::default()
         };
         let _ = bad_mitm_ca.to_network_config().unwrap_err();
+    }
+
+    #[test]
+    fn update_network_args_disable_and_validation() {
+        let disabled = UpdateNetworkArgs {
+            sandbox_id: "sb-1".to_string(),
+            disable: true,
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap();
+        assert!(!disabled.enabled);
+
+        let enabled = UpdateNetworkArgs {
+            sandbox_id: "sb-1".to_string(),
+            allow_hosts: vec!["api.openai.com:443".to_string()],
+            upstream_tls_mode: Some(UpstreamTlsModeArg::Matched),
+            upstream_tls_hosts: vec!["api.openai.com".to_string()],
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap();
+        assert!(enabled.enabled);
+        assert_eq!(enabled.allowed_hosts, vec!["api.openai.com:443"]);
+        assert_eq!(
+            enabled.upstream_tls_mode,
+            ProxyUpstreamTlsMode::MatchedHosts as i32
+        );
+
+        // No flags at all must fail cleanly.
+        let _ = UpdateNetworkArgs {
+            sandbox_id: "sb-1".to_string(),
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap_err();
+
+        // Empty sandbox_id must fail cleanly.
+        let _ = UpdateNetworkArgs {
+            sandbox_id: "   ".to_string(),
+            disable: true,
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap_err();
+
+        // `--disable` conflicts with every policy/enable flag.
+        let conflict_cases = [
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                network: true,
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                allow_hosts: vec!["api.openai.com".to_string()],
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                deny_connect: true,
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                secrets: vec![
+                    parse_secret_placeholder_spec("K=env:HOST_K@api.openai.com").unwrap(),
+                ],
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                upstream_tls_mode: Some(UpstreamTlsModeArg::All),
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                upstream_tls_hosts: vec!["api.openai.com".to_string()],
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                enable_mitm: true,
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                mitm_hosts: vec!["api.openai.com:443".to_string()],
+                ..Default::default()
+            },
+            UpdateNetworkArgs {
+                sandbox_id: "sb-1".to_string(),
+                disable: true,
+                mitm_ca_guest_path: Some("/etc/ssl/mitm.pem".to_string()),
+                ..Default::default()
+            },
+        ];
+        for case in conflict_cases {
+            let _ = case.to_network_config().unwrap_err();
+        }
+
+        // `--upstream-tls-mode matched` without `--upstream-tls-host` must fail cleanly.
+        let missing_matched_hosts = UpdateNetworkArgs {
+            sandbox_id: "sb-1".to_string(),
+            upstream_tls_mode: Some(UpstreamTlsModeArg::Matched),
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap_err();
+        assert!(
+            missing_matched_hosts
+                .to_string()
+                .contains("--upstream-tls-host")
+        );
+
+        // `resolve_and_validate_secrets` rejects reserved/duplicate names and resolves relative files.
+        let dup_err = resolve_and_validate_secrets(&[
+            parse_secret_placeholder_spec("K=env:A@api.openai.com").unwrap(),
+            parse_secret_placeholder_spec("K=env:B@api.openai.com").unwrap(),
+        ])
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        for reserved in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "NO_PROXY"] {
+            let spec =
+                parse_secret_placeholder_spec(&format!("{reserved}=env:V@api.openai.com")).unwrap();
+            let err = resolve_and_validate_secrets(&[spec]).unwrap_err();
+            assert!(err.to_string().contains("reserved proxy env var"));
+        }
+
+        let resolved = resolve_and_validate_secrets(&[parse_secret_placeholder_spec(
+            "F=file:relative/secret.txt@api.openai.com",
+        )
+        .unwrap()])
+        .unwrap();
+        assert!(Path::new(&resolved[0].host_file_path).is_absolute());
     }
 }

@@ -1563,3 +1563,260 @@ async fn mcp_v03_image_cas_and_pty_session_tools_end_to_end() {
 
     let _ = mcp_env.finish_and_check_clean().await;
 }
+
+#[tokio::test]
+async fn mcp_v03_hot_reload_network_and_reload_secrets_end_to_end() {
+    let server = MockServer::start().await;
+    let mut mcp = McpHarness::spawn(&server.socket_path);
+
+    // 1. Verify tools/list advertises `sandbox_update_network` and `sandbox_reload_secrets`
+    //    with strict schemas (`additionalProperties: false`).
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await;
+    let listed = mcp.recv().await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let by_name: std::collections::HashMap<&str, &Value> = tools
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+    for expected in ["sandbox_update_network", "sandbox_reload_secrets"] {
+        let tool = by_name
+            .get(expected)
+            .unwrap_or_else(|| panic!("missing MCP tool `{expected}`"));
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+    }
+
+    // 2. Boot a sandbox without networking.
+    let sb = mcp
+        .call_tool(2, "sandbox_create", json!({ "name": "mcp-hot-reload" }))
+        .await;
+    let sb_id = sb["sandbox"]["id"].as_str().unwrap().to_string();
+    assert!(sb["sandbox"].get("network").is_none());
+
+    // 3. Hot-enable networking with allowlist, TLS Mode 1/2, and secret placeholder.
+    let enabled = mcp
+        .call_tool(
+            3,
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": {
+                    "enabled": true,
+                    "allowed_hosts": ["api.openai.com:443"],
+                    "upstream_tls_mode": "matched",
+                    "upstream_tls_hosts": ["api.openai.com"],
+                    "enable_mitm": true,
+                    "mitm_hosts": ["api.openai.com:443"],
+                    "mitm_ca_guest_path": "/etc/ssl/pumice-mitm.crt",
+                    "secrets": [{
+                        "name": "OPENAI_API_KEY",
+                        "allowed_hosts": ["api.openai.com"],
+                        "host_env_var": "HOST_OPENAI_KEY"
+                    }]
+                }
+            }),
+        )
+        .await;
+    assert_eq!(enabled["network"]["enabled"], true);
+    assert_eq!(
+        enabled["network"]["allowed_hosts"],
+        json!(["api.openai.com:443"])
+    );
+    assert_eq!(
+        enabled["network"]["secret_names"],
+        json!(["OPENAI_API_KEY"])
+    );
+    assert_eq!(enabled["network"]["upstream_tls_mode"], "MATCHED_HOSTS");
+    assert_eq!(enabled["network"]["mitm_enabled"], true);
+    assert_eq!(enabled["sandbox"]["network"]["enabled"], true);
+
+    // 4. Reload secrets in place (`secrets` omitted).
+    let reloaded_inplace = mcp
+        .call_tool(4, "sandbox_reload_secrets", json!({ "sandbox_id": sb_id }))
+        .await;
+    assert_eq!(
+        reloaded_inplace["reloaded_secret_names"],
+        json!(["OPENAI_API_KEY"])
+    );
+    assert_eq!(
+        reloaded_inplace["network"]["secret_names"],
+        json!(["OPENAI_API_KEY"])
+    );
+
+    // 5. Replace secrets via `sandbox_reload_secrets`.
+    let reloaded_replace = mcp
+        .call_tool(
+            5,
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [{
+                    "name": "ANTHROPIC_API_KEY",
+                    "allowed_hosts": ["api.anthropic.com"],
+                    "host_env_var": "HOST_ANTHROPIC_KEY",
+                    "inject_body": true
+                }]
+            }),
+        )
+        .await;
+    assert_eq!(
+        reloaded_replace["reloaded_secret_names"],
+        json!(["ANTHROPIC_API_KEY"])
+    );
+    assert_eq!(
+        reloaded_replace["network"]["secret_names"],
+        json!(["ANTHROPIC_API_KEY"])
+    );
+    assert!(
+        reloaded_replace["network"]["secret_placeholders"]["ANTHROPIC_API_KEY"]
+            .as_str()
+            .unwrap()
+            .starts_with("pumice_secret_")
+    );
+
+    // 6. Unknown-key & invalid-argument rejections return `isError: true` cleanly before RPC.
+    let rpcs_before_bad = server
+        .state
+        .total_rpcs
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let bad_calls = [
+        (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": false },
+                "unexpected_top": true
+            }),
+        ),
+        (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": true, "unexpected_net_key": 1 }
+            }),
+        ),
+        (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": {
+                    "enabled": true,
+                    "secrets": [{
+                        "name": "K",
+                        "allowed_hosts": ["api.example.com"],
+                        "host_env_var": "V",
+                        "unexpected_secret_key": 1
+                    }]
+                }
+            }),
+        ),
+        (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": false, "allowed_hosts": ["api.openai.com"] }
+            }),
+        ),
+        (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": true, "upstream_tls_mode": "matched" }
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "unexpected_top": 1
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [{
+                    "name": "K",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_env_var": "V",
+                    "unexpected_secret_key": true
+                }]
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [{
+                    "name": "HTTP_PROXY",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_env_var": "V"
+                }]
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [
+                    { "name": "DUP", "allowed_hosts": ["a.example.com"], "host_env_var": "V1" },
+                    { "name": "DUP", "allowed_hosts": ["b.example.com"], "host_env_var": "V2" }
+                ]
+            }),
+        ),
+    ];
+    for (idx, (tool_name, arguments)) in bad_calls.into_iter().enumerate() {
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": 100 + idx,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments
+            }
+        }))
+        .await;
+        let err_resp = mcp.recv().await;
+        assert_eq!(
+            err_resp["result"]["isError"], true,
+            "expected isError=true for {tool_name} case {idx}: {err_resp}"
+        );
+    }
+    assert_eq!(
+        server
+            .state
+            .total_rpcs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        rpcs_before_bad,
+        "client-side MCP validation failures must not issue RPCs"
+    );
+
+    // 7. Disable networking via `sandbox_update_network` and confirm `reload_secrets` fails.
+    let disabled = mcp
+        .call_tool(
+            200,
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": false }
+            }),
+        )
+        .await;
+    assert!(disabled["network"].is_null());
+    assert!(disabled["sandbox"].get("network").is_none());
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 201,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_reload_secrets",
+            "arguments": { "sandbox_id": sb_id }
+        }
+    }))
+    .await;
+    let disabled_reload = mcp.recv().await;
+    assert_eq!(disabled_reload["result"]["isError"], true);
+
+    let _ = mcp.finish_and_check_clean().await;
+}
