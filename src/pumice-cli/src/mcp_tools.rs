@@ -12,12 +12,13 @@ use pumice_proto::v1::{
     ForkWorkspaceBranchRequest, GetCapabilitiesRequest, GetDiskRequest, GetSandboxRequest,
     ListCheckpointsRequest, ListDisksRequest, ListPtySessionsRequest, ListSandboxesRequest,
     ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig, PersistentDiskConfig,
-    ProxyUpstreamTlsMode, RemoveCheckpointRequest, RemoveSandboxRequest, RollbackDiskRequest,
-    RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig, SnapshotDiskRequest,
-    SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest, SyncWorkspaceToSandboxRequest,
-    WorkspaceBranchInfo, WorkspaceCommitInfo, WorkspaceConfig, WorkspaceDiffEntry,
-    WorkspaceDiffKind, WorkspaceDiffStats, WorkspaceDriftEntry, WorkspaceDriftPolicy,
-    WorkspaceGitMergeMode, run_command_event,
+    ProxyUpstreamTlsMode, ReloadSecretsRequest, RemoveCheckpointRequest, RemoveSandboxRequest,
+    RollbackDiskRequest, RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig,
+    SnapshotDiskRequest, SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest,
+    SyncWorkspaceToSandboxRequest, UpdateSandboxNetworkRequest, WorkspaceBranchInfo,
+    WorkspaceCommitInfo, WorkspaceConfig, WorkspaceDiffEntry, WorkspaceDiffKind,
+    WorkspaceDiffStats, WorkspaceDriftEntry, WorkspaceDriftPolicy, WorkspaceGitMergeMode,
+    run_command_event,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ use crate::image_build::{gc_images, inspect_image, list_images, remove_image, re
 use crate::output::{
     CapabilitiesView, CheckpointView, CloneDiskView, CopyView, CreateCheckpointView,
     CreateDiskView, CreateSandboxView, DiskView, ForkSandboxView, PtySessionView, RollbackDiskView,
-    RollbackSandboxView, SandboxView, SnapshotDiskView, exit_status_name,
+    RollbackSandboxView, SandboxNetworkView, SandboxView, SnapshotDiskView, exit_status_name,
 };
 
 /// Default per-stream capture limit in bytes (64 KiB).
@@ -336,6 +337,35 @@ pub fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sandbox_update_network",
+            "description": "Hot-update network egress allowlist, TLS/MITM policy, secret placeholders, or disable networking on a running sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "network": network_schema()
+                },
+                "required": ["sandbox_id", "network"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "sandbox_reload_secrets",
+            "description": "Hot-reload host-side secret values in place or replace secret placeholder bindings for a running networked sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "secrets": {
+                        "type": "array",
+                        "items": secret_placeholder_schema()
+                    }
                 },
                 "required": ["sandbox_id"],
                 "additionalProperties": false
@@ -653,6 +683,35 @@ pub async fn dispatch_tool_call(
         "pumice_image_list" | "pumice_image_inspect" | "pumice_image_rm" | "pumice_image_gc"
     ) {
         return dispatch_image_tool(name, args).await;
+    }
+
+    if name == "sandbox_update_network" {
+        let req = parse_update_sandbox_network_request(&args)?;
+        let mut client = connect_uds(socket_path).await?;
+        let resp = client
+            .update_sandbox_network(req)
+            .await
+            .context("UpdateSandboxNetwork RPC failed")?
+            .into_inner();
+        return Ok(json!({
+            "sandbox": resp.sandbox.as_ref().map(SandboxView::from),
+            "network": resp.network.as_ref().map(SandboxNetworkView::from),
+        }));
+    }
+
+    if name == "sandbox_reload_secrets" {
+        let req = parse_reload_secrets_request(&args)?;
+        let mut client = connect_uds(socket_path).await?;
+        let resp = client
+            .reload_secrets(req)
+            .await
+            .context("ReloadSecrets RPC failed")?
+            .into_inner();
+        return Ok(json!({
+            "sandbox": resp.sandbox.as_ref().map(SandboxView::from),
+            "network": resp.network.as_ref().map(SandboxNetworkView::from),
+            "reloaded_secret_names": resp.reloaded_secret_names,
+        }));
     }
 
     let mut client = connect_uds(socket_path).await?;
@@ -1003,6 +1062,22 @@ fn opt_string(args: &Value, field: &str) -> Option<String> {
     args.get(field).and_then(Value::as_str).map(str::to_string)
 }
 
+fn opt_string_strict(args: &Value, field: &str) -> Result<Option<String>> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("argument `{field}` must be a string"),
+    }
+}
+
+fn opt_bool(args: &Value, field: &str, default: bool) -> Result<bool> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => bail!("argument `{field}` must be a boolean"),
+    }
+}
+
 fn req_string_vec(args: &Value, field: &str) -> Result<Vec<String>> {
     let arr = args
         .get(field)
@@ -1061,6 +1136,23 @@ fn opt_string_map(args: &Value, field: &str) -> Result<HashMap<String, String>> 
     }
 }
 
+fn secret_placeholder_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string" },
+            "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+            "host_env_var": { "type": "string" },
+            "host_file_path": { "type": "string" },
+            "placeholder": { "type": "string" },
+            "inject_query": { "type": "boolean" },
+            "inject_body": { "type": "boolean" }
+        },
+        "required": ["name", "allowed_hosts"],
+        "additionalProperties": false
+    })
+}
+
 fn network_schema() -> Value {
     json!({
         "type": "object",
@@ -1078,20 +1170,7 @@ fn network_schema() -> Value {
             "mitm_ca_guest_path": { "type": "string" },
             "secrets": {
                 "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string" },
-                        "allowed_hosts": { "type": "array", "items": { "type": "string" } },
-                        "host_env_var": { "type": "string" },
-                        "host_file_path": { "type": "string" },
-                        "placeholder": { "type": "string" },
-                        "inject_query": { "type": "boolean" },
-                        "inject_body": { "type": "boolean" }
-                    },
-                    "required": ["name", "allowed_hosts"],
-                    "additionalProperties": false
-                }
+                "items": secret_placeholder_schema()
             }
         },
         "additionalProperties": false
@@ -1125,21 +1204,111 @@ fn disk_schema() -> Value {
     })
 }
 
-fn parse_network_config(
-    args: &Value,
+fn parse_secrets_list(
+    raw_secrets: &Value,
     caller_env: Option<&HashMap<String, String>>,
-) -> Result<Option<NetworkConfig>> {
-    let Some(obj) = args.get("network") else {
-        return Ok(None);
-    };
-    if obj.is_null() {
-        return Ok(None);
+) -> Result<Vec<SecretPlaceholderConfig>> {
+    let arr = raw_secrets
+        .as_array()
+        .ok_or_else(|| anyhow!("`secrets` must be an array"))?;
+    let mut secrets = Vec::with_capacity(arr.len());
+    let mut seen_names = HashSet::with_capacity(arr.len());
+    for item in arr {
+        if !item.is_object() {
+            bail!("each entry in `secrets` must be an object");
+        }
+        validate_object_args(
+            item,
+            &[
+                "name",
+                "allowed_hosts",
+                "host_env_var",
+                "host_file_path",
+                "placeholder",
+                "inject_query",
+                "inject_body",
+            ],
+        )?;
+        let name = req_string(item, "name")?;
+        if name.trim().is_empty() {
+            bail!("secret placeholder `name` must not be empty");
+        }
+        if matches!(
+            name.to_ascii_uppercase().as_str(),
+            "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+        ) {
+            bail!("secret placeholder `{name}` conflicts with reserved proxy env var");
+        }
+        if !seen_names.insert(name.clone()) {
+            bail!("duplicate secret placeholder `{name}`");
+        }
+        if caller_env.is_some_and(|env| env.contains_key(&name)) {
+            bail!(
+                "env var `{name}` conflicts with declared secret placeholder `{name}`; remove it \
+                 from env"
+            );
+        }
+        let secret_hosts = req_string_vec(item, "allowed_hosts")?;
+        if secret_hosts.is_empty() || secret_hosts.iter().any(|h| h.trim().is_empty()) {
+            bail!("secret `{name}` must declare at least one non-empty `allowed_hosts` entry");
+        }
+        let host_env_var = opt_string_strict(item, "host_env_var")?.unwrap_or_default();
+        let raw_file = opt_string_strict(item, "host_file_path")?.unwrap_or_default();
+        let has_env = !host_env_var.trim().is_empty();
+        let has_file = !raw_file.trim().is_empty();
+        if (!host_env_var.is_empty() && !has_env) || (!raw_file.is_empty() && !has_file) {
+            bail!("secret `{name}` `host_env_var` / `host_file_path` must not be whitespace");
+        }
+        if has_env == has_file {
+            bail!("secret `{name}` must specify exactly one of `host_env_var` or `host_file_path`");
+        }
+        let host_file_path = if !has_file {
+            String::new()
+        } else {
+            resolve_host_path_string(Path::new(&raw_file))?
+        };
+        let placeholder = opt_string_strict(item, "placeholder")?.unwrap_or_default();
+        if !placeholder.is_empty() && placeholder.trim().is_empty() {
+            bail!("secret `{name}` `placeholder` must not be whitespace-only");
+        }
+        let inject_query = opt_bool(item, "inject_query", false)?;
+        let inject_body = opt_bool(item, "inject_body", false)?;
+        secrets.push(SecretPlaceholderConfig {
+            name,
+            allowed_hosts: secret_hosts,
+            host_env_var,
+            host_file_path,
+            placeholder,
+            inject_query,
+            inject_body,
+        });
     }
+    Ok(secrets)
+}
+
+fn parse_network_config_object(
+    obj: &Value,
+    caller_env: Option<&HashMap<String, String>>,
+) -> Result<NetworkConfig> {
     if !obj.is_object() {
         bail!("argument `network` must be an object");
     }
+    validate_object_args(
+        obj,
+        &[
+            "enabled",
+            "allowed_hosts",
+            "deny_connect",
+            "upstream_tls_mode",
+            "upstream_tls_hosts",
+            "enable_mitm",
+            "mitm_hosts",
+            "mitm_ca_guest_path",
+            "secrets",
+        ],
+    )?;
 
-    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let enabled = opt_bool(obj, "enabled", true)?;
     let allowed_hosts = match obj.get("allowed_hosts") {
         None | Some(Value::Null) => Vec::new(),
         Some(_) => {
@@ -1150,10 +1319,7 @@ fn parse_network_config(
             hosts
         }
     };
-    let deny_connect = obj
-        .get("deny_connect")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let deny_connect = opt_bool(obj, "deny_connect", false)?;
     let upstream_tls_mode = match obj.get("upstream_tls_mode") {
         None | Some(Value::Null) => ProxyUpstreamTlsMode::Unspecified,
         Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -1181,11 +1347,7 @@ fn parse_network_config(
         bail!("`network.upstream_tls_hosts` requires `network.upstream_tls_mode` = \"matched\"");
     }
 
-    let enable_mitm = match obj.get("enable_mitm") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(b)) => *b,
-        Some(_) => bail!("`network.enable_mitm` must be a boolean"),
-    };
+    let enable_mitm = opt_bool(obj, "enable_mitm", false)?;
     let mitm_hosts = match obj.get("mitm_hosts") {
         None | Some(Value::Null) => Vec::new(),
         Some(_) => {
@@ -1213,76 +1375,10 @@ fn parse_network_config(
         bail!("`network.mitm_ca_guest_path` requires `network.enable_mitm` = true");
     }
 
-    let mut secrets = Vec::new();
-    let mut seen_names = HashSet::new();
-    if let Some(raw_secrets) = obj.get("secrets")
-        && !raw_secrets.is_null()
-    {
-        let arr = raw_secrets
-            .as_array()
-            .ok_or_else(|| anyhow!("`network.secrets` must be an array"))?;
-        for item in arr {
-            if !item.is_object() {
-                bail!("each entry in `network.secrets` must be an object");
-            }
-            let name = req_string(item, "name")?;
-            if name.trim().is_empty() {
-                bail!("secret placeholder `name` must not be empty");
-            }
-            if matches!(
-                name.to_ascii_uppercase().as_str(),
-                "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
-            ) {
-                bail!("secret placeholder `{name}` conflicts with reserved proxy env var");
-            }
-            if !seen_names.insert(name.clone()) {
-                bail!("duplicate secret placeholder `{name}`");
-            }
-            if caller_env.is_some_and(|env| env.contains_key(&name)) {
-                bail!(
-                    "env var `{name}` conflicts with declared secret placeholder `{name}`; remove \
-                     it from env"
-                );
-            }
-            let secret_hosts = req_string_vec(item, "allowed_hosts")?;
-            if secret_hosts.is_empty() || secret_hosts.iter().any(|h| h.trim().is_empty()) {
-                bail!("secret `{name}` must declare at least one non-empty `allowed_hosts` entry");
-            }
-            let host_env_var = opt_string(item, "host_env_var").unwrap_or_default();
-            let raw_file = opt_string(item, "host_file_path").unwrap_or_default();
-            let has_env = !host_env_var.trim().is_empty();
-            let has_file = !raw_file.trim().is_empty();
-            if (!host_env_var.is_empty() && !has_env) || (!raw_file.is_empty() && !has_file) {
-                bail!("secret `{name}` `host_env_var` / `host_file_path` must not be whitespace");
-            }
-            if has_env == has_file {
-                bail!(
-                    "secret `{name}` must specify exactly one of `host_env_var` or \
-                     `host_file_path`"
-                );
-            }
-            let host_file_path = if !has_file {
-                String::new()
-            } else {
-                resolve_host_path_string(Path::new(&raw_file))?
-            };
-            secrets.push(SecretPlaceholderConfig {
-                name,
-                allowed_hosts: secret_hosts,
-                host_env_var,
-                host_file_path,
-                placeholder: opt_string(item, "placeholder").unwrap_or_default(),
-                inject_query: item
-                    .get("inject_query")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                inject_body: item
-                    .get("inject_body")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-            });
-        }
-    }
+    let secrets = match obj.get("secrets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw_secrets) => parse_secrets_list(raw_secrets, caller_env)?,
+    };
 
     if !enabled
         && (!allowed_hosts.is_empty()
@@ -1299,11 +1395,15 @@ fn parse_network_config(
              MITM options are set"
         );
     }
+
     if !enabled {
-        return Ok(None);
+        return Ok(NetworkConfig {
+            enabled: false,
+            ..Default::default()
+        });
     }
 
-    Ok(Some(NetworkConfig {
+    Ok(NetworkConfig {
         enabled: true,
         allowed_hosts,
         secrets,
@@ -1313,7 +1413,24 @@ fn parse_network_config(
         enable_mitm,
         mitm_hosts,
         mitm_ca_guest_path,
-    }))
+    })
+}
+
+fn parse_network_config(
+    args: &Value,
+    caller_env: Option<&HashMap<String, String>>,
+) -> Result<Option<NetworkConfig>> {
+    let Some(obj) = args.get("network") else {
+        return Ok(None);
+    };
+    if obj.is_null() {
+        return Ok(None);
+    }
+    let cfg = parse_network_config_object(obj, caller_env)?;
+    if !cfg.enabled {
+        return Ok(None);
+    }
+    Ok(Some(cfg))
 }
 
 fn parse_disk_config(args: &Value) -> Result<Option<PersistentDiskConfig>> {
@@ -2148,6 +2265,39 @@ async fn dispatch_pty_tool(
     }
 }
 
+fn parse_update_sandbox_network_request(args: &Value) -> Result<UpdateSandboxNetworkRequest> {
+    validate_object_args(args, &["sandbox_id", "network"])?;
+    let sandbox_id = req_string(args, "sandbox_id")?;
+    if sandbox_id.trim().is_empty() {
+        bail!("argument `sandbox_id` must not be empty");
+    }
+    let network_val = args
+        .get("network")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| anyhow!("missing required object argument `network`"))?;
+    let network = parse_network_config_object(network_val, None)?;
+    Ok(UpdateSandboxNetworkRequest {
+        sandbox_id,
+        network: Some(network),
+    })
+}
+
+fn parse_reload_secrets_request(args: &Value) -> Result<ReloadSecretsRequest> {
+    validate_object_args(args, &["sandbox_id", "secrets"])?;
+    let sandbox_id = req_string(args, "sandbox_id")?;
+    if sandbox_id.trim().is_empty() {
+        bail!("argument `sandbox_id` must not be empty");
+    }
+    let secrets = match args.get("secrets") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(raw) => parse_secrets_list(raw, None)?,
+    };
+    Ok(ReloadSecretsRequest {
+        sandbox_id,
+        secrets,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2678,5 +2828,135 @@ mod tests {
         assert_eq!(gc["reclaimed_bytes"], 4096);
         assert_eq!(gc["remaining_images"], 1);
         assert_eq!(gc["remaining_blobs"], 2);
+    }
+
+    #[test]
+    fn hot_reload_mcp_schemas_and_validation() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let by_name: HashMap<&str, &Value> = tools
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t))
+            .collect();
+
+        for (name, required) in [
+            ("sandbox_update_network", vec!["sandbox_id", "network"]),
+            ("sandbox_reload_secrets", vec!["sandbox_id"]),
+        ] {
+            let tool = by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing tool `{name}`"));
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            let req: Vec<&str> = tool["inputSchema"]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            assert_eq!(req, required);
+        }
+
+        // Valid update-network enable & disable payloads.
+        let enable_req = parse_update_sandbox_network_request(&json!({
+            "sandbox_id": "sb-1",
+            "network": {
+                "enabled": true,
+                "allowed_hosts": ["api.openai.com:443"],
+                "upstream_tls_mode": "matched",
+                "upstream_tls_hosts": ["api.openai.com"],
+                "secrets": [{
+                    "name": "OPENAI_API_KEY",
+                    "allowed_hosts": ["api.openai.com"],
+                    "host_env_var": "HOST_OPENAI_KEY"
+                }]
+            }
+        }))
+        .unwrap();
+        assert_eq!(enable_req.sandbox_id, "sb-1");
+        assert!(enable_req.network.as_ref().unwrap().enabled);
+
+        let disable_req = parse_update_sandbox_network_request(&json!({
+            "sandbox_id": "sb-1",
+            "network": { "enabled": false }
+        }))
+        .unwrap();
+        assert!(!disable_req.network.as_ref().unwrap().enabled);
+
+        // Reject missing/bad/unknown keys on sandbox_update_network.
+        for bad in [
+            json!({ "sandbox_id": "sb-1" }),
+            json!({ "sandbox_id": "sb-1", "network": null }),
+            json!({ "sandbox_id": "   ", "network": { "enabled": false } }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": false }, "extra": 1 }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": true, "bogus": 1 } }),
+            json!({
+                "sandbox_id": "sb-1",
+                "network": {
+                    "enabled": true,
+                    "secrets": [{
+                        "name": "K",
+                        "allowed_hosts": ["api.example.com"],
+                        "host_env_var": "V",
+                        "extra_secret_key": true
+                    }]
+                }
+            }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": false, "allowed_hosts": ["a.com"] } }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": "yes" } }),
+        ] {
+            let _ = parse_update_sandbox_network_request(&bad).unwrap_err();
+        }
+
+        // Valid reload-secrets payloads (in-place omitted, empty, and replacement).
+        let in_place = parse_reload_secrets_request(&json!({ "sandbox_id": "sb-1" })).unwrap();
+        assert!(in_place.secrets.is_empty());
+
+        let replace = parse_reload_secrets_request(&json!({
+            "sandbox_id": "sb-1",
+            "secrets": [{
+                "name": "NEW_KEY",
+                "allowed_hosts": ["api.anthropic.com"],
+                "host_env_var": "HOST_ANTHROPIC_KEY",
+                "inject_body": true
+            }]
+        }))
+        .unwrap();
+        assert_eq!(replace.secrets.len(), 1);
+        assert_eq!(replace.secrets[0].name, "NEW_KEY");
+        assert!(replace.secrets[0].inject_body);
+
+        for bad in [
+            json!({}),
+            json!({ "sandbox_id": "   " }),
+            json!({ "sandbox_id": "sb-1", "unknown": true }),
+            json!({ "sandbox_id": "sb-1", "secrets": "not-an-array" }),
+            json!({
+                "sandbox_id": "sb-1",
+                "secrets": [{
+                    "name": "K",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_env_var": "V",
+                    "extra": 1
+                }]
+            }),
+            json!({
+                "sandbox_id": "sb-1",
+                "secrets": [{
+                    "name": "HTTP_PROXY",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_env_var": "V"
+                }]
+            }),
+            json!({
+                "sandbox_id": "sb-1",
+                "secrets": [
+                    { "name": "DUP", "allowed_hosts": ["a.com"], "host_env_var": "V1" },
+                    { "name": "DUP", "allowed_hosts": ["b.com"], "host_env_var": "V2" }
+                ]
+            }),
+        ] {
+            let _ = parse_reload_secrets_request(&bad).unwrap_err();
+        }
     }
 }
