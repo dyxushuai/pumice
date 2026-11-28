@@ -12,8 +12,8 @@ use serde::Serialize;
 use crate::client::{connect_uds, resolve_assets_dir};
 use crate::commands::CommandContext;
 use crate::image_build::{
-    ImportOptions, derive_image_name, import_oci_image, inspect_image, list_images, remove_image,
-    resolve_images_dir,
+    ImageRootfsFs, ImportOptions, derive_image_name, import_oci_image, inspect_image, list_images,
+    remove_image, resolve_images_dir,
 };
 use crate::output::print_json;
 
@@ -25,7 +25,8 @@ pub struct ImageArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ImageAction {
-    /// Import an OCI/Docker image offline into a 2 MiB-aligned RO DAX ext4 image.
+    /// Import an OCI/Docker image offline into a 2 MiB-aligned RO DAX rootfs image (`ext4` or
+    /// `erofs`).
     Import(ImportArgs),
     /// List locally imported offline images.
     Ls(ListImagesArgs),
@@ -64,6 +65,10 @@ pub struct ImportArgs {
     /// Explicit rootfs size in MiB (rounded up to 2 MiB alignment; auto-sized if omitted).
     #[arg(long)]
     pub size_mib: Option<u64>,
+
+    /// Rootfs filesystem format (`ext4` or `erofs`).
+    #[arg(long, value_enum, default_value_t = ImageRootfsFs::Ext4)]
+    pub fs: ImageRootfsFs,
 
     /// Overwrite an existing imported image of the same name.
     #[arg(long)]
@@ -139,6 +144,7 @@ async fn run_import(ctx: &CommandContext, args: ImportArgs) -> Result<ExitCode> 
         agent_bin: args.agent_bin,
         kernel_path: args.kernel,
         size_mib: args.size_mib,
+        fs: args.fs,
         force: args.force,
     };
 
@@ -164,8 +170,9 @@ async fn run_import(ctx: &CommandContext, args: ImportArgs) -> Result<ExitCode> 
         print_json(&summary)?;
     } else {
         println!(
-            "imported image '{}' ({:.1} MiB, {} layer(s)) -> {}",
+            "imported image '{}' ({}, {:.1} MiB, {} layer(s)) -> {}",
             summary.name,
+            summary.rootfs_fs,
             summary.rootfs_size_bytes as f64 / (1024.0 * 1024.0),
             summary.layers.layer_count,
             summary.image_dir

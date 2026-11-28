@@ -1,17 +1,119 @@
 //! Host KVM capability probing and offline asset manifest verification.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Context, Result, bail};
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// Required 2 MiB alignment for `virtio-pmem` RO DAX rootfs images.
 pub const PMEM_ALIGNMENT_BYTES: u64 = 2 * 1024 * 1024;
+/// Required 4 KiB filesystem block size for `FS_DAX` on x86_64 (`PAGE_SIZE`).
+pub const DAX_BLOCK_SIZE_BYTES: u32 = 4096;
+
+/// EROFS on-disk superblock constants (`fs/erofs/erofs_fs.h`).
+const EROFS_SUPER_OFFSET: usize = 1024;
+const EROFS_SUPER_MAGIC_LE: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
+const EROFS_BLKSZBITS_OFFSET: usize = EROFS_SUPER_OFFSET + 12;
+const EROFS_FEATURE_INCOMPAT_OFFSET: usize = EROFS_SUPER_OFFSET + 80;
+const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x04;
+/// Compression-related incompat flags incompatible with direct `FS_DAX` page mapping.
+const EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK: u32 = 0x02 | 0x10 | 0x20;
+
+/// ext4 on-disk superblock constants (`fs/ext4/ext4.h`).
+const EXT4_SUPER_OFFSET: usize = 1024;
+const EXT4_MAGIC_OFFSET: usize = EXT4_SUPER_OFFSET + 0x38;
+const EXT4_SUPER_MAGIC_LE: [u8; 2] = [0x53, 0xef];
+
+static PROCESS_ROOTFS_FS_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// CLI/daemon rootfs filesystem selection mode (`auto`, `ext4`, or `erofs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum RootfsFsMode {
+    /// Auto-detect rootfs from `manifest.json` (`assets.rootfs`, falling back to `rootfs.erofs`
+    /// if no ext4 rootfs is configured).
+    #[default]
+    Auto,
+    /// Require an `ext4` DAX rootfs (`assets.rootfs` if ext4, else `assets.rootfs_ext4`).
+    Ext4,
+    /// Require an `erofs` DAX rootfs (`assets.rootfs` if erofs, else `assets.rootfs_erofs`).
+    Erofs,
+}
+
+impl RootfsFsMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ext4 => "ext4",
+            Self::Erofs => "erofs",
+        }
+    }
+}
+
+impl fmt::Display for RootfsFsMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Concrete rootfs filesystem type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RootfsFs {
+    Ext4,
+    Erofs,
+}
+
+impl RootfsFs {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ext4 => "ext4",
+            Self::Erofs => "erofs",
+        }
+    }
+
+    #[must_use]
+    pub const fn default_filename(self) -> &'static str {
+        match self {
+            Self::Ext4 => "rootfs.ext4",
+            Self::Erofs => "rootfs.erofs",
+        }
+    }
+}
+
+impl fmt::Display for RootfsFs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Set the process-wide default [`RootfsFsMode`] configured for `pumiced`.
+pub fn set_default_rootfs_fs(mode: RootfsFsMode) {
+    let raw = match mode {
+        RootfsFsMode::Auto => 0,
+        RootfsFsMode::Ext4 => 1,
+        RootfsFsMode::Erofs => 2,
+    };
+    PROCESS_ROOTFS_FS_MODE.store(raw, Ordering::Release);
+}
+
+/// Return the process-wide default [`RootfsFsMode`] (defaults to [`RootfsFsMode::Auto`]).
+#[must_use]
+pub fn default_rootfs_fs() -> RootfsFsMode {
+    match PROCESS_ROOTFS_FS_MODE.load(Ordering::Acquire) {
+        1 => RootfsFsMode::Ext4,
+        2 => RootfsFsMode::Erofs,
+        _ => RootfsFsMode::Auto,
+    }
+}
 
 /// Default kernel command line if absent from `manifest.json`.
 pub const DEFAULT_KERNEL_CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 \
@@ -65,7 +167,13 @@ pub struct ManifestAssets {
     #[serde(default)]
     pub vmlinux: Option<ManifestFileEntry>,
     #[serde(default)]
+    pub kernel_config: Option<ManifestFileEntry>,
+    #[serde(default)]
     pub rootfs: Option<ManifestFileEntry>,
+    #[serde(default)]
+    pub rootfs_ext4: Option<ManifestFileEntry>,
+    #[serde(default)]
+    pub rootfs_erofs: Option<ManifestFileEntry>,
 }
 
 /// Single asset entry inside `manifest.json`.
@@ -74,7 +182,17 @@ pub struct ManifestFileEntry {
     #[serde(default)]
     pub filename: Option<String>,
     #[serde(default)]
+    pub fs_type: Option<String>,
+    #[serde(default)]
     pub size_bytes: Option<u64>,
+    #[serde(default)]
+    pub block_size: Option<u64>,
+    #[serde(default)]
+    pub chunk_size: Option<u64>,
+    #[serde(default)]
+    pub aligned_2mib: Option<bool>,
+    #[serde(default)]
+    pub dax_compatible: Option<bool>,
     #[serde(default)]
     pub sha256: Option<String>,
 }
@@ -114,13 +232,25 @@ pub fn probe_host_status(
     assets_dir: &Path,
     firecracker_bin: Option<PathBuf>,
 ) -> HostStatus {
+    probe_host_status_with_fs(kvm_path, assets_dir, firecracker_bin, default_rootfs_fs())
+}
+
+/// Probe host KVM usability and verify offline assets in `assets_dir` for a specific
+/// [`RootfsFsMode`].
+#[must_use]
+pub fn probe_host_status_with_fs(
+    kvm_path: &Path,
+    assets_dir: &Path,
+    firecracker_bin: Option<PathBuf>,
+    rootfs_fs: RootfsFsMode,
+) -> HostStatus {
     let (kvm_available, kvm_error) = match check_kvm_available(kvm_path) {
         Ok(()) => (true, None),
         Err(err) => (false, Some(err.to_string())),
     };
 
     let (assets_ready, asset_version, assets_error, verified_assets) =
-        match verify_assets(assets_dir) {
+        match verify_assets_with_fs(assets_dir, rootfs_fs) {
             Ok(verified) => (true, verified.asset_version.clone(), None, Some(verified)),
             Err(err) => (false, String::new(), Some(err.to_string()), None),
         };
@@ -195,8 +325,16 @@ pub fn check_kvm_available(kvm_path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Verify `manifest.json`, `vmlinux`, and 2 MiB-aligned `rootfs.ext4` digests under `assets_dir`.
+/// Verify `manifest.json`, `vmlinux`, and 2 MiB-aligned RO DAX rootfs assets under
+/// `assets_dir` using the process default [`RootfsFsMode`].
 pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
+    verify_assets_with_fs(assets_dir, default_rootfs_fs())
+}
+
+/// Verify `manifest.json`, `vmlinux`, and 2 MiB-aligned RO DAX rootfs assets under
+/// `assets_dir` for the given [`RootfsFsMode`], including EROFS DAX superblock validation when
+/// `rootfs.erofs` is selected or present alongside `rootfs.ext4`.
+pub fn verify_assets_with_fs(assets_dir: &Path, mode: RootfsFsMode) -> Result<VerifiedAssets> {
     let manifest_path = assets_dir.join("manifest.json");
     let raw = fs::read(&manifest_path)
         .with_context(|| format!("failed to read asset manifest {}", manifest_path.display()))?;
@@ -209,15 +347,7 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
         .and_then(|a| a.vmlinux.as_ref())
         .and_then(|e| e.filename.as_deref())
         .unwrap_or("vmlinux");
-    let rootfs_name = manifest
-        .assets
-        .as_ref()
-        .and_then(|a| a.rootfs.as_ref())
-        .and_then(|e| e.filename.as_deref())
-        .unwrap_or("rootfs.ext4");
-
     let kernel_path = assets_dir.join(kernel_name);
-    let rootfs_path = assets_dir.join(rootfs_name);
 
     let kernel_sha = verify_single_file(
         &kernel_path,
@@ -234,35 +364,39 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
             .and_then(|e| e.size_bytes),
     )?;
 
-    let rootfs_sha = verify_single_file(
+    let selection = select_rootfs_entry(assets_dir, &manifest, mode)?;
+    let rootfs_path = assets_dir.join(&selection.filename);
+
+    let rootfs_sha = verify_rootfs_file(
         &rootfs_path,
-        manifest
-            .assets
-            .as_ref()
-            .and_then(|a| a.rootfs.as_ref())
+        selection.fs,
+        selection
+            .entry
             .and_then(|e| e.sha256.as_deref())
-            .or_else(|| manifest.sha256.get(rootfs_name).map(String::as_str)),
-        manifest
-            .assets
-            .as_ref()
-            .and_then(|a| a.rootfs.as_ref())
-            .and_then(|e| e.size_bytes),
+            .or_else(|| manifest.sha256.get(&selection.filename).map(String::as_str)),
+        selection.entry.and_then(|e| e.size_bytes),
     )?;
 
-    let rootfs_len = fs::metadata(&rootfs_path)
-        .with_context(|| format!("failed to stat {}", rootfs_path.display()))?
-        .len();
-    if rootfs_len == 0 || !rootfs_len.is_multiple_of(PMEM_ALIGNMENT_BYTES) {
-        bail!(
-            "rootfs image {} size ({rootfs_len} bytes) is not a positive multiple of 2 MiB",
-            rootfs_path.display()
-        );
+    if selection.fs == RootfsFs::Erofs {
+        let cfg_name = manifest
+            .assets
+            .as_ref()
+            .and_then(|a| a.kernel_config.as_ref())
+            .and_then(|e| e.filename.as_deref())
+            .unwrap_or("vmlinux.config");
+        verify_kernel_config_for_erofs(assets_dir, cfg_name)?;
     }
 
-    let kernel_cmdline = manifest
+    // Validate any declared or co-located secondary rootfs image (e.g. `rootfs.erofs` alongside
+    // `rootfs.ext4`) whenever present on disk so corrupt secondary assets fail `doctor` early.
+    verify_secondary_rootfs_entries(assets_dir, &manifest, &selection.filename)?;
+    let selected_fs = selection.fs;
+
+    let raw_cmdline = manifest
         .kernel_cmdline
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_KERNEL_CMDLINE.to_string());
+    let kernel_cmdline = ensure_kernel_cmdline_for_fs(&raw_cmdline, selected_fs);
     let asset_version = manifest
         .asset_version
         .filter(|s| !s.trim().is_empty())
@@ -323,6 +457,400 @@ pub fn verify_assets(assets_dir: &Path) -> Result<VerifiedAssets> {
         default_env,
         default_cwd,
     })
+}
+
+struct SelectedRootfs<'a> {
+    filename: String,
+    fs: RootfsFs,
+    entry: Option<&'a ManifestFileEntry>,
+}
+
+fn select_rootfs_entry<'a>(
+    assets_dir: &Path,
+    manifest: &'a AssetManifest,
+    mode: RootfsFsMode,
+) -> Result<SelectedRootfs<'a>> {
+    let primary_entry = manifest.assets.as_ref().and_then(|a| a.rootfs.as_ref());
+    let ext4_entry = manifest
+        .assets
+        .as_ref()
+        .and_then(|a| a.rootfs_ext4.as_ref());
+    let erofs_entry = manifest
+        .assets
+        .as_ref()
+        .and_then(|a| a.rootfs_erofs.as_ref());
+
+    match mode {
+        RootfsFsMode::Auto => {
+            if let Some(entry) = primary_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.ext4");
+                let fs = infer_entry_fs(assets_dir, Some(entry), filename)?;
+                return Ok(SelectedRootfs {
+                    filename: filename.to_string(),
+                    fs,
+                    entry: Some(entry),
+                });
+            }
+            if let Some(entry) = ext4_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.ext4");
+                if assets_dir.join(filename).exists() || erofs_entry.is_none() {
+                    return Ok(SelectedRootfs {
+                        filename: filename.to_string(),
+                        fs: RootfsFs::Ext4,
+                        entry: Some(entry),
+                    });
+                }
+            }
+            if let Some(entry) = erofs_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.erofs");
+                return Ok(SelectedRootfs {
+                    filename: filename.to_string(),
+                    fs: RootfsFs::Erofs,
+                    entry: Some(entry),
+                });
+            }
+            if !assets_dir.join("rootfs.ext4").exists() && assets_dir.join("rootfs.erofs").exists()
+            {
+                return Ok(SelectedRootfs {
+                    filename: "rootfs.erofs".to_string(),
+                    fs: RootfsFs::Erofs,
+                    entry: None,
+                });
+            }
+            Ok(SelectedRootfs {
+                filename: "rootfs.ext4".to_string(),
+                fs: RootfsFs::Ext4,
+                entry: None,
+            })
+        }
+        RootfsFsMode::Ext4 => {
+            if let Some(entry) = primary_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.ext4");
+                if infer_entry_fs(assets_dir, Some(entry), filename)? == RootfsFs::Ext4 {
+                    return Ok(SelectedRootfs {
+                        filename: filename.to_string(),
+                        fs: RootfsFs::Ext4,
+                        entry: Some(entry),
+                    });
+                }
+            }
+            if let Some(entry) = ext4_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.ext4");
+                return Ok(SelectedRootfs {
+                    filename: filename.to_string(),
+                    fs: RootfsFs::Ext4,
+                    entry: Some(entry),
+                });
+            }
+            if assets_dir.join("rootfs.ext4").exists()
+                || manifest.sha256.contains_key("rootfs.ext4")
+            {
+                return Ok(SelectedRootfs {
+                    filename: "rootfs.ext4".to_string(),
+                    fs: RootfsFs::Ext4,
+                    entry: None,
+                });
+            }
+            bail!(
+                "requested rootfs_fs=ext4, but {} does not declare or contain an ext4 rootfs",
+                assets_dir.display()
+            );
+        }
+        RootfsFsMode::Erofs => {
+            if let Some(entry) = primary_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.erofs");
+                if infer_entry_fs(assets_dir, Some(entry), filename)? == RootfsFs::Erofs {
+                    return Ok(SelectedRootfs {
+                        filename: filename.to_string(),
+                        fs: RootfsFs::Erofs,
+                        entry: Some(entry),
+                    });
+                }
+            }
+            if let Some(entry) = erofs_entry {
+                let filename = entry.filename.as_deref().unwrap_or("rootfs.erofs");
+                return Ok(SelectedRootfs {
+                    filename: filename.to_string(),
+                    fs: RootfsFs::Erofs,
+                    entry: Some(entry),
+                });
+            }
+            if assets_dir.join("rootfs.erofs").exists()
+                || manifest.sha256.contains_key("rootfs.erofs")
+            {
+                return Ok(SelectedRootfs {
+                    filename: "rootfs.erofs".to_string(),
+                    fs: RootfsFs::Erofs,
+                    entry: None,
+                });
+            }
+            bail!(
+                "requested rootfs_fs=erofs, but {} does not declare or contain an erofs rootfs",
+                assets_dir.display()
+            );
+        }
+    }
+}
+
+fn infer_entry_fs(
+    assets_dir: &Path,
+    entry: Option<&ManifestFileEntry>,
+    filename: &str,
+) -> Result<RootfsFs> {
+    if let Some(fs_type) = entry.and_then(|e| e.fs_type.as_deref()) {
+        return match fs_type {
+            "ext4" => Ok(RootfsFs::Ext4),
+            "erofs" => Ok(RootfsFs::Erofs),
+            other => bail!("unsupported rootfs fs_type '{other}' in manifest.json"),
+        };
+    }
+    let path = assets_dir.join(filename);
+    if path.is_file()
+        && let Ok(Some(detected)) = detect_rootfs_superblock_fs(&path)
+    {
+        return Ok(detected);
+    }
+    if filename.ends_with(".erofs") {
+        Ok(RootfsFs::Erofs)
+    } else {
+        Ok(RootfsFs::Ext4)
+    }
+}
+
+fn verify_rootfs_file(
+    path: &Path,
+    fs_type: RootfsFs,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+) -> Result<String> {
+    let sha = verify_single_file(path, expected_sha256, expected_size)?;
+    let rootfs_len = fs::metadata(path)
+        .with_context(|| format!("failed to stat {}", path.display()))?
+        .len();
+    if rootfs_len == 0 || !rootfs_len.is_multiple_of(PMEM_ALIGNMENT_BYTES) {
+        bail!(
+            "rootfs image {} size ({rootfs_len} bytes) is not a positive multiple of 2 MiB",
+            path.display()
+        );
+    }
+    if fs_type == RootfsFs::Erofs || detect_rootfs_superblock_fs(path)? == Some(RootfsFs::Erofs) {
+        validate_erofs_dax_superblock(path)?;
+    }
+    Ok(sha)
+}
+
+fn verify_secondary_rootfs_entries(
+    assets_dir: &Path,
+    manifest: &AssetManifest,
+    primary_filename: &str,
+) -> Result<()> {
+    let mut checked = std::collections::HashSet::new();
+    checked.insert(primary_filename.to_string());
+
+    let secondary_entries: [(&str, Option<&ManifestFileEntry>, RootfsFs); 2] = [
+        (
+            "rootfs.erofs",
+            manifest
+                .assets
+                .as_ref()
+                .and_then(|a| a.rootfs_erofs.as_ref()),
+            RootfsFs::Erofs,
+        ),
+        (
+            "rootfs.ext4",
+            manifest
+                .assets
+                .as_ref()
+                .and_then(|a| a.rootfs_ext4.as_ref()),
+            RootfsFs::Ext4,
+        ),
+    ];
+
+    for (default_name, entry_opt, default_fs) in secondary_entries {
+        if let Some(entry) = entry_opt {
+            let filename = entry.filename.as_deref().unwrap_or(default_name);
+            if !checked.insert(filename.to_string()) {
+                continue;
+            }
+            let path = assets_dir.join(filename);
+            if !path.exists() {
+                continue;
+            }
+            let fs_type = infer_entry_fs(assets_dir, Some(entry), filename).unwrap_or(default_fs);
+            let expected_sha = entry
+                .sha256
+                .as_deref()
+                .or_else(|| manifest.sha256.get(filename).map(String::as_str));
+            verify_rootfs_file(&path, fs_type, expected_sha, entry.size_bytes)?;
+        } else if checked.insert(default_name.to_string()) {
+            let path = assets_dir.join(default_name);
+            if path.exists() && manifest.sha256.contains_key(default_name) {
+                verify_rootfs_file(
+                    &path,
+                    default_fs,
+                    manifest.sha256.get(default_name).map(String::as_str),
+                    None,
+                )?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Detect whether `path` starts with an EROFS or ext4 superblock (`Ok(None)` for unrecognized or
+/// zeroed synthetic test fixtures).
+pub fn detect_rootfs_superblock_fs(path: &Path) -> Result<Option<RootfsFs>> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat rootfs image {}", path.display()))?;
+    if !meta.is_file() || meta.len() < 2048 {
+        return Ok(None);
+    }
+    let mut header = [0u8; 2048];
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open rootfs image {}", path.display()))?;
+    file.read_exact(&mut header)
+        .with_context(|| format!("failed to read superblock from {}", path.display()))?;
+
+    if header[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4] == EROFS_SUPER_MAGIC_LE {
+        return Ok(Some(RootfsFs::Erofs));
+    }
+    if header[EXT4_MAGIC_OFFSET..EXT4_MAGIC_OFFSET + 2] == EXT4_SUPER_MAGIC_LE {
+        return Ok(Some(RootfsFs::Ext4));
+    }
+    Ok(None)
+}
+
+/// Validate 2 MiB alignment, EROFS superblock magic, 4 KiB DAX block size (`blkszbits == 12`),
+/// `EROFS_FEATURE_INCOMPAT_CHUNKED_FILE`, and absence of compression incompat flags.
+pub fn validate_erofs_dax_superblock(path: &Path) -> Result<u64> {
+    let meta = fs::metadata(path)
+        .with_context(|| format!("failed to stat EROFS rootfs {}", path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "EROFS rootfs path is not a regular file: {}",
+            path.display()
+        );
+    }
+    let size_bytes = meta.len();
+    if size_bytes == 0 || !size_bytes.is_multiple_of(PMEM_ALIGNMENT_BYTES) {
+        bail!(
+            "EROFS rootfs {} size ({size_bytes} bytes) is not a positive multiple of 2 MiB",
+            path.display()
+        );
+    }
+
+    let mut header = [0u8; 2048];
+    let mut file = File::open(path)
+        .with_context(|| format!("failed to open EROFS rootfs {}", path.display()))?;
+    file.read_exact(&mut header)
+        .with_context(|| format!("failed to read EROFS superblock from {}", path.display()))?;
+
+    if header[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4] != EROFS_SUPER_MAGIC_LE {
+        bail!(
+            "invalid EROFS superblock magic in {} (expected 0xE0F5E1E2 at offset \
+             {EROFS_SUPER_OFFSET})",
+            path.display()
+        );
+    }
+
+    let blkszbits = header[EROFS_BLKSZBITS_OFFSET];
+    if blkszbits >= 31 {
+        bail!("invalid EROFS blkszbits={blkszbits} in {}", path.display());
+    }
+    let block_size = 1u32 << u32::from(blkszbits);
+    if block_size != DAX_BLOCK_SIZE_BYTES {
+        bail!(
+            "EROFS rootfs {} block size is {block_size}B, expected {DAX_BLOCK_SIZE_BYTES}B for \
+             FS_DAX",
+            path.display()
+        );
+    }
+
+    let feature_incompat = u32::from_le_bytes([
+        header[EROFS_FEATURE_INCOMPAT_OFFSET],
+        header[EROFS_FEATURE_INCOMPAT_OFFSET + 1],
+        header[EROFS_FEATURE_INCOMPAT_OFFSET + 2],
+        header[EROFS_FEATURE_INCOMPAT_OFFSET + 3],
+    ]);
+    if (feature_incompat & EROFS_FEATURE_INCOMPAT_CHUNKED_FILE) == 0 {
+        bail!(
+            "EROFS rootfs {} lacks EROFS_FEATURE_INCOMPAT_CHUNKED_FILE \
+             (feature_incompat=0x{feature_incompat:x})",
+            path.display()
+        );
+    }
+    if (feature_incompat & EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK) != 0 {
+        bail!(
+            "EROFS rootfs {} uses compression incompat flags (0x{feature_incompat:x}), \
+             incompatible with FS_DAX",
+            path.display()
+        );
+    }
+
+    Ok(size_bytes)
+}
+
+fn verify_kernel_config_for_erofs(assets_dir: &Path, config_name: &str) -> Result<()> {
+    let cfg_path = assets_dir.join(config_name);
+    if !cfg_path.exists() {
+        return Ok(());
+    }
+    let cfg = fs::read_to_string(&cfg_path)
+        .with_context(|| format!("failed to read kernel config {}", cfg_path.display()))?;
+    for required in ["CONFIG_EROFS_FS=y", "CONFIG_FS_DAX=y"] {
+        if !cfg.lines().any(|line| line.trim() == required) {
+            bail!(
+                "kernel config {} is missing {required}; rebuild vmlinux with EROFS DAX support",
+                cfg_path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Normalize kernel boot arguments for `fs`, ensuring `rootfstype=erofs` when booting EROFS and
+/// preserving existing `ext4` cmdlines verbatim when no conflicting `rootfstype=` token exists.
+#[must_use]
+pub fn ensure_kernel_cmdline_for_fs(cmdline: &str, fs: RootfsFs) -> String {
+    let desired_token = match fs {
+        RootfsFs::Ext4 => "rootfstype=ext4",
+        RootfsFs::Erofs => "rootfstype=erofs",
+    };
+
+    let mut tokens: Vec<&str> = cmdline.split_whitespace().collect();
+    let mut saw_rootfstype = false;
+    let mut changed = false;
+    for tok in &mut tokens {
+        if tok.starts_with("rootfstype=") {
+            saw_rootfstype = true;
+            if *tok != desired_token {
+                *tok = desired_token;
+                changed = true;
+            }
+        }
+    }
+
+    match fs {
+        RootfsFs::Ext4 => {
+            if changed {
+                tokens.join(" ")
+            } else {
+                cmdline.to_string()
+            }
+        }
+        RootfsFs::Erofs => {
+            if !saw_rootfstype {
+                tokens.push(desired_token);
+                changed = true;
+            }
+            if changed {
+                tokens.join(" ")
+            } else {
+                cmdline.to_string()
+            }
+        }
+    }
 }
 
 fn verify_single_file(
@@ -484,5 +1012,118 @@ mod tests {
             Some("bar")
         );
         assert_ne!(base_verified.manifest_digest, oci_verified.manifest_digest);
+    }
+
+    fn write_erofs_fixture(path: &Path, size_bytes: u64, blkszbits: u8, feature_incompat: u32) {
+        let mut buf = vec![0u8; usize::try_from(size_bytes).expect("fixture size fits usize")];
+        buf[EROFS_SUPER_OFFSET..EROFS_SUPER_OFFSET + 4].copy_from_slice(&EROFS_SUPER_MAGIC_LE);
+        buf[EROFS_BLKSZBITS_OFFSET] = blkszbits;
+        buf[EROFS_FEATURE_INCOMPAT_OFFSET..EROFS_FEATURE_INCOMPAT_OFFSET + 4]
+            .copy_from_slice(&feature_incompat.to_le_bytes());
+        fs::write(path, buf).expect("write erofs fixture");
+    }
+
+    #[test]
+    fn verify_assets_validates_dual_ext4_and_erofs_manifests_and_dax_superblock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = tmp.path().join("vmlinux");
+        let kconfig = tmp.path().join("vmlinux.config");
+        let ext4 = tmp.path().join("rootfs.ext4");
+        let erofs = tmp.path().join("rootfs.erofs");
+
+        fs::write(&kernel, b"fake-vmlinux-bytes").unwrap();
+        fs::write(&kconfig, "CONFIG_EROFS_FS=y\nCONFIG_FS_DAX=y\n").unwrap();
+        fs::write(&ext4, vec![0u8; 2 * 1024 * 1024]).unwrap();
+        write_erofs_fixture(
+            &erofs,
+            2 * 1024 * 1024,
+            12,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
+        );
+
+        let k_sha = compute_sha256_hex(&kernel).unwrap();
+        let cfg_sha = compute_sha256_hex(&kconfig).unwrap();
+        let ext4_sha = compute_sha256_hex(&ext4).unwrap();
+        let erofs_sha = compute_sha256_hex(&erofs).unwrap();
+
+        let manifest = serde_json::json!({
+            "asset_version": "dual-v1",
+            "kernel_cmdline": "console=ttyS0 root=/dev/pmem0 ro rootflags=dax",
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "kernel_config": { "filename": "vmlinux.config", "size_bytes": kconfig.metadata().unwrap().len(), "sha256": cfg_sha },
+                "rootfs": { "filename": "rootfs.ext4", "fs_type": "ext4", "size_bytes": 2 * 1024 * 1024, "sha256": ext4_sha },
+                "rootfs_erofs": { "filename": "rootfs.erofs", "fs_type": "erofs", "size_bytes": 2 * 1024 * 1024, "sha256": erofs_sha }
+            }
+        });
+        fs::write(tmp.path().join("manifest.json"), manifest.to_string()).unwrap();
+
+        let auto_v = verify_assets_with_fs(tmp.path(), RootfsFsMode::Auto).unwrap();
+        assert_eq!(auto_v.rootfs_path.file_name().unwrap(), "rootfs.ext4");
+        assert!(!auto_v.kernel_cmdline.contains("rootfstype=erofs"));
+
+        let erofs_v = verify_assets_with_fs(tmp.path(), RootfsFsMode::Erofs).unwrap();
+        assert_eq!(erofs_v.rootfs_path.file_name().unwrap(), "rootfs.erofs");
+        assert!(erofs_v.kernel_cmdline.contains("rootfstype=erofs"));
+        assert_ne!(auto_v.manifest_digest, erofs_v.manifest_digest);
+
+        // Corrupt EROFS superblock even while Auto selects ext4 -> doctor still catches it.
+        write_erofs_fixture(
+            &erofs,
+            2 * 1024 * 1024,
+            12,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE | 0x02,
+        );
+        let bad_sha = compute_sha256_hex(&erofs).unwrap();
+        let manifest_compressed = serde_json::json!({
+            "asset_version": "dual-v1",
+            "kernel_cmdline": "console=ttyS0 root=/dev/pmem0 ro rootflags=dax",
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "rootfs": { "filename": "rootfs.ext4", "fs_type": "ext4", "size_bytes": 2 * 1024 * 1024, "sha256": ext4_sha },
+                "rootfs_erofs": { "filename": "rootfs.erofs", "fs_type": "erofs", "size_bytes": 2 * 1024 * 1024, "sha256": bad_sha }
+            }
+        });
+        fs::write(
+            tmp.path().join("manifest.json"),
+            manifest_compressed.to_string(),
+        )
+        .unwrap();
+        let err = verify_assets_with_fs(tmp.path(), RootfsFsMode::Auto).unwrap_err();
+        assert!(err.to_string().contains("compression"), "err={err}");
+
+        // Reject missing CHUNKED_FILE flag.
+        write_erofs_fixture(&erofs, 2 * 1024 * 1024, 12, 0);
+        let err_chunk = validate_erofs_dax_superblock(&erofs).unwrap_err();
+        assert!(
+            err_chunk.to_string().contains("CHUNKED_FILE"),
+            "err={err_chunk}"
+        );
+
+        // Reject non-4KiB block size.
+        write_erofs_fixture(
+            &erofs,
+            2 * 1024 * 1024,
+            11,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
+        );
+        let err_blk = validate_erofs_dax_superblock(&erofs).unwrap_err();
+        assert!(err_blk.to_string().contains("2048B"), "err={err_blk}");
+    }
+
+    #[test]
+    fn ensure_kernel_cmdline_handles_rootfstype_transitions() {
+        assert_eq!(
+            ensure_kernel_cmdline_for_fs("console=ttyS0 root=/dev/pmem0 ro", RootfsFs::Ext4),
+            "console=ttyS0 root=/dev/pmem0 ro"
+        );
+        assert_eq!(
+            ensure_kernel_cmdline_for_fs("console=ttyS0 root=/dev/pmem0 ro", RootfsFs::Erofs),
+            "console=ttyS0 root=/dev/pmem0 ro rootfstype=erofs"
+        );
+        assert_eq!(
+            ensure_kernel_cmdline_for_fs("console=ttyS0 rootfstype=ext4 ro", RootfsFs::Erofs),
+            "console=ttyS0 rootfstype=erofs ro"
+        );
     }
 }

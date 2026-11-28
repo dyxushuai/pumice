@@ -19,9 +19,10 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::config::ensure_private_dir;
+use crate::doctor::{RootfsFs, detect_rootfs_superblock_fs, ensure_kernel_cmdline_for_fs};
 pub use crate::vmm_http::{VmmApiClient, http_request_uds};
 
 /// Relative API socket filename inside each VMM's working directory.
@@ -354,6 +355,8 @@ impl VmmProcess {
 
     /// Configure a fresh Firecracker VMM for cold boot and issue `InstanceStart`.
     pub async fn configure_and_start_cold(&self, cfg: &ColdBootConfig) -> Result<()> {
+        let boot_args = resolve_cold_boot_args(&cfg.rootfs_path, &cfg.kernel_cmdline);
+
         self.api_request(
             "PUT",
             "/machine-config",
@@ -371,7 +374,7 @@ impl VmmProcess {
             "/boot-source",
             &json!({
                 "kernel_image_path": cfg.kernel_path,
-                "boot_args": cfg.kernel_cmdline,
+                "boot_args": boot_args,
             }),
         )
         .await
@@ -583,11 +586,61 @@ impl Drop for VmmProcess {
     }
 }
 
+/// Resolve effective kernel boot arguments for `rootfs_path`, ensuring `rootfstype=erofs` when
+/// booting an EROFS superblock even if the caller omitted it from `kernel_cmdline`.
+#[must_use]
+pub fn resolve_cold_boot_args(rootfs_path: &Path, kernel_cmdline: &str) -> String {
+    match detect_rootfs_superblock_fs(rootfs_path) {
+        Ok(Some(RootfsFs::Erofs)) => ensure_kernel_cmdline_for_fs(kernel_cmdline, RootfsFs::Erofs),
+        Ok(Some(RootfsFs::Ext4)) => ensure_kernel_cmdline_for_fs(kernel_cmdline, RootfsFs::Ext4),
+        _ if rootfs_path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("erofs")) =>
+        {
+            ensure_kernel_cmdline_for_fs(kernel_cmdline, RootfsFs::Erofs)
+        }
+        _ => kernel_cmdline.to_string(),
+    }
+}
+
+/// Pure helper selecting non-LP-E P-core (or non-LP-E fallback) CPU IDs from `(cpu_id, max_khz)`
+/// pairs. Returns `None` on homogeneous CPUs (`min_khz >= 95% * max_khz`) or when fewer than 4
+/// performance cores remain.
+#[must_use]
+pub fn select_non_lpe_cpus(freqs: &[(usize, u64)]) -> Option<Vec<usize>> {
+    let max_khz = freqs.iter().map(|&(_, f)| f).max()?;
+    let min_khz = freqs.iter().map(|&(_, f)| f).min()?;
+    if max_khz == 0 || min_khz.saturating_mul(100) >= max_khz.saturating_mul(95) {
+        return None;
+    }
+
+    let p_threshold = max_khz.saturating_mul(95) / 100;
+    let p_cpus: Vec<usize> = freqs
+        .iter()
+        .filter_map(|&(cpu, f)| (f >= p_threshold).then_some(cpu))
+        .collect();
+    if p_cpus.len() >= 4 {
+        return Some(p_cpus);
+    }
+
+    let lpe_threshold = max_khz.saturating_mul(60) / 100;
+    let non_lpe: Vec<usize> = freqs
+        .iter()
+        .filter_map(|&(cpu, f)| (f >= lpe_threshold).then_some(cpu))
+        .collect();
+    if non_lpe.len() < 4 || non_lpe.len() == freqs.len() {
+        return None;
+    }
+    Some(non_lpe)
+}
+
 /// On hybrid x86 CPUs (e.g. Intel P-cores + E-cores + no-L3-cache LP-E island cores), returns a
 /// `cpu_set_t` that excludes low-power island cores (`cpuinfo_max_freq < 60%` of host peak) while
 /// strictly intersecting with the daemon's current affinity mask. Returns `None` on homogeneous
 /// hosts, when cpufreq sysfs is absent, or when fewer than 4 high-performance cores are available.
-fn compute_non_lpe_cpu_mask() -> Option<libc::cpu_set_t> {
+#[must_use]
+pub fn compute_non_lpe_cpu_mask() -> Option<libc::cpu_set_t> {
     static CACHED: std::sync::OnceLock<Option<libc::cpu_set_t>> = std::sync::OnceLock::new();
     *CACHED.get_or_init(|| {
         // SAFETY: zero-initializing POD `libc::cpu_set_t`.
@@ -614,34 +667,7 @@ fn compute_non_lpe_cpu_mask() -> Option<libc::cpu_set_t> {
                 freqs.push((cpu, khz));
             }
         }
-        let max_khz = freqs.iter().map(|&(_, f)| f).max()?;
-        let min_khz = freqs.iter().map(|&(_, f)| f).min()?;
-        // Homogeneous host: leave OS scheduler affinity untouched.
-        if min_khz * 100 >= max_khz * 95 {
-            return None;
-        }
-
-        // On hybrid x86 CPUs (e.g. Intel P-cores + E-cores + LP-E island cores), prefer full
-        // performance cores (`>= 95%` of host peak frequency) when at least 4 P-cores exist in the
-        // current affinity mask; otherwise exclude only low-power island cores (`< 60%`).
-        let p_threshold = (max_khz * 95) / 100;
-        let p_cpus: Vec<usize> = freqs
-            .iter()
-            .filter_map(|&(cpu, f)| (f >= p_threshold).then_some(cpu))
-            .collect();
-        let fast_cpus = if p_cpus.len() >= 4 {
-            p_cpus
-        } else {
-            let lpe_threshold = (max_khz * 60) / 100;
-            let non_lpe: Vec<usize> = freqs
-                .iter()
-                .filter_map(|&(cpu, f)| (f >= lpe_threshold).then_some(cpu))
-                .collect();
-            if non_lpe.len() < 4 || non_lpe.len() == freqs.len() {
-                return None;
-            }
-            non_lpe
-        };
+        let fast_cpus = select_non_lpe_cpus(&freqs)?;
 
         // SAFETY: zero-initializing POD `libc::cpu_set_t`.
         let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
@@ -651,6 +677,31 @@ fn compute_non_lpe_cpu_mask() -> Option<libc::cpu_set_t> {
         }
         Some(mask)
     })
+}
+
+/// Pin the current thread (and, when invoked in `main()` before spawning the Tokio runtime, all
+/// future daemon worker threads) to the hybrid non-LP-E P-core affinity mask. Returns the pinned
+/// CPU indices on hybrid hosts, or `None` on homogeneous/restricted hosts.
+#[must_use]
+pub fn pin_process_to_perf_cores() -> Option<Vec<usize>> {
+    let mask = compute_non_lpe_cpu_mask()?;
+    // SAFETY: `mask` is a valid `libc::cpu_set_t` computed from the current affinity mask.
+    let rc = unsafe { libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mask) };
+    if rc != 0 {
+        warn!(
+            error = %std::io::Error::last_os_error(),
+            "failed to pin pumiced process to performance CPU cores; leaving scheduler affinity unchanged"
+        );
+        return None;
+    }
+    let mut pinned = Vec::new();
+    for cpu in 0..libc::CPU_SETSIZE as usize {
+        // SAFETY: `cpu` is strictly `< CPU_SETSIZE`.
+        if unsafe { libc::CPU_ISSET(cpu, &mask) } {
+            pinned.push(cpu);
+        }
+    }
+    Some(pinned)
 }
 
 async fn pump_serial_stream<R: AsyncRead + Unpin>(
@@ -715,5 +766,61 @@ mod tests {
         assert_eq!(ev.signal, Some(libc::SIGKILL));
         assert!(ev.serial_log_tail.contains("guest-boot-line-1"));
         assert!(ev.serial_log_tail.contains("panic-detail"));
+    }
+
+    #[test]
+    fn select_non_lpe_cpus_handles_homogeneous_and_hybrid_topologies() {
+        let homogeneous = vec![
+            (0, 4_500_000),
+            (1, 4_500_000),
+            (2, 4_400_000),
+            (3, 4_500_000),
+        ];
+        assert_eq!(select_non_lpe_cpus(&homogeneous), None);
+
+        // Meteor/Arrow Lake style P + E + LP-E topology: prefers >=4 P-cores.
+        let hybrid_p_e_lpe = vec![
+            (0, 5_100_000),
+            (1, 5_100_000),
+            (2, 5_100_000),
+            (3, 5_100_000),
+            (4, 3_800_000),
+            (5, 3_800_000),
+            (6, 2_100_000),
+            (7, 2_100_000),
+        ];
+        assert_eq!(select_non_lpe_cpus(&hybrid_p_e_lpe), Some(vec![0, 1, 2, 3]));
+
+        // Restricted cgroup with only 2 P-cores + 2 E-cores + 2 LP-E cores: excludes LP-E cores.
+        let fewer_p = vec![
+            (0, 5_100_000),
+            (1, 5_100_000),
+            (2, 3_800_000),
+            (3, 3_800_000),
+            (4, 2_100_000),
+            (5, 2_100_000),
+        ];
+        assert_eq!(select_non_lpe_cpus(&fewer_p), Some(vec![0, 1, 2, 3]));
+    }
+
+    #[test]
+    fn resolve_cold_boot_args_adds_rootfstype_for_erofs_superblock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let erofs = tmp.path().join("rootfs.erofs");
+        let mut buf = vec![0u8; 4096];
+        buf[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        fs::write(&erofs, buf).unwrap();
+
+        assert_eq!(
+            resolve_cold_boot_args(&erofs, "console=ttyS0 root=/dev/pmem0 ro rootflags=dax"),
+            "console=ttyS0 root=/dev/pmem0 ro rootflags=dax rootfstype=erofs"
+        );
+        assert_eq!(
+            resolve_cold_boot_args(
+                Path::new("/nonexistent/rootfs.ext4"),
+                "console=ttyS0 root=/dev/pmem0 ro"
+            ),
+            "console=ttyS0 root=/dev/pmem0 ro"
+        );
     }
 }

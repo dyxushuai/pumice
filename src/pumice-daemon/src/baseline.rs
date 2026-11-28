@@ -108,11 +108,13 @@ pub enum CheckpointError {
     #[error("checkpoint '{id}' is still referenced by {ref_count} live sandbox(es)")]
     InUse { id: String, ref_count: u32 },
     #[error(
-        "checkpoint '{id}' has {child_count} child checkpoint(s) (remove children first or pass recursive=true)"
+        "checkpoint '{id}' has {child_count} child checkpoint(s) (remove children first or pass \
+         recursive=true)"
     )]
     HasChildren { id: String, child_count: u32 },
     #[error(
-        "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) referencing descendant checkpoint(s)"
+        "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) referencing descendant \
+         checkpoint(s)"
     )]
     SubtreeInUse {
         id: String,
@@ -561,8 +563,8 @@ impl CheckpointStore {
     /// - Removal ALWAYS fails if the target or any node in a recursive subtree has live sandboxes
     ///   (`ref_count > 0`), even when `opts.force == true`.
     /// - Non-recursive removal ALWAYS fails if `child_count > 0`, even when `opts.force == true`.
-    /// - Removing an active default baseline `C0` (directly or inside a recursive subtree)
-    ///   requires `opts.force == true`.
+    /// - Removing an active default baseline `C0` (directly or inside a recursive subtree) requires
+    ///   `opts.force == true`.
     pub fn remove_with_options(
         &self,
         checkpoint_id: &str,
@@ -992,7 +994,8 @@ mod tests {
         let _ = store.insert(make_rec("cp-self", "cp-self")).unwrap_err();
         assert!(!root.join("cp-self").exists());
 
-        // Invalid / path-traversal IDs must be rejected by both `prepare_checkpoint_paths` and `insert`.
+        // Invalid / path-traversal IDs must be rejected by both `prepare_checkpoint_paths` and
+        // `insert`.
         for bad_id in ["", ".", "..", "../escape", "a/b", "a\\b"] {
             let _ = store.prepare_checkpoint_paths(bad_id).unwrap_err();
             let _ = store.insert(make_rec(bad_id, "")).unwrap_err();
@@ -1140,5 +1143,90 @@ mod tests {
         assert_eq!(root.descendant_ref_count, 0);
         store.remove("cp-root", false).unwrap();
         assert!(store.list(&HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn baseline_store_separates_ext4_and_erofs_c0_keys_across_reopen() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::open(tmp.path().join("checkpoints")).unwrap();
+
+        let ext4_digest = "a".repeat(64);
+        let erofs_digest = "b".repeat(64);
+
+        let (ext4_snap, ext4_mem) = store.prepare_checkpoint_paths("ckpt-ext4-c0").unwrap();
+        fs::write(&ext4_snap, b"snap-ext4").unwrap();
+        fs::write(&ext4_mem, b"mem-ext4").unwrap();
+        store
+            .insert(CheckpointRecord {
+                id: "ckpt-ext4-c0".to_string(),
+                name: "ext4-c0".to_string(),
+                source_sandbox_id: "sb-ext4".to_string(),
+                parent_checkpoint_id: String::new(),
+                depth: 0,
+                vcpu_count: 1,
+                mem_size_mib: 256,
+                memory_file_bytes: 8,
+                created_at_unix_ms: now_unix_ms(),
+                labels: HashMap::new(),
+                asset_version: "dual-v1".to_string(),
+                manifest_digest: ext4_digest.clone(),
+                epoch_id: 1,
+                default_env: HashMap::new(),
+                default_cwd: String::new(),
+                is_default_baseline: true,
+                snapshot_path: ext4_snap,
+                mem_file_path: ext4_mem,
+                ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
+            })
+            .unwrap();
+
+        let (erofs_snap, erofs_mem) = store.prepare_checkpoint_paths("ckpt-erofs-c0").unwrap();
+        fs::write(&erofs_snap, b"snap-erofs").unwrap();
+        fs::write(&erofs_mem, b"mem-erofs").unwrap();
+        store
+            .insert(CheckpointRecord {
+                id: "ckpt-erofs-c0".to_string(),
+                name: "erofs-c0".to_string(),
+                source_sandbox_id: "sb-erofs".to_string(),
+                parent_checkpoint_id: String::new(),
+                depth: 0,
+                vcpu_count: 1,
+                mem_size_mib: 256,
+                memory_file_bytes: 9,
+                created_at_unix_ms: now_unix_ms(),
+                labels: HashMap::new(),
+                asset_version: "dual-v1".to_string(),
+                manifest_digest: erofs_digest.clone(),
+                epoch_id: 1,
+                default_env: HashMap::new(),
+                default_cwd: String::new(),
+                is_default_baseline: true,
+                snapshot_path: erofs_snap,
+                mem_file_path: erofs_mem,
+                ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
+            })
+            .unwrap();
+
+        let reopened = CheckpointStore::open(tmp.path().join("checkpoints")).unwrap();
+        let ext4_hit = reopened
+            .get_baseline(&BaselineKey {
+                manifest_digest: ext4_digest,
+                vcpu_count: 1,
+                mem_size_mib: 256,
+            })
+            .expect("ext4 C0 baseline hit");
+        let erofs_hit = reopened
+            .get_baseline(&BaselineKey {
+                manifest_digest: erofs_digest,
+                vcpu_count: 1,
+                mem_size_mib: 256,
+            })
+            .expect("erofs C0 baseline hit");
+        assert_eq!(ext4_hit.id, "ckpt-ext4-c0");
+        assert_eq!(erofs_hit.id, "ckpt-erofs-c0");
     }
 }

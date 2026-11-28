@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+use crate::doctor::RootfsFsMode;
 use crate::proxy_manager::DEFAULT_PROXY_BIND_ADDR;
 
 /// Default daemon Unix domain socket filename.
@@ -72,7 +73,8 @@ pub struct CliArgs {
     )]
     pub default_command_timeout_ms: u64,
 
-    /// If enabled, `CreateSandbox` forks from the warm `C0` baseline by default unless cold is requested.
+    /// If enabled, `CreateSandbox` forks from the warm `C0` baseline by default unless cold is
+    /// requested.
     #[arg(long, env = "PUMICE_WARM_CREATE", default_value_t = false)]
     pub warm_create: bool,
 
@@ -91,6 +93,15 @@ pub struct CliArgs {
     /// Optional host IP/hostname advertised in guest `HTTP_PROXY`/`HTTPS_PROXY` URLs.
     #[arg(long, env = "PUMICE_PROXY_ADVERTISE_HOST")]
     pub proxy_advertise_host: Option<String>,
+
+    /// Rootfs filesystem selection (`auto`, `ext4`, or `erofs`).
+    #[arg(
+        long,
+        env = "PUMICE_ROOTFS_FS",
+        value_enum,
+        default_value_t = RootfsFsMode::Auto
+    )]
+    pub rootfs_fs: RootfsFsMode,
 }
 
 /// Resolved runtime configuration for `pumiced`.
@@ -109,6 +120,7 @@ pub struct DaemonConfig {
     pub kvm_path: PathBuf,
     pub proxy_bind_addr: SocketAddr,
     pub proxy_advertise_host: Option<String>,
+    pub rootfs_fs: RootfsFsMode,
 }
 
 impl DaemonConfig {
@@ -133,6 +145,7 @@ impl DaemonConfig {
             kvm_path: args.kvm_path,
             proxy_bind_addr: args.proxy_bind_addr,
             proxy_advertise_host: args.proxy_advertise_host,
+            rootfs_fs: args.rootfs_fs,
         }
     }
 
@@ -148,7 +161,8 @@ impl DaemonConfig {
         self.state_dir.join("checkpoints")
     }
 
-    /// Directory under `state_dir` holding the host-side content-addressed workspace store (`pumice-cas`).
+    /// Directory under `state_dir` holding the host-side content-addressed workspace store
+    /// (`pumice-cas`).
     #[must_use]
     pub fn workspaces_dir(&self) -> PathBuf {
         self.state_dir.join("workspaces")
@@ -434,7 +448,8 @@ impl Drop for InstanceLock {
         let _ = fs::remove_file(&self.pid_path);
         // Explicitly unlock the open file description so the lock is released immediately even
         // if another thread is momentarily mid-fork before exec closes the O_CLOEXEC fd.
-        // SAFETY: `self._file.as_raw_fd()` is a valid open file descriptor until `self._file` drops.
+        // SAFETY: `self._file.as_raw_fd()` is a valid open file descriptor until `self._file`
+        // drops.
         let _ = unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
     }
 }

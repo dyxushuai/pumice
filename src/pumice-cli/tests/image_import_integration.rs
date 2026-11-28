@@ -395,4 +395,107 @@ mod tests {
                 .is_multiple_of(2 * 1024 * 1024)
         );
     }
+
+    #[test]
+    fn imports_oci_image_as_2mib_aligned_dax_erofs_when_tooling_available() {
+        let has_host_mkfs = Command::new("mkfs.erofs")
+            .arg("--help")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let has_docker = Command::new("docker")
+            .arg("info")
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if !has_host_mkfs && !has_docker {
+            eprintln!(
+                "skipping EROFS OCI import test: neither mkfs.erofs nor docker daemon available"
+            );
+            return;
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        let fake_agent = tmp.path().join("pumice-agent");
+        let fake_kernel = tmp.path().join("vmlinux");
+        let docker_tgz = tmp.path().join("demo-erofs.tar.gz");
+
+        fs::write(&fake_agent, b"\x7fELF-fake-static-pumice-agent").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&fake_kernel, b"fake-vmlinux-kernel-image").unwrap();
+        build_docker_save_tgz(&docker_tgz);
+
+        let pumice_bin = env!("CARGO_BIN_EXE_pumice");
+        let import_out = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "import",
+                docker_tgz.to_str().unwrap(),
+                "--name",
+                "demo-erofs",
+                "--fs",
+                "erofs",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+                "--agent-bin",
+                fake_agent.to_str().unwrap(),
+                "--kernel",
+                fake_kernel.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run pumice image import --fs erofs");
+        assert!(
+            import_out.status.success(),
+            "erofs import failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&import_out.stdout),
+            String::from_utf8_lossy(&import_out.stderr)
+        );
+
+        let summary: Value = serde_json::from_slice(&import_out.stdout).unwrap();
+        assert_eq!(summary["name"], "demo-erofs");
+        assert_eq!(summary["rootfs_fs"], "erofs");
+        assert!(
+            summary["rootfs_size_bytes"]
+                .as_u64()
+                .unwrap()
+                .is_multiple_of(2 * 1024 * 1024)
+        );
+
+        let image_dir = images_dir.join("demo-erofs");
+        let erofs_img = image_dir.join("rootfs.erofs");
+        assert!(erofs_img.is_file());
+        assert!(!image_dir.join("rootfs.ext4").exists());
+
+        pumice_cli::image_build::validate_erofs_dax_superblock(&erofs_img)
+            .expect("imported rootfs.erofs must pass DAX superblock validation");
+
+        let verified = pumice_daemon::doctor::verify_assets_with_fs(
+            &image_dir,
+            pumice_daemon::doctor::RootfsFsMode::Auto,
+        )
+        .expect("daemon doctor verify_assets_with_fs must accept imported EROFS image");
+        assert_eq!(verified.rootfs_path.file_name().unwrap(), "rootfs.erofs");
+        assert!(verified.kernel_cmdline.contains("rootfstype=erofs"));
+
+        let inspect_out = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "inspect",
+                "demo-erofs",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(inspect_out.status.success());
+        let inspected: Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+        assert_eq!(inspected["rootfs_fs"], "erofs");
+        assert!(
+            inspected["kernel_cmdline"]
+                .as_str()
+                .unwrap()
+                .contains("rootfstype=erofs")
+        );
+    }
 }
