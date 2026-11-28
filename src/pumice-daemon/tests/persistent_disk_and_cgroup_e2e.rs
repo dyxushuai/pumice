@@ -510,14 +510,16 @@ mod tests {
             .await
             .unwrap();
 
-        // Fork from the clean disk checkpoint to confirm the checkpoint is usable with the disk.
+        // Fork from the clean disk checkpoint to a space-containing mount path, verify `cwd`
+        // holders also block strict checkpointing (verifying `/proc/mounts` `\040` escaping),
+        // then kill the holder and verify clean checkpointing succeeds.
         let sb_fork = client
             .fork_sandbox(ForkSandboxRequest {
                 checkpoint_id: cp_clean.id,
                 name: "cp-disk-fork".into(),
                 disk: Some(PersistentDiskConfig {
                     disk_id: "cp-hardening-disk".into(),
-                    mount_path: "/data".into(),
+                    mount_path: "/data dir".into(),
                     read_only: false,
                 }),
                 ..Default::default()
@@ -531,13 +533,75 @@ mod tests {
             &mut client,
             RunCommandRequest {
                 sandbox_id: sb_fork.id.clone(),
-                argv: vec!["/bin/cat".into(), "/data/baseline.txt".into()],
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "(cd \"/data dir\" && sleep 60) </dev/null >/dev/null 2>&1 & \
+                     echo $! > /tmp/cwd_holder.pid && sleep 0.1 && cat \"/data dir/baseline.txt\""
+                        .into(),
+                ],
                 ..Default::default()
             },
         )
         .await;
         assert_eq!(fk_code, 0, "out={fk_out} err={fk_err}");
         assert_eq!(fk_out.trim(), "baseline-v1");
+
+        let cwd_strict_err = client
+            .create_checkpoint(CreateCheckpointRequest {
+                sandbox_id: sb_fork.id.clone(),
+                name: "cp-cwd-blocked".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(cwd_strict_err.code(), Code::FailedPrecondition);
+        assert!(
+            cwd_strict_err.message().contains("cwd=/data dir")
+                || cwd_strict_err.message().contains("busy"),
+            "unexpected strict cwd checkpoint error: {}",
+            cwd_strict_err.message()
+        );
+
+        let (_kc_out, kc_err, kc_code) = run_command_collect(
+            &mut client,
+            RunCommandRequest {
+                sandbox_id: sb_fork.id.clone(),
+                argv: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "kill \"$(cat /tmp/cwd_holder.pid)\" 2>/dev/null || true; sleep 0.1".into(),
+                ],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(kc_code, 0, "err={kc_err}");
+
+        let cp_space_clean = client
+            .create_checkpoint(CreateCheckpointRequest {
+                sandbox_id: sb_fork.id.clone(),
+                name: "cp-space-clean".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .checkpoint
+            .unwrap();
+        assert_eq!(cp_space_clean.name, "cp-space-clean");
+
+        let (remount_out, remount_err, remount_code) = run_command_collect(
+            &mut client,
+            RunCommandRequest {
+                sandbox_id: sb_fork.id.clone(),
+                argv: vec!["/bin/cat".into(), "/data dir/baseline.txt".into()],
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(remount_code, 0, "out={remount_out} err={remount_err}");
+        assert_eq!(remount_out.trim(), "baseline-v1");
 
         client
             .remove_sandbox(RemoveSandboxRequest {
@@ -573,9 +637,9 @@ mod tests {
         let spawned = DaemonServer::spawn_with_manager(mgr.config(), Arc::clone(&mgr)).unwrap();
         let mut client = SandboxServiceClient::new(connect_channel(&sock).await);
 
-        let sb = client
+        let sb1 = client
             .create_sandbox(CreateSandboxRequest {
-                name: "cgroup-degrade-check".into(),
+                name: "cgroup-check-1".into(),
                 vcpu_count: 1,
                 mem_size_mib: 256,
                 ..Default::default()
@@ -589,7 +653,7 @@ mod tests {
         let (out, err, code) = run_command_collect(
             &mut client,
             RunCommandRequest {
-                sandbox_id: sb.id.clone(),
+                sandbox_id: sb1.id.clone(),
                 argv: vec!["/bin/echo".into(), "cgroup-ok".into()],
                 ..Default::default()
             },
@@ -598,13 +662,109 @@ mod tests {
         assert_eq!(code, 0, "out={out} err={err}");
         assert_eq!(out.trim(), "cgroup-ok");
 
-        client
-            .remove_sandbox(RemoveSandboxRequest {
-                sandbox_id: sb.id,
-                force: false,
-            })
-            .await
-            .unwrap();
+        if host.cgroup.state == CgroupDelegationState::Writable {
+            let root = host
+                .cgroup
+                .delegation_root
+                .as_ref()
+                .expect("Writable cgroup must expose delegation_root");
+            let cg_dir_1 = root.join(format!("pumice-{}", sb1.id));
+            if !cg_dir_1.is_dir() {
+                let entries: Vec<_> = fs::read_dir(root)
+                    .map(|rd| rd.filter_map(Result::ok).map(|e| e.file_name()).collect())
+                    .unwrap_or_default();
+                let procs = fs::read_to_string(root.join("cgroup.procs")).unwrap_or_default();
+                let subtree =
+                    fs::read_to_string(root.join("cgroup.subtree_control")).unwrap_or_default();
+                let self_cg = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+                let diag_now = check_cgroup_v2_support();
+                panic!(
+                    "expected per-sandbox cgroup directory {}; entries={entries:?}, procs={procs:?}, subtree={subtree:?}, self_cg={self_cg:?}, diag_now={diag_now:?}",
+                    cg_dir_1.display()
+                );
+            }
+            assert_eq!(
+                fs::read_to_string(cg_dir_1.join("cpu.max")).unwrap(),
+                "100000 100000\n"
+            );
+            // 256 MiB guest + 128 MiB base + 32 MiB (1/8) = 416 MiB
+            assert_eq!(
+                fs::read_to_string(cg_dir_1.join("memory.max")).unwrap(),
+                format!("{}\n", 416_u64 * 1024 * 1024)
+            );
+            let procs_1 = fs::read_to_string(cg_dir_1.join("cgroup.procs")).unwrap();
+            assert!(
+                !procs_1.trim().is_empty(),
+                "expected VMM PID enrolled in {}",
+                cg_dir_1.display()
+            );
+
+            // Second sandbox must sit directly under the same delegation root (no `pumice-daemon` nesting).
+            let sb2 = client
+                .create_sandbox(CreateSandboxRequest {
+                    name: "cgroup-check-2".into(),
+                    vcpu_count: 2,
+                    mem_size_mib: 256,
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .sandbox
+                .unwrap();
+            let cg_dir_2 = root.join(format!("pumice-{}", sb2.id));
+            assert!(
+                cg_dir_2.is_dir(),
+                "expected sibling cgroup directory {}",
+                cg_dir_2.display()
+            );
+            assert_eq!(
+                fs::read_to_string(cg_dir_2.join("cpu.max")).unwrap(),
+                "200000 100000\n"
+            );
+            assert_eq!(
+                mgr.host_status().cgroup.state,
+                CgroupDelegationState::Writable
+            );
+
+            client
+                .remove_sandbox(RemoveSandboxRequest {
+                    sandbox_id: sb2.id,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !cg_dir_2.exists(),
+                "cgroup dir {} must be removed on RemoveSandbox",
+                cg_dir_2.display()
+            );
+            client
+                .remove_sandbox(RemoveSandboxRequest {
+                    sandbox_id: sb1.id,
+                    force: false,
+                })
+                .await
+                .unwrap();
+            assert!(
+                !cg_dir_1.exists(),
+                "cgroup dir {} must be removed on RemoveSandbox",
+                cg_dir_1.display()
+            );
+        } else {
+            assert!(
+                host.cgroup.reason.is_some(),
+                "degraded/unavailable cgroup state should report a structured reason"
+            );
+            client
+                .remove_sandbox(RemoveSandboxRequest {
+                    sandbox_id: sb1.id,
+                    force: false,
+                })
+                .await
+                .unwrap();
+        }
+
         let _ = spawned.shutdown_tx.send(());
         let _ = spawned.task.await;
     }

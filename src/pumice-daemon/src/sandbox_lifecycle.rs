@@ -973,8 +973,10 @@ async fn sync_and_unmount_disk_for_checkpoint(
     console: &ConsoleClient,
     mount_path: &str,
 ) -> Result<(i32, String, String), SandboxError> {
+    let escaped_mount_path = escape_proc_mounts_path(mount_path);
     let script = r#"
 mount_path="$1"
+escaped_mount_path="$2"
 sync
 if err_out=$(umount -- "$mount_path" 2>&1); then
     sync
@@ -983,7 +985,7 @@ if err_out=$(umount -- "$mount_path" 2>&1); then
 fi
 found=0
 while IFS=' ' read -r _dev mp _rest; do
-    if [ "$mp" = "$mount_path" ]; then
+    if [ "$mp" = "$escaped_mount_path" ] || [ "$mp" = "$mount_path" ]; then
         found=1
         break
     fi
@@ -1019,7 +1021,8 @@ for p in /proc/[0-9]*; do
         esac
     done
 done
-echo "PUMICE_UMOUNT_BUSY|err=$err_out|holders=$holders" >&2
+err_flat=$(printf '%s' "$err_out" | tr '\n' ' ')
+echo "PUMICE_UMOUNT_BUSY|err=$err_flat|holders=$holders" >&2
 exit 16
 "#;
     run_internal_guest_exec(
@@ -1030,8 +1033,24 @@ exit 16
             script.to_string(),
             "pumice-checkpoint-umount".to_string(),
             mount_path.to_string(),
+            escaped_mount_path,
         ],
         CHECKPOINT_DISK_UMOUNT_TIMEOUT,
     )
     .await
+}
+
+/// Escape characters mangled by Linux `seq_escape` (`fs/proc_namespace.c`) in `/proc/mounts`.
+fn escape_proc_mounts_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    for ch in path.chars() {
+        match ch {
+            ' ' => out.push_str(r"\040"),
+            '\t' => out.push_str(r"\011"),
+            '\n' => out.push_str(r"\012"),
+            '\\' => out.push_str(r"\134"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }

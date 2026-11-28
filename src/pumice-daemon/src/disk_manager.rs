@@ -64,6 +64,10 @@ impl DiskCheckpointMode {
             _ => None,
         }
     }
+
+    fn from_env_value(raw: Option<&str>) -> Self {
+        raw.and_then(Self::parse_str).unwrap_or(Self::Strict)
+    }
 }
 
 /// Outcome of preparing an attached persistent disk for `CreateCheckpoint`.
@@ -193,10 +197,9 @@ impl DiskManager {
         let store = DiskStore::open(root)?;
         let meta_dir = store.root().join(META_DIR);
         ensure_private_dir(&meta_dir)?;
-        let default_mode = env::var(ENV_STRICT_DISK_CHECKPOINT)
-            .ok()
-            .and_then(|raw| DiskCheckpointMode::parse_str(&raw))
-            .unwrap_or(DiskCheckpointMode::Strict);
+        let default_mode = DiskCheckpointMode::from_env_value(
+            env::var(ENV_STRICT_DISK_CHECKPOINT).ok().as_deref(),
+        );
         Ok(Self {
             store: Arc::new(store),
             meta_dir,
@@ -1355,5 +1358,58 @@ mod tests {
 
         mgr.set_checkpoint_mode(DiskCheckpointMode::BestEffort);
         assert_eq!(mgr.checkpoint_mode(), DiskCheckpointMode::BestEffort);
+
+        // Env parsing covers strict, best-effort, case/whitespace variants, and invalid fallback.
+        for val in [
+            "0",
+            "false",
+            "no",
+            "off",
+            "best_effort",
+            "best-effort",
+            " FALSE ",
+        ] {
+            assert_eq!(
+                DiskCheckpointMode::from_env_value(Some(val)),
+                DiskCheckpointMode::BestEffort,
+                "env value {val:?}"
+            );
+        }
+        for val in [
+            "1", "true", "yes", "on", "strict", " STRICT ", "", "unknown",
+        ] {
+            assert_eq!(
+                DiskCheckpointMode::from_env_value(Some(val)),
+                DiskCheckpointMode::Strict,
+                "env value {val:?}"
+            );
+        }
+        assert_eq!(
+            DiskCheckpointMode::from_env_value(None),
+            DiskCheckpointMode::Strict
+        );
+
+        // Transport/timeout error during guest sync/unmount is rejected in Strict and skipped in BestEffort.
+        assert!(matches!(
+            mgr.evaluate_checkpoint_unmount(
+                DiskCheckpointMode::Strict,
+                "sb-1",
+                "d-1",
+                "/data",
+                Err(SandboxError::DeadlineExceeded("timed out".into())),
+            ),
+            Err(SandboxError::FailedPrecondition(_))
+        ));
+        assert_eq!(
+            mgr.evaluate_checkpoint_unmount(
+                DiskCheckpointMode::BestEffort,
+                "sb-1",
+                "d-1",
+                "/data",
+                Err(SandboxError::DeadlineExceeded("timed out".into())),
+            )
+            .unwrap(),
+            CheckpointDiskUnmount::SkippedBusy
+        );
     }
 }

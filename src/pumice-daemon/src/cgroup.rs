@@ -8,6 +8,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -35,6 +36,11 @@ const LABEL_IO_WBPS: &str = "pumice.cgroup.io.wbps";
 const LABEL_IO_RIOPS: &str = "pumice.cgroup.io.riops";
 const LABEL_IO_WIOPS: &str = "pumice.cgroup.io.wiops";
 const LABEL_MEM_OVERHEAD_MIB: &str = "pumice.cgroup.memory_overhead_mib";
+const DAEMON_LEAF_CGROUP: &str = "pumice-daemon";
+const SYS_DEV_BLOCK_DIR: &str = "/sys/dev/block";
+
+/// Serializes one-time `cgroup.subtree_control` + daemon leaf migration across concurrent sandboxes.
+static CGROUP_SUBTREE_LOCK: Mutex<()> = Mutex::new(());
 
 /// Delegation state reported by [`CgroupGovernor::probe_diagnostics`] and `doctor`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -413,7 +419,11 @@ impl CgroupGovernor {
         let procs = read_procs(&candidate_root.join("cgroup.procs")).unwrap_or_default();
         let self_pid = std::process::id();
         let can_enable_subtree = subtree_writable
-            && (procs.is_empty() || (candidate_root != self.cgroup_mount && procs == [self_pid]));
+            && (candidate_root == self.cgroup_mount
+                || procs.is_empty()
+                || procs
+                    .iter()
+                    .all(|&p| p == self_pid || is_direct_child_of(p, self_pid)));
 
         let cpu_enforced = has_cpu_sub || (has_cpu_avail && can_enable_subtree);
         let memory_enforced = has_mem_sub || (has_mem_avail && can_enable_subtree);
@@ -525,6 +535,7 @@ impl CgroupGovernor {
             want_controllers.push("io");
         }
 
+        let _subtree_guard = CGROUP_SUBTREE_LOCK.lock().ok();
         let mut subtree = read_controller_list(&delegation_root.join("cgroup.subtree_control"))
             .unwrap_or_default();
         let missing: Vec<&str> = want_controllers
@@ -535,48 +546,61 @@ impl CgroupGovernor {
 
         if !missing.is_empty() {
             let subtree_path = delegation_root.join("cgroup.subtree_control");
-            let mut need_self_migrate = false;
-            for ctrl in &missing {
-                match write_cgroup_file(&subtree_path, &format!("+{ctrl}\n")) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
-                        need_self_migrate = true;
-                        break;
-                    }
-                    Err(err) => {
-                        report.warnings.push(format!(
-                            "failed to enable `+{ctrl}` in {}: {err}",
-                            subtree_path.display()
-                        ));
+            let self_pid = std::process::id();
+
+            // In cgroup v2, non-root cgroups cannot mix internal processes and enabled domain
+            // controllers (`EBUSY`), and enabling a threaded controller like `+cpu` alone before
+            // moving processes converts the cgroup to `domain threaded` (making child cgroups
+            // `domain invalid`). Migrate our processes to `pumice-daemon` FIRST while the parent
+            // is still a clean `domain` cgroup.
+            let mut ready_for_subtree = delegation_root == self.cgroup_mount;
+            if !ready_for_subtree {
+                let procs = read_procs(&delegation_root.join("cgroup.procs")).unwrap_or_default();
+                if procs.is_empty() {
+                    ready_for_subtree = true;
+                } else if procs
+                    .iter()
+                    .all(|&p| p == self_pid || p == pid || is_direct_child_of(p, self_pid))
+                {
+                    let daemon_dir = delegation_root.join(DAEMON_LEAF_CGROUP);
+                    if fs::create_dir(&daemon_dir).is_ok() || daemon_dir.is_dir() {
+                        let daemon_procs = daemon_dir.join("cgroup.procs");
+                        let mut moved_all = true;
+                        for proc_pid in procs {
+                            match write_cgroup_file(&daemon_procs, &format!("{proc_pid}\n")) {
+                                Ok(()) => {}
+                                Err(err)
+                                    if err.raw_os_error() == Some(libc::ESRCH)
+                                        || err.kind() == io::ErrorKind::NotFound => {}
+                                Err(_) => {
+                                    moved_all = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if moved_all {
+                            ready_for_subtree = true;
+                        } else {
+                            let _ = remove_empty_cgroup_dir(&daemon_dir);
+                        }
                     }
                 }
             }
 
-            if need_self_migrate && delegation_root != self.cgroup_mount {
-                let self_pid = std::process::id();
-                if let Ok(procs) = read_procs(&delegation_root.join("cgroup.procs"))
-                    && procs == [self_pid]
-                {
-                    let daemon_dir = delegation_root.join("pumiced");
-                    if fs::create_dir(&daemon_dir).is_ok() || daemon_dir.is_dir() {
-                        if write_cgroup_file(
-                            &daemon_dir.join("cgroup.procs"),
-                            &format!("{self_pid}\n"),
-                        )
-                        .is_ok()
-                        {
-                            for ctrl in &missing {
-                                if let Err(err) =
-                                    write_cgroup_file(&subtree_path, &format!("+{ctrl}\n"))
-                                {
-                                    report.warnings.push(format!(
-                                        "failed to enable `+{ctrl}` in {} after daemon move: {err}",
-                                        subtree_path.display()
-                                    ));
-                                }
-                            }
-                        } else {
-                            let _ = remove_empty_cgroup_dir(&daemon_dir);
+            if ready_for_subtree {
+                let batch_enable = missing
+                    .iter()
+                    .map(|c| format!("+{c}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    + "\n";
+                if write_cgroup_file(&subtree_path, &batch_enable).is_err() {
+                    for ctrl in &missing {
+                        if let Err(err) = write_cgroup_file(&subtree_path, &format!("+{ctrl}\n")) {
+                            report.warnings.push(format!(
+                                "failed to enable `+{ctrl}` in {}: {err}",
+                                subtree_path.display()
+                            ));
                         }
                     }
                 }
@@ -585,6 +609,7 @@ impl CgroupGovernor {
             subtree = read_controller_list(&delegation_root.join("cgroup.subtree_control"))
                 .unwrap_or_default();
         }
+        drop(_subtree_guard);
 
         let cpu_enabled = subtree.iter().any(|c| c == "cpu");
         let memory_enabled = subtree.iter().any(|c| c == "memory");
@@ -654,6 +679,11 @@ impl CgroupGovernor {
                         .and_then(|p| resolve_block_device_major_minor(p).ok())
                 });
                 match dev {
+                    Some((0, minor)) => {
+                        report.warnings.push(format!(
+                            "backing filesystem device 0:{minor} is virtual; skipping io.max"
+                        ));
+                    }
                     Some((major, minor)) => {
                         if let Some(line) = io.format_io_max(major, minor) {
                             match write_cgroup_file(&sandbox_dir.join("io.max"), &line) {
@@ -715,7 +745,7 @@ impl CgroupGovernor {
         if let Some(ref explicit) = self.root_override {
             return explicit.clone();
         }
-        match self_cgroup_path {
+        let resolved = match self_cgroup_path {
             Some(rel) => {
                 let trimmed = rel.trim_start_matches('/');
                 if trimmed.is_empty() {
@@ -725,7 +755,15 @@ impl CgroupGovernor {
                 }
             }
             None => self.cgroup_mount.clone(),
+        };
+        if resolved != self.cgroup_mount
+            && resolved.file_name().and_then(|n| n.to_str()) == Some(DAEMON_LEAF_CGROUP)
+            && let Some(parent) = resolved.parent()
+            && parent.join("cgroup.controllers").exists()
+        {
+            return parent.to_path_buf();
         }
+        resolved
     }
 }
 
@@ -749,7 +787,8 @@ pub fn parse_cgroup_v2_self_path(proc_cgroup: &str) -> Option<String> {
     None
 }
 
-/// Resolve the backing `(major, minor)` device numbers for `path` via `stat.st_dev`.
+/// Resolve the backing `(major, minor)` whole-block-device numbers for `path` via `stat.st_dev`
+/// and `/sys/dev/block` (mapping partition devices to their parent block device for `io.max`).
 ///
 /// # Errors
 /// Returns an `io::Error` if `path` cannot be `stat`ed.
@@ -757,7 +796,52 @@ pub fn resolve_block_device_major_minor(path: &Path) -> io::Result<(u32, u32)> {
     let meta = fs::metadata(path)?;
     let dev = libc::dev_t::from(meta.dev());
     let (major, minor) = (libc::major(dev), libc::minor(dev));
-    Ok((major, minor))
+    Ok(resolve_whole_block_device_with_sysfs(
+        major,
+        minor,
+        Path::new(SYS_DEV_BLOCK_DIR),
+    ))
+}
+
+fn resolve_whole_block_device_with_sysfs(
+    major: u32,
+    minor: u32,
+    sys_dev_block: &Path,
+) -> (u32, u32) {
+    if major == 0 {
+        return (major, minor);
+    }
+    let dev_dir = sys_dev_block.join(format!("{major}:{minor}"));
+    if !dev_dir.join("partition").exists() {
+        return (major, minor);
+    }
+    let parent_dev = dev_dir.join("../dev");
+    let Ok(raw) = fs::read_to_string(parent_dev) else {
+        return (major, minor);
+    };
+    let Some((maj_s, min_s)) = raw.trim().split_once(':') else {
+        return (major, minor);
+    };
+    match (maj_s.parse::<u32>(), min_s.parse::<u32>()) {
+        (Ok(pmaj), Ok(pmin)) => (pmaj, pmin),
+        _ => (major, minor),
+    }
+}
+
+fn is_direct_child_of(pid: u32, parent_pid: u32) -> bool {
+    let Ok(raw) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    parse_proc_stat_ppid(&raw) == Some(parent_pid)
+}
+
+fn parse_proc_stat_ppid(stat_line: &str) -> Option<u32> {
+    let rparen = stat_line.rfind(')')?;
+    let after = stat_line.get(rparen + 1..)?.trim_start();
+    // Fields after `(comm)`: state (0), ppid (1)
+    let mut parts = after.split_whitespace();
+    let _state = parts.next()?;
+    parts.next()?.parse::<u32>().ok()
 }
 
 fn detect_lxc_container(cgroup_mount: &Path) -> bool {
@@ -1125,5 +1209,57 @@ mod tests {
         assert_eq!(diag.state, CgroupDelegationState::Writable);
         assert!(diag.cpu_enforced);
         assert!(diag.memory_enforced);
+    }
+
+    #[test]
+    fn resolves_parent_delegation_root_from_daemon_leaf_and_root_cgroup_and_sysfs_partition() {
+        let tmp = TempDir::new().unwrap();
+        let (mount, proc_cgroup, target) = setup_fake_cgroup_tree(
+            &tmp,
+            "/user.slice/pumiced.service/pumice-daemon",
+            "cpu memory\n",
+            "",
+            "12345\n",
+        );
+        let parent = target.parent().unwrap();
+        fs::write(parent.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        fs::write(parent.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
+        fs::write(parent.join("cgroup.procs"), "").unwrap();
+
+        let gov = CgroupGovernor::with_paths(&mount, &proc_cgroup, None);
+        let diag = gov.probe_diagnostics();
+        assert_eq!(diag.state, CgroupDelegationState::Writable);
+        assert_eq!(diag.delegation_root.as_deref(), Some(parent));
+
+        // Root cgroup (`0::/`) allows `cgroup.subtree_control` even with non-empty `cgroup.procs`.
+        let root_tmp = TempDir::new().unwrap();
+        let (root_mount, root_proc, _) =
+            setup_fake_cgroup_tree(&root_tmp, "/", "cpu memory\n", "", "1\n99999\n");
+        let root_gov = CgroupGovernor::with_paths(&root_mount, &root_proc, None);
+        let root_diag = root_gov.probe_diagnostics();
+        assert_eq!(root_diag.state, CgroupDelegationState::Writable);
+
+        // Partition `(259, 1)` resolves to parent whole block device `(259, 0)` via sysfs.
+        let sys_block = tmp.path().join("sys_dev_block");
+        let parent_dir = sys_block.join("259:0");
+        let part_dir = parent_dir.join("nvme0n1p1");
+        fs::create_dir_all(&part_dir).unwrap();
+        fs::write(parent_dir.join("dev"), "259:0\n").unwrap();
+        fs::write(part_dir.join("partition"), "1\n").unwrap();
+        std::os::unix::fs::symlink(&part_dir, sys_block.join("259:1")).unwrap();
+        assert_eq!(
+            resolve_whole_block_device_with_sysfs(259, 1, &sys_block),
+            (259, 0)
+        );
+        assert_eq!(
+            resolve_whole_block_device_with_sysfs(0, 42, &sys_block),
+            (0, 42)
+        );
+
+        // Proc stat PPid parsing handles spaces and parentheses inside `(comm)`.
+        assert_eq!(
+            parse_proc_stat_ppid("42 (firecracker ) vmm) S 17 42 42 0 -1"),
+            Some(17)
+        );
     }
 }
