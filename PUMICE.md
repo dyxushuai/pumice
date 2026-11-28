@@ -65,6 +65,8 @@ pumice doctor
 # Start local daemon (or install systemd --user service) and import an OCI image + warm C0 baseline
 pumice daemon start
 pumice daemon install
+# Optional: enable loopback HTTP gateway on systemd --user via chmod 600 EnvironmentFile
+pumice daemon install --http-addr 127.0.0.1:8080 --http-auth-token-file ~/.config/pumice/http-token.env
 pumice daemon uninstall
 pumice image import alpine:3.21 --warm
 
@@ -127,7 +129,7 @@ See runnable end-to-end scripts under [`examples/README.md`](examples/README.md)
 - [`examples/rl_rollout_pool.py`](examples/rl_rollout_pool.py) — parallel sibling `RolloutPool` with `<1 ms` in-place rollbacks and multi-level `C0 -> C1` checkpoint trees.
 - [`examples/coding_agent_workspace.py`](examples/coding_agent_workspace.py) — host-side CAS workspace branching, zero-trust secret placeholders, egress allowlisting (with optional Wave 3 HTTPS TLS / MITM & persistent disk flags), diffing, and drift-checked Git merge-back.
 - [`examples/swe_bench_eval_loop.py`](examples/swe_bench_eval_loop.py) — parallel SWE-bench-style candidate patch evaluation with `RolloutPool`, per-candidate CAS branches (`workspace_snapshot`/`branch`/`push`/`pull`/`diff`), `<1 ms` rollback, and optional `--metrics-addr` `/metrics` Prometheus delta summary.
-- [`examples/http_gateway_agent.ts`](examples/http_gateway_agent.ts) — TypeScript coding-agent lifecycle, live `updateNetwork`/`reloadSecrets`/`rollback`, and `RolloutPool` over the opt-in loopback HTTP/OpenAPI 3.1 gateway (`@pumice/sdk`).
+- [`examples/http_gateway_agent.ts`](examples/http_gateway_agent.ts) — TypeScript coding-agent lifecycle, `copyInBytes`/`copyOutBytes` file transfer, `runStream` streaming execution, live `updateNetwork`/`reloadSecrets`/`rollback`, and `RolloutPool` over the opt-in loopback HTTP/OpenAPI 3.1 gateway (`@pumice/sdk`).
 
 #### Wave 3 Python SDK Highlights (`pumice-py`)
 
@@ -200,21 +202,28 @@ sb.close_pty_session("dev")
 
 ### 4. Loopback HTTP/OpenAPI 3.1 Gateway & TypeScript SDK (`@pumice/sdk`)
 
-`pumiced` exposes an opt-in loopback-only REST + OpenAPI 3.1 gateway (`--http-addr <LOOPBACK_ADDR>`, optional `--http-auth-token <TOKEN>` bearer authentication; disabled by default) alongside the UDS gRPC server:
+`pumiced` exposes an opt-in loopback-only REST + OpenAPI 3.1 gateway (`--http-addr <LOOPBACK_ADDR>`, optional `--http-auth-token <TOKEN>` bearer authentication; disabled by default) alongside the UDS gRPC server. `pumice daemon install` also accepts `--http-addr <ADDR>` (loopback-validated) and `--http-auth-token-file <PATH>` (rendered as `EnvironmentFile=` in `pumiced.service` with `chmod 600` / `mode & 0o077 == 0` enforcement on install, keeping bearer tokens out of `ExecStart=`):
 
-- **Discovery & Health**: `GET /v1/healthz`, `GET /openapi.json` (OpenAPI 3.1 schema), `GET /v1/capabilities`.
-- **Sandboxes & Checkpoints**: `/v1/sandboxes` (create, list, get, remove), `/v1/sandboxes/{id}/run`, `/v1/sandboxes/{id}/rollback`, `/v1/sandboxes/{id}/network`, `/v1/sandboxes/{id}/reload-secrets`, `/v1/sandboxes/{id}/checkpoints`, `/v1/sandboxes/{id}/pty-sessions`, `/v1/checkpoints`, `/v1/checkpoints/{id}/fork`, plus `/v1/workspaces/*` and `/v1/disks/*` routes.
+- **Discovery & Health**: `GET /v1/healthz`, `GET /openapi.json` (OpenAPI 3.1 schema), `GET /v1/capabilities` (with `host.host_arch` in `HostDiagnostics`).
+- **Sandboxes & Checkpoints**: `/v1/sandboxes` (create, list, get, remove), `/v1/sandboxes/{id}/run`, `POST /v1/sandboxes/{id}/run/stream` (streaming command execution), `PUT/GET /v1/sandboxes/{id}/files` (guest file copy-in/copy-out), `/v1/sandboxes/{id}/rollback`, `/v1/sandboxes/{id}/network`, `/v1/sandboxes/{id}/reload-secrets`, `/v1/sandboxes/{id}/checkpoints`, `/v1/sandboxes/{id}/pty-sessions`, `/v1/checkpoints`, `/v1/checkpoints/{id}/fork`, plus `/v1/workspaces/*` and `/v1/disks/*` routes.
 
 ```bash
 # Start pumiced with the loopback HTTP/OpenAPI 3.1 gateway enabled
 pumiced --http-addr 127.0.0.1:8080 --http-auth-token dev-secret-token
+
+# Or install systemd --user service with EnvironmentFile bearer token isolation
+printf 'PUMICE_HTTP_AUTH_TOKEN=dev-secret-token\n' > ~/.config/pumice/http-token.env
+chmod 600 ~/.config/pumice/http-token.env
+pumice daemon install \
+  --http-addr 127.0.0.1:8080 \
+  --http-auth-token-file ~/.config/pumice/http-token.env
 
 # Inspect OpenAPI 3.1 schema and daemon health
 curl -fsS http://127.0.0.1:8080/v1/healthz
 curl -fsS http://127.0.0.1:8080/openapi.json | head -n 20
 ```
 
-The zero-runtime-dependency TypeScript ESM SDK (`sdk/typescript/`, `@pumice/sdk`, Node `>= 22.0.0`) provides `PumiceClient`, `SandboxHandle`, `RolloutPool`, and `PumiceError` over this HTTP gateway:
+The zero-runtime-dependency TypeScript ESM SDK (`sdk/typescript/`, `@pumice/sdk`, Node `>= 22.0.0`) provides `PumiceClient`, `SandboxHandle`, `RolloutPool`, and `PumiceError` over this HTTP gateway (including `runStream`, `copyIn`/`copyInBytes`, and `copyOut`/`copyOutBytes`):
 
 ```ts
 import { PumiceClient } from "@pumice/sdk";
@@ -224,7 +233,15 @@ const client = new PumiceClient({
   authToken: process.env.PUMICE_HTTP_AUTH_TOKEN,
 });
 
+const caps = await client.capabilities();
+console.log(caps.daemon_version, caps.host.host_arch);
+
 const sb = await client.forkSandbox("<C0_ID>", { name: "ts-worker" });
+await sb.copyInBytes(new TextEncoder().encode("hello\n"), "/tmp/hello.txt");
+const bytes = await sb.copyOutBytes("/tmp/hello.txt");
+for await (const ev of sb.runStream(["/bin/cat", "/tmp/hello.txt"])) {
+  if (ev.type === "stdout" || ev.type === "stderr") console.log(ev);
+}
 await sb.updateNetwork({ enabled: true, allowed_hosts: ["api.openai.com:443"], deny_connect: true });
 await sb.reloadSecrets({
   secrets: [{ name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], host_env_var: "HOST_OPENAI_KEY" }],
