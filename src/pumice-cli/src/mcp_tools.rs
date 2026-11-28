@@ -1987,6 +1987,37 @@ async fn dispatch_disk_tool(
     }
 }
 
+fn validate_object_args(args: &Value, allowed_keys: &[&str]) -> Result<()> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| anyhow!("tool arguments must be a JSON object"))?;
+    for key in obj.keys() {
+        if !allowed_keys.contains(&key.as_str()) {
+            bail!("unexpected argument `{key}`");
+        }
+    }
+    Ok(())
+}
+
+fn validate_pty_session_id_arg(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > 64 {
+        bail!("argument `session_id` must be 1..=64 bytes");
+    }
+    if id == "." || id == ".." {
+        bail!("invalid `session_id` `{id}`");
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "argument `session_id` `{id}` contains invalid characters; only ASCII letters, \
+             digits, '-', '_', and '.' are allowed"
+        );
+    }
+    Ok(())
+}
+
 fn resolve_images_dir_arg(args: &Value) -> Result<PathBuf> {
     let explicit = match args.get("images_dir") {
         None | Some(Value::Null) => None,
@@ -2002,6 +2033,13 @@ fn resolve_images_dir_arg(args: &Value) -> Result<PathBuf> {
 }
 
 async fn dispatch_image_tool(name: &str, args: Value) -> Result<Value> {
+    match name {
+        "pumice_image_list" | "pumice_image_gc" => validate_object_args(&args, &["images_dir"])?,
+        "pumice_image_inspect" | "pumice_image_rm" => {
+            validate_object_args(&args, &["name", "images_dir"])?;
+        }
+        other => bail!("unknown image MCP tool: {other}"),
+    }
     let images_dir = resolve_images_dir_arg(&args)?;
     let tool_name = name.to_string();
     tokio::task::spawn_blocking(move || match tool_name.as_str() {
@@ -2037,6 +2075,7 @@ async fn dispatch_image_tool(name: &str, args: Value) -> Result<Value> {
 }
 
 fn parse_pty_session_list_request(args: &Value) -> Result<ListPtySessionsRequest> {
+    validate_object_args(args, &["sandbox_id"])?;
     let sandbox_id = req_string(args, "sandbox_id")?;
     if sandbox_id.trim().is_empty() {
         bail!("argument `sandbox_id` must not be empty");
@@ -2045,14 +2084,13 @@ fn parse_pty_session_list_request(args: &Value) -> Result<ListPtySessionsRequest
 }
 
 fn parse_pty_session_close_request(args: &Value) -> Result<ClosePtySessionRequest> {
+    validate_object_args(args, &["sandbox_id", "session_id", "signal"])?;
     let sandbox_id = req_string(args, "sandbox_id")?;
     if sandbox_id.trim().is_empty() {
         bail!("argument `sandbox_id` must not be empty");
     }
     let session_id = req_string(args, "session_id")?;
-    if session_id.trim().is_empty() {
-        bail!("argument `session_id` must not be empty");
-    }
+    validate_pty_session_id_arg(&session_id)?;
     let signal = match args.get("signal") {
         None | Some(Value::Null) => 0,
         Some(v) => {
@@ -2392,6 +2430,9 @@ mod tests {
     fn pty_session_mcp_request_validation_rejects_bad_inputs() {
         let _ = parse_pty_session_list_request(&json!({})).unwrap_err();
         let _ = parse_pty_session_list_request(&json!({ "sandbox_id": "  " })).unwrap_err();
+        let _ = parse_pty_session_list_request(&json!({ "sandbox_id": "sb-1", "extra": 1 }))
+            .unwrap_err();
+        let _ = parse_pty_session_list_request(&json!("not-an-object")).unwrap_err();
         let list_req = parse_pty_session_list_request(&json!({ "sandbox_id": "sb-1" })).unwrap();
         assert_eq!(list_req.sandbox_id, "sb-1");
 
@@ -2399,6 +2440,19 @@ mod tests {
         let _ = parse_pty_session_close_request(&json!({
             "sandbox_id": "sb-1",
             "session_id": "  "
+        }))
+        .unwrap_err();
+        for bad_sid in [".", "..", "../etc", "a/b", &"a".repeat(65)] {
+            let _ = parse_pty_session_close_request(&json!({
+                "sandbox_id": "sb-1",
+                "session_id": bad_sid
+            }))
+            .unwrap_err();
+        }
+        let _ = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "extra": true
         }))
         .unwrap_err();
         let _ = parse_pty_session_close_request(&json!({
@@ -2462,6 +2516,26 @@ mod tests {
             &unused_socket,
             "pumice_image_list",
             json!({ "images_dir": 42 }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap_err();
+        let (_tx, rx) = oneshot::channel();
+        let _ = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_list",
+            json!("not-an-object"),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap_err();
+        let (_tx, rx) = oneshot::channel();
+        let _ = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_gc",
+            json!({ "image_dir": images_dir }),
             DEFAULT_MAX_OUTPUT_BYTES,
             rx,
         )

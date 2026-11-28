@@ -51,7 +51,7 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
 | 5. 16-sibling RSS / PSS | `PSS << RSS` | `44.9 / 9.1 MiB (0.20x)` PASS | `33.8 / 7.7 MiB (0.23x)` PASS |
 | 6. `pumice mcp` stdio | `0 non-JSON, 10 steps` | `13 lines / 0 / 10 ok` PASS | `13 lines / 0 / 10 ok` PASS |
 
-*(Note: `Fork-to-first-exec` and `40 MiB` rollback p50 sit slightly over the 5 ms / 1 ms targets even on an idle host at `46bf82964` and are targeted for recovery in Wave 1 via `pumiced` P-core affinity and hot-path profiling.)*
+*(Note: `Fork-to-first-exec` and `40 MiB` rollback p50 sit slightly over the 5 ms / 1 ms targets even on an idle host at `46bf82964` and were recovered in v0.2 Wave 2 via parallel memory revert and vCPU overlap; see [`docs/plans/2026-11-28-pumice-v02-roadmap.md`](docs/plans/2026-11-28-pumice-v02-roadmap.md) Section 3.)*
 
 ## Quickstarts
 

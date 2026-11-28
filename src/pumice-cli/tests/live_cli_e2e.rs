@@ -30,6 +30,7 @@ mod tests {
     use tar::{Builder, EntryType, Header};
     use tempfile::TempDir;
     use tokio::io::unix::AsyncFd;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
 
     fn pumice_bin() -> &'static str {
@@ -170,6 +171,20 @@ mod tests {
 
     impl Drop for LiveDaemonGuard {
         fn drop(&mut self) {
+            if let Ok(pid) = i32::try_from(self.child.id()) {
+                // SAFETY: `pid` is the exact `pumiced` child spawned by this guard.
+                unsafe {
+                    libc::kill(pid, libc::SIGTERM);
+                }
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline {
+                    match self.child.try_wait() {
+                        Ok(Some(_)) => return,
+                        Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                        Err(_) => break,
+                    }
+                }
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
         }
@@ -355,6 +370,7 @@ mod tests {
             .stdin(Stdio::from(slave1.try_clone().unwrap()))
             .stdout(Stdio::from(slave1.try_clone().unwrap()))
             .stderr(Stdio::from(slave1))
+            .kill_on_drop(true)
             .spawn()
             .expect("spawn pumice sandbox run -it --session");
         let run_pid = i32::try_from(child_run.id().expect("child_run pid")).unwrap();
@@ -452,6 +468,7 @@ mod tests {
             .stdin(Stdio::from(slave2.try_clone().unwrap()))
             .stdout(Stdio::from(slave2.try_clone().unwrap()))
             .stderr(Stdio::from(slave2))
+            .kill_on_drop(true)
             .spawn()
             .expect("spawn pumice sandbox attach");
 
@@ -515,6 +532,166 @@ mod tests {
         assert!(after_close.status.success());
         let after_json: Value = serde_json::from_slice(&after_close.stdout).unwrap();
         assert_eq!(after_json["sessions"].as_array().unwrap().len(), 0);
+
+        // 5. Start a long-lived named detached PTY session and exercise `pumice_pty_session_list`
+        //    and `pumice_pty_session_close` over real `pumice mcp` against this live `pumiced`.
+        let (master3, slave3) = open_host_pty(80, 24);
+        let mut child_live_mcp = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&daemon.socket_path)
+            .args([
+                "sandbox",
+                "run",
+                "-it",
+                "--session",
+                "mcp-live",
+                "--detach-on-disconnect",
+                &sb_id,
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo MCP'_'LIVE_READY; sleep 60",
+            ])
+            .stdin(Stdio::from(slave3.try_clone().unwrap()))
+            .stdout(Stdio::from(slave3.try_clone().unwrap()))
+            .stderr(Stdio::from(slave3))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice sandbox run -it --session mcp-live");
+        let mcp_live_pid = i32::try_from(child_live_mcp.id().expect("child_live_mcp pid")).unwrap();
+        let ready_out = read_pty_until(&master3, "MCP_LIVE_READY", Duration::from_secs(10)).await;
+        assert!(
+            ready_out.contains("MCP_LIVE_READY"),
+            "ready_out={ready_out}"
+        );
+
+        // SAFETY: `mcp_live_pid` is the live `pumice` child spawned above.
+        assert_eq!(unsafe { libc::kill(mcp_live_pid, libc::SIGINT) }, 0);
+        let detach_status = tokio::time::timeout(Duration::from_secs(10), child_live_mcp.wait())
+            .await
+            .expect("wait detached mcp-live")
+            .unwrap();
+        assert_eq!(detach_status.code(), Some(130));
+        drop(master3);
+
+        let mut mcp_detached = false;
+        for _ in 0..40 {
+            let sess_out = run_pumice(
+                &daemon.socket_path,
+                &["--json", "sandbox", "sessions", &sb_id],
+            )
+            .await;
+            assert!(sess_out.status.success());
+            let sess_json: Value = serde_json::from_slice(&sess_out.stdout).unwrap();
+            let sessions = sess_json["sessions"].as_array().unwrap();
+            if sessions.len() == 1 && sessions[0]["state"] == "DETACHED" {
+                mcp_detached = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(mcp_detached, "session 'mcp-live' never reached DETACHED");
+
+        let mut mcp_child = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&daemon.socket_path)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice mcp against live pumiced");
+        let mut mcp_in = mcp_child.stdin.take().unwrap();
+        let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap()).lines();
+
+        let mut mcp_resps = Vec::new();
+        for req in [
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "pumice_pty_session_list", "arguments": { "sandbox_id": sb_id } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "pumice_pty_session_close",
+                    "arguments": { "sandbox_id": sb_id, "session_id": "mcp-live", "signal": 15 }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "pumice_pty_session_list", "arguments": { "sandbox_id": sb_id } }
+            }),
+        ] {
+            let mut line = serde_json::to_string(&req).unwrap();
+            line.push('\n');
+            mcp_in.write_all(line.as_bytes()).await.unwrap();
+            mcp_in.flush().await.unwrap();
+
+            let resp_line = tokio::time::timeout(Duration::from_secs(10), mcp_out.next_line())
+                .await
+                .expect("mcp stdout timeout")
+                .unwrap()
+                .expect("unexpected EOF from pumice mcp");
+            let parsed: Value = serde_json::from_str(&resp_line).unwrap_or_else(|e| {
+                panic!("non-JSON stdout from live pumice mcp `{resp_line}`: {e}")
+            });
+            mcp_resps.push(parsed);
+        }
+        drop(mcp_in);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(5), mcp_out.next_line())
+                .await
+                .expect("mcp EOF timeout")
+                .unwrap()
+                .is_none(),
+            "unexpected trailing stdout line from pumice mcp"
+        );
+        let mcp_status = tokio::time::timeout(Duration::from_secs(5), mcp_child.wait())
+            .await
+            .expect("wait pumice mcp")
+            .unwrap();
+        assert!(mcp_status.success(), "pumice mcp failed: {mcp_status}");
+        assert_eq!(mcp_resps.len(), 4);
+        assert_eq!(
+            mcp_resps[1]["result"]["structuredContent"]["sessions"][0]["session_id"],
+            "mcp-live"
+        );
+        assert_eq!(
+            mcp_resps[1]["result"]["structuredContent"]["sessions"][0]["state"],
+            "DETACHED"
+        );
+        assert_eq!(mcp_resps[2]["result"]["structuredContent"]["closed"], true);
+        assert_eq!(
+            mcp_resps[3]["result"]["structuredContent"]["sessions"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+
+        let after_mcp_run = run_pumice(
+            &daemon.socket_path,
+            &[
+                "sandbox",
+                "run",
+                &sb_id,
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo AFTER_MCP_CLOSE",
+            ],
+        )
+        .await;
+        assert!(after_mcp_run.status.success());
+        assert!(String::from_utf8_lossy(&after_mcp_run.stdout).contains("AFTER_MCP_CLOSE"));
 
         let rm_out = run_pumice(&daemon.socket_path, &["sandbox", "rm", &sb_id, "--force"]).await;
         assert!(rm_out.status.success());

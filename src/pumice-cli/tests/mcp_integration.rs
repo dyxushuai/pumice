@@ -48,15 +48,22 @@ struct McpHarness {
 
 impl McpHarness {
     fn spawn(socket: &Path) -> Self {
-        let mut child = Command::new(pumice_bin())
-            .arg("--socket")
+        Self::spawn_with_env(socket, &[])
+    }
+
+    fn spawn_with_env(socket: &Path, envs: &[(&str, &Path)]) -> Self {
+        let mut cmd = Command::new(pumice_bin());
+        cmd.arg("--socket")
             .arg(socket)
             .arg("mcp")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn pumice mcp");
+            .kill_on_drop(true);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn pumice mcp");
 
         let stdin = child.stdin.take().unwrap();
         let stdout = child.stdout.take().unwrap();
@@ -1513,5 +1520,46 @@ async fn mcp_v03_image_cas_and_pty_session_tools_end_to_end() {
         .await;
     assert_eq!(after_close["sessions"].as_array().unwrap().len(), 0);
 
+    // Unknown schema properties (e.g. typo `image_dir`) must fail instead of falling back to defaults.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "pumice_image_gc",
+            "arguments": { "image_dir": images_dir }
+        }
+    }))
+    .await;
+    let bad_prop = mcp.recv().await;
+    assert_eq!(bad_prop["result"]["isError"], true);
+
     let _ = mcp.finish_and_check_clean().await;
+
+    // 4. Verify `PUMICE_IMAGES_DIR` env fallback works when `images_dir` argument is omitted.
+    let mut mcp_env = McpHarness::spawn_with_env(
+        &server.socket_path,
+        &[("PUMICE_IMAGES_DIR", images_dir.as_path())],
+    );
+    let env_ls = mcp_env.call_tool(1, "pumice_image_list", json!({})).await;
+    assert_eq!(env_ls["images_dir"], images_dir.display().to_string());
+    let env_imgs = env_ls["images"].as_array().unwrap();
+    assert_eq!(env_imgs.len(), 1);
+    assert_eq!(env_imgs[0]["name"], "img-v2");
+
+    let env_inspect = mcp_env
+        .call_tool(2, "pumice_image_inspect", json!({ "name": "img-v2" }))
+        .await;
+    assert_eq!(env_inspect["name"], "img-v2");
+
+    let env_rm = mcp_env
+        .call_tool(3, "pumice_image_rm", json!({ "name": "img-v2" }))
+        .await;
+    assert_eq!(env_rm["removed"], true);
+
+    let env_gc = mcp_env.call_tool(4, "pumice_image_gc", json!({})).await;
+    assert_eq!(env_gc["remaining_images"], 0);
+    assert_eq!(env_gc["remaining_blobs"], 0);
+
+    let _ = mcp_env.finish_and_check_clean().await;
 }
