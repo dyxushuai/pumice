@@ -362,11 +362,11 @@ pub struct CapabilitiesResponseJson {
 }
 
 // ---------------------------------------------------------------------------
-// Enums (snake_case matching proto/pumice/v1/sandbox.proto)
+// Enums (SCREAMING_SNAKE_CASE matching pumice-cli --json & @pumice/sdk)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum SandboxStateJson {
     #[default]
     Unspecified,
@@ -381,7 +381,7 @@ pub enum SandboxStateJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum CommandExitStatusJson {
     #[default]
     Unspecified,
@@ -393,7 +393,7 @@ pub enum CommandExitStatusJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ProxyUpstreamTlsModeJson {
     #[default]
     Unspecified,
@@ -402,7 +402,7 @@ pub enum ProxyUpstreamTlsModeJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PtySessionStateJson {
     #[default]
     Unspecified,
@@ -412,7 +412,7 @@ pub enum PtySessionStateJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum DiskCloneMethodJson {
     #[default]
     Unspecified,
@@ -421,7 +421,7 @@ pub enum DiskCloneMethodJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkspaceDiffKindJson {
     #[default]
     Unspecified,
@@ -431,7 +431,7 @@ pub enum WorkspaceDiffKindJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkspaceDriftPolicyJson {
     #[default]
     Unspecified,
@@ -441,7 +441,7 @@ pub enum WorkspaceDriftPolicyJson {
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WorkspaceGitMergeModeJson {
     #[default]
     Unspecified,

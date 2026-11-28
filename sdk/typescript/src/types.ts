@@ -377,8 +377,7 @@ export interface CreateDiskRequest {
 }
 
 export interface DeleteDiskResult {
-  disk_id?: string;
-  removed?: boolean;
+  deleted: boolean;
 }
 
 export interface SnapshotDiskRequest {
@@ -386,11 +385,9 @@ export interface SnapshotDiskRequest {
 }
 
 export interface DiskSnapshotResult {
-  disk_id: string;
+  disk: DiskInfo;
   snapshot_id: string;
   clone_method: DiskCloneMethod;
-  logical_bytes: number;
-  allocated_bytes: number;
 }
 
 export interface CloneDiskRequest {
@@ -479,7 +476,7 @@ export interface ForkWorkspaceBranchRequest {
 }
 
 export interface DeleteWorkspaceBranchResult {
-  branch: string;
+  deleted: boolean;
 }
 
 export interface DiffWorkspaceRequest {

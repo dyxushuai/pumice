@@ -34,56 +34,56 @@ pub(super) fn insert_core_schemas(s: &mut Map<String, Value>) {
     s.insert(
         "SandboxState".into(),
         enum_s(&[
-            "unspecified",
-            "starting",
-            "ready",
-            "running",
-            "checkpointing",
-            "rolling_back",
-            "stopping",
-            "stopped",
-            "failed",
+            "UNSPECIFIED",
+            "STARTING",
+            "READY",
+            "RUNNING",
+            "CHECKPOINTING",
+            "ROLLING_BACK",
+            "STOPPING",
+            "STOPPED",
+            "FAILED",
         ]),
     );
     s.insert(
         "CommandExitStatus".into(),
         enum_s(&[
-            "unspecified",
-            "exited",
-            "signaled",
-            "cancelled",
-            "timed_out",
-            "spawn_error",
+            "UNSPECIFIED",
+            "EXITED",
+            "SIGNALED",
+            "CANCELLED",
+            "TIMED_OUT",
+            "SPAWN_ERROR",
         ]),
     );
     s.insert(
         "ProxyUpstreamTlsMode".into(),
-        enum_s(&["unspecified", "all_allowlisted", "matched_hosts"]),
+        enum_s(&["UNSPECIFIED", "ALL_ALLOWLISTED", "MATCHED_HOSTS"]),
     );
     s.insert(
         "PtySessionState".into(),
-        enum_s(&["unspecified", "attached", "detached", "exited"]),
+        enum_s(&["UNSPECIFIED", "ATTACHED", "DETACHED", "EXITED"]),
     );
     s.insert(
         "DiskCloneMethod".into(),
-        enum_s(&["unspecified", "reflink", "sparse_copy"]),
+        enum_s(&["UNSPECIFIED", "REFLINK", "SPARSE_COPY"]),
     );
     s.insert(
         "WorkspaceDiffKind".into(),
-        enum_s(&["unspecified", "added", "deleted", "modified"]),
+        enum_s(&["UNSPECIFIED", "ADDED", "DELETED", "MODIFIED"]),
     );
     s.insert(
         "WorkspaceDriftPolicy".into(),
         enum_s(&[
-            "unspecified",
-            "fail_on_conflict",
-            "fail_on_any_drift",
-            "force_overwrite",
+            "UNSPECIFIED",
+            "FAIL_ON_CONFLICT",
+            "FAIL_ON_ANY_DRIFT",
+            "FORCE_OVERWRITE",
         ]),
     );
     s.insert(
         "WorkspaceGitMergeMode".into(),
-        enum_s(&["unspecified", "none", "working_tree", "new_branch"]),
+        enum_s(&["UNSPECIFIED", "NONE", "WORKING_TREE", "NEW_BRANCH"]),
     );
 
     s.insert(

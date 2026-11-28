@@ -773,7 +773,7 @@ async fn kvm_e2e_http_gateway_full_lifecycle() {
         .as_str()
         .unwrap()
         .to_string();
-    assert_eq!(created.json()["sandbox"]["state"], "ready");
+    assert_eq!(created.json()["sandbox"]["state"], "READY");
 
     // 2. Get/list sandbox + Run command + check stdout_b64 / stderr / non-zero exit / timeout
     let listed_sbs = send_json(addr, "GET", "/v1/sandboxes", Some(token), None).await;
@@ -811,7 +811,7 @@ async fn kvm_e2e_http_gateway_full_lifecycle() {
     assert_eq!(run1.status, 200, "{}", String::from_utf8_lossy(&run1.body));
     let run1_json = run1.json();
     assert_eq!(run1_json["exit_code"], 0);
-    assert_eq!(run1_json["status"], "exited");
+    assert_eq!(run1_json["status"], "EXITED");
     assert!(
         run1_json["stdout"]
             .as_str()
@@ -852,7 +852,7 @@ async fn kvm_e2e_http_gateway_full_lifecycle() {
     assert_eq!(run_to.status, 200);
     let rto = run_to.json();
     assert_eq!(rto["timed_out"], true);
-    assert_eq!(rto["status"], "timed_out");
+    assert_eq!(rto["status"], "TIMED_OUT");
 
     // 3. Create checkpoint C0
     let cp_resp = send_json(

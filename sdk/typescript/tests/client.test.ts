@@ -592,7 +592,7 @@ class MockPumiceHttpServer {
       }
       if (method === "DELETE") {
         this.disks.delete(diskId);
-        this.sendJson(res, 200, { disk_id: diskId, removed: true });
+        this.sendJson(res, 200, { deleted: true });
         return;
       }
     }
@@ -610,12 +610,10 @@ class MockPumiceHttpServer {
         const snapId = body?.snapshot_id as string;
         const updated: DiskInfo = { ...disk, snapshots: [...disk.snapshots, snapId] };
         this.disks.set(diskId, updated);
-        this.sendJson(res, 200, {
-          disk_id: diskId,
+        this.sendJson(res, 201, {
+          disk: updated,
           snapshot_id: snapId,
           clone_method: DiskCloneMethod.REFLINK,
-          logical_bytes: disk.logical_bytes,
-          allocated_bytes: disk.allocated_bytes,
         });
         return;
       }
@@ -695,7 +693,7 @@ class MockPumiceHttpServer {
         this.sendError(res, 404, "NOT_FOUND", `branch ${branchName} not found`);
         return;
       }
-      this.sendJson(res, 200, { branch: branchName });
+      this.sendJson(res, 200, { deleted: true });
       return;
     }
     if (method === "POST" && path === "/v1/workspaces/diff") {
@@ -1322,6 +1320,8 @@ describe("@pumice/sdk PumiceClient", () => {
 
     const snap = await client.snapshotDisk("build-cache", "v1");
     assert.equal(snap.clone_method, DiskCloneMethod.REFLINK);
+    assert.equal(snap.disk.id, "build-cache");
+    assert.equal(snap.snapshot_id, "v1");
 
     const cloned = await client.cloneDisk("build-cache", "build-cache-2", {
       source_snapshot_id: "v1",
@@ -1332,7 +1332,7 @@ describe("@pumice/sdk PumiceClient", () => {
     assert.equal(rolled.disk.id, "build-cache");
 
     const del1 = await client.deleteDisk("build-cache");
-    assert.equal(del1.removed, true);
+    assert.equal(del1.deleted, true);
     await client.deleteDisk("build-cache-2");
     assert.deepEqual(await client.listDisks(), []);
 
@@ -1383,7 +1383,7 @@ describe("@pumice/sdk PumiceClient", () => {
     assert.equal(merged.git_branch, "pumice/out");
 
     const delBranch = await client.deleteWorkspaceBranch("pumice/agent-fix");
-    assert.equal(delBranch.branch, "pumice/agent-fix");
+    assert.equal(delBranch.deleted, true);
   });
 
   it("builds deterministic cycle-safe checkpoint trees", () => {

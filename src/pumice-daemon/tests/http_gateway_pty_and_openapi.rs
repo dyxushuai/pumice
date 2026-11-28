@@ -487,7 +487,7 @@ async fn active_pty_session_list_and_close_via_http_and_null_fields_and_merge_ba
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["session_id"], "sess-http-1");
     assert_eq!(sessions[0]["sandbox_id"], "sb-http-pty");
-    assert_eq!(sessions[0]["state"], "attached");
+    assert_eq!(sessions[0]["state"], "ATTACHED");
     assert_eq!(sessions[0]["cols"], 80);
     assert_eq!(sessions[0]["rows"], 24);
     assert_eq!(sessions[0]["argv"], json!(["/bin/sh"]));
@@ -619,8 +619,8 @@ async fn active_pty_session_list_and_close_via_http_and_null_fields_and_merge_ba
             "target_ref": "feature/encoded-slash",
             "host_dir": target_host_dir.to_str().unwrap(),
             "dry_run": false,
-            "drift_policy": "fail_on_conflict",
-            "git_mode": "none"
+            "drift_policy": "FAIL_ON_CONFLICT",
+            "git_mode": "NONE"
         })),
     )
     .await;
