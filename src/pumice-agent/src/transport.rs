@@ -6,13 +6,12 @@
 
 use std::collections::VecDeque;
 use std::ffi::CString;
-use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::{Duration, Instant};
+use std::{io, thread};
 
 use pumice_proto::wire::{Frame, HEADER_LEN, MAX_FRAME_LEN, WIRE_MAGIC, WireError};
 
@@ -111,7 +110,8 @@ impl PortChannel {
     /// Adopt a pre-opened file descriptor (e.g., an inherited `socketpair` FD in host tests).
     ///
     /// # Safety
-    /// Caller guarantees `raw_fd` is a valid, open file descriptor owned exclusively by this channel.
+    /// Caller guarantees `raw_fd` is a valid, open file descriptor owned exclusively by this
+    /// channel.
     pub unsafe fn from_raw_fd(raw_fd: RawFd) -> io::Result<Self> {
         set_nonblock_cloexec(raw_fd)?;
         // SAFETY: ownership transferred by caller contract.
@@ -211,20 +211,23 @@ impl PortChannel {
     pub fn read_frames(&mut self) -> (Vec<Frame>, Vec<WireError>) {
         let mut scratch = [0u8; 16 * 1024];
         loop {
-            // SAFETY: valid open fd and writable stack buffer.
+            let avail = MAX_RX_BUFFER.saturating_sub(self.rx_buf.len());
+            if avail == 0 {
+                // Leave excess buffered in the kernel until complete frames above are drained;
+                // under level-triggered EPOLLIN the next turn finishes draining cleanly.
+                break;
+            }
+            let to_read = scratch.len().min(avail);
+            // SAFETY: valid open fd and writable stack buffer up to `to_read <= scratch.len()`.
             let n = unsafe {
                 libc::read(
                     self.fd.as_raw_fd(),
                     scratch.as_mut_ptr().cast::<libc::c_void>(),
-                    scratch.len(),
+                    to_read,
                 )
             };
             if n > 0 {
                 let count = usize::try_from(n).unwrap_or(0);
-                if self.rx_buf.len().saturating_add(count) > MAX_RX_BUFFER {
-                    // Defensive cap against unbounded garbage without magic bytes.
-                    self.rx_buf.clear();
-                }
                 self.rx_buf.extend_from_slice(&scratch[..count]);
             } else if n == 0 {
                 self.peer_eof = true;
@@ -342,9 +345,11 @@ pub fn set_nonblock_cloexec(fd: RawFd) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use pumice_proto::wire::{FLAG_NONE, MsgType, Ping};
     use std::io::Write;
+
+    use pumice_proto::wire::{FLAG_NONE, MsgType, Ping};
+
+    use super::*;
 
     #[test]
     fn partial_read_and_malformed_resync() {
@@ -403,5 +408,39 @@ mod tests {
         );
         assert_eq!(discover_virtio_port_in(&sysfs, &dev, "missing"), None);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn burst_larger_than_max_rx_buffer_decodes_without_dropping_frames() {
+        let (mut host, guest_sock) = UnixStream::pair().unwrap();
+        let guest_fd: OwnedFd = guest_sock.into();
+        set_nonblock_cloexec(guest_fd.as_raw_fd()).unwrap();
+        let mut ch = PortChannel::from_owned_fd(guest_fd);
+
+        let payload = vec![0x42u8; 200 * 1024];
+        let writer = std::thread::spawn(move || {
+            for seq in 0..6u64 {
+                let f = Frame::new(MsgType::ExecStdin, FLAG_NONE, 1, 900 + seq, payload.clone())
+                    .unwrap();
+                host.write_all(&f.encode().unwrap()).unwrap();
+            }
+        });
+
+        let mut decoded = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while decoded.len() < 6 && Instant::now() < deadline {
+            let (frames, errs) = ch.read_frames();
+            assert!(errs.is_empty(), "unexpected wire errors: {errs:?}");
+            decoded.extend(frames);
+            if decoded.len() < 6 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(decoded.len(), 6);
+        for (i, frame) in decoded.iter().enumerate() {
+            assert_eq!(frame.header.req_id, 900 + i as u64);
+            assert_eq!(frame.payload.len(), 200 * 1024);
+        }
     }
 }
