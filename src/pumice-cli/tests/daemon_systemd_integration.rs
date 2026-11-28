@@ -628,4 +628,310 @@ mod tests {
             "expected clear systemctl/user-bus diagnostic on uninstall, got: {uninstall_stderr}"
         );
     }
+
+    #[tokio::test]
+    async fn http_gateway_flags_dry_run_install_and_systemd_analyze_verify() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let unit_dir = tmp.path().join("systemd/user");
+        let socket = tmp.path().join("run/pumiced.sock");
+        let pumiced_bin = tmp.path().join("bin/pumiced");
+        create_dummy_executable(&pumiced_bin);
+
+        let socket_s = socket.to_string_lossy().into_owned();
+        let unit_dir_s = unit_dir.to_string_lossy().into_owned();
+        let pumiced_s = pumiced_bin.to_string_lossy().into_owned();
+
+        // 1. Dry-run allows a not-yet-created token file path and renders --http-addr + EnvironmentFile=.
+        let future_token = tmp.path().join("future-http-token.env");
+        let future_token_s = future_token.to_string_lossy().into_owned();
+        let dry_out = run_pumice_with_env(
+            &socket,
+            &[
+                "daemon",
+                "install",
+                "--dry-run",
+                "--json",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &pumiced_s,
+                "--http-addr",
+                "127.0.0.1:8080",
+                "--http-auth-token-file",
+                &future_token_s,
+            ],
+            &[],
+        )
+        .await;
+        assert!(
+            dry_out.status.success(),
+            "dry-run with HTTP flags failed: {}",
+            String::from_utf8_lossy(&dry_out.stderr)
+        );
+        let dry_json: Value = serde_json::from_slice(&dry_out.stdout).expect("parse dry-run json");
+        assert_eq!(dry_json["http_addr"], "127.0.0.1:8080");
+        assert_eq!(dry_json["http_auth_token_file"], future_token_s);
+        let dry_unit = dry_json["unit_content"]
+            .as_str()
+            .expect("unit_content string");
+        let dry_exec = dry_unit
+            .lines()
+            .find(|l| l.starts_with("ExecStart="))
+            .expect("ExecStart line");
+        assert!(dry_exec.contains("--http-addr 127.0.0.1:8080"));
+        assert!(!dry_exec.contains("--http-auth-token"));
+        assert!(dry_unit.contains(&format!("EnvironmentFile={future_token_s}\n")));
+
+        // 2. Real --no-enable install with IPv6 loopback and special-char chmod 0600 token file.
+        let special_token_dir = tmp.path().join("token dir 100%$VAR");
+        fs::create_dir_all(&special_token_dir).expect("create special token dir");
+        let token_file = special_token_dir.join("http-token.env");
+        let secret_value = "pumice-secret-token-should-never-appear-in-unit";
+        fs::write(
+            &token_file,
+            format!("PUMICE_HTTP_AUTH_TOKEN={secret_value}\n"),
+        )
+        .expect("write token file");
+        fs::set_permissions(&token_file, fs::Permissions::from_mode(0o600))
+            .expect("chmod 0600 token file");
+        let token_file_s = token_file.to_string_lossy().into_owned();
+
+        let install_out = run_pumice_with_env(
+            &socket,
+            &[
+                "daemon",
+                "install",
+                "--no-enable",
+                "--json",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &pumiced_s,
+                "--http-addr",
+                "[::1]:8443",
+                "--http-auth-token-file",
+                &token_file_s,
+            ],
+            &[],
+        )
+        .await;
+        assert!(
+            install_out.status.success(),
+            "install with HTTP flags failed: {}",
+            String::from_utf8_lossy(&install_out.stderr)
+        );
+
+        let unit_path = unit_dir.join("pumiced.service");
+        let unit_text = fs::read_to_string(&unit_path).expect("read installed unit");
+        assert!(unit_text.contains("--http-addr \"[::1]:8443\""));
+        assert!(!unit_text.contains(secret_value));
+        assert!(!unit_text.contains("--http-auth-token"));
+        let expected_env_file = format!("EnvironmentFile={}\n", token_file_s.replace('%', "%%"));
+        assert!(
+            unit_text.contains(&expected_env_file),
+            "expected {expected_env_file:?} in:\n{unit_text}"
+        );
+
+        if let Ok(verify) = Command::new("systemd-analyze")
+            .args(["--user", "verify"])
+            .arg(&unit_path)
+            .output()
+            .await
+        {
+            let verify_stderr = String::from_utf8_lossy(&verify.stderr);
+            assert!(
+                verify.status.success(),
+                "systemd-analyze --user verify failed: stdout={} stderr={verify_stderr}\nunit:\n{unit_text}",
+                String::from_utf8_lossy(&verify.stdout),
+            );
+            assert!(
+                !verify_stderr.contains("ignoring:"),
+                "systemd-analyze emitted ignoring warning: {verify_stderr}\nunit:\n{unit_text}"
+            );
+        }
+
+        // 3. Relative --http-auth-token-file resolves against current_dir.
+        let rel_token = tmp.path().join("rel-token.env");
+        fs::write(&rel_token, "PUMICE_HTTP_AUTH_TOKEN=rel\n").expect("write rel token");
+        fs::set_permissions(&rel_token, fs::Permissions::from_mode(0o400))
+            .expect("chmod 0400 rel token");
+        let rel_out = Command::new(pumice_bin())
+            .current_dir(tmp.path())
+            .arg("--socket")
+            .arg(&socket_s)
+            .args([
+                "daemon",
+                "install",
+                "--no-enable",
+                "--force",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &pumiced_s,
+                "--http-addr",
+                "127.0.0.1:8081",
+                "--http-auth-token-file",
+                "rel-token.env",
+            ])
+            .output()
+            .await
+            .expect("spawn pumice with relative token path");
+        assert!(
+            rel_out.status.success(),
+            "relative token install failed: {}",
+            String::from_utf8_lossy(&rel_out.stderr)
+        );
+        let rel_unit = fs::read_to_string(&unit_path).expect("read rel unit");
+        assert!(rel_unit.contains(&format!("EnvironmentFile={}\n", rel_token.display())));
+    }
+
+    #[tokio::test]
+    async fn http_gateway_flags_validation_and_token_file_permissions() {
+        let tmp = TempDir::new().expect("create tempdir");
+        let unit_dir = tmp.path().join("units");
+        let unit_file = unit_dir.join("pumiced.service");
+        let socket = tmp.path().join("pumiced.sock");
+        let pumiced_bin = tmp.path().join("pumiced");
+        create_dummy_executable(&pumiced_bin);
+
+        let unit_dir_s = unit_dir.to_string_lossy().into_owned();
+        let pumiced_s = pumiced_bin.to_string_lossy().into_owned();
+
+        // Non-loopback --http-addr rejected.
+        for bad_addr in ["0.0.0.0:8080", "192.168.1.50:8080", "[::]:8080"] {
+            let out = run_pumice_with_env(
+                &socket,
+                &[
+                    "daemon",
+                    "install",
+                    "--dry-run",
+                    "--unit-dir",
+                    &unit_dir_s,
+                    "--pumiced-bin",
+                    &pumiced_s,
+                    "--http-addr",
+                    bad_addr,
+                ],
+                &[],
+            )
+            .await;
+            assert!(
+                !out.status.success(),
+                "expected non-loopback rejection for {bad_addr}"
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
+        }
+
+        // Control chars / newlines in --http-auth-token-file rejected.
+        for bad_path in [
+            "/tmp/token.env\nExecStart=/bin/sh",
+            "/tmp/token.env\rExecStart=/bin/sh",
+            "/tmp/token.env\ttab",
+        ] {
+            let out = run_pumice_with_env(
+                &socket,
+                &[
+                    "daemon",
+                    "install",
+                    "--dry-run",
+                    "--unit-dir",
+                    &unit_dir_s,
+                    "--pumiced-bin",
+                    &pumiced_s,
+                    "--http-auth-token-file",
+                    bad_path,
+                ],
+                &[],
+            )
+            .await;
+            assert!(
+                !out.status.success(),
+                "expected control-char rejection for {bad_path:?}"
+            );
+            assert!(String::from_utf8_lossy(&out.stderr).contains("control character"));
+        }
+
+        // Non-dry-run missing token file rejected without creating unit file.
+        let missing = tmp.path().join("missing-token.env");
+        let missing_s = missing.to_string_lossy().into_owned();
+        let missing_out = run_pumice_with_env(
+            &socket,
+            &[
+                "daemon",
+                "install",
+                "--no-enable",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &pumiced_s,
+                "--http-auth-token-file",
+                &missing_s,
+            ],
+            &[],
+        )
+        .await;
+        assert!(!missing_out.status.success());
+        assert!(String::from_utf8_lossy(&missing_out.stderr).contains("does not exist"));
+        assert!(!unit_file.exists());
+
+        // Directory as token file rejected without creating unit file.
+        let token_dir = tmp.path().join("token_dir");
+        fs::create_dir(&token_dir).expect("create token dir");
+        fs::set_permissions(&token_dir, fs::Permissions::from_mode(0o700)).expect("chmod dir");
+        let token_dir_s = token_dir.to_string_lossy().into_owned();
+        let dir_out = run_pumice_with_env(
+            &socket,
+            &[
+                "daemon",
+                "install",
+                "--no-enable",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &pumiced_s,
+                "--http-auth-token-file",
+                &token_dir_s,
+            ],
+            &[],
+        )
+        .await;
+        assert!(!dir_out.status.success());
+        assert!(String::from_utf8_lossy(&dir_out.stderr).contains("regular file"));
+        assert!(!unit_file.exists());
+
+        // Overly permissive group/world modes rejected with actionable chmod 600 hint.
+        let token_file = tmp.path().join("http-token.env");
+        fs::write(&token_file, "PUMICE_HTTP_AUTH_TOKEN=dev\n").expect("write token");
+        let token_file_s = token_file.to_string_lossy().into_owned();
+        for bad_mode in [0o644, 0o640, 0o604, 0o601] {
+            fs::set_permissions(&token_file, fs::Permissions::from_mode(bad_mode))
+                .expect("chmod bad mode");
+            let perm_out = run_pumice_with_env(
+                &socket,
+                &[
+                    "daemon",
+                    "install",
+                    "--no-enable",
+                    "--unit-dir",
+                    &unit_dir_s,
+                    "--pumiced-bin",
+                    &pumiced_s,
+                    "--http-auth-token-file",
+                    &token_file_s,
+                ],
+                &[],
+            )
+            .await;
+            assert!(
+                !perm_out.status.success(),
+                "expected permission rejection for mode {bad_mode:04o}"
+            );
+            let stderr = String::from_utf8_lossy(&perm_out.stderr);
+            assert!(
+                stderr.contains("chmod 600"),
+                "expected chmod 600 hint for {bad_mode:04o}: {stderr}"
+            );
+            assert!(!unit_file.exists());
+        }
+    }
 }
