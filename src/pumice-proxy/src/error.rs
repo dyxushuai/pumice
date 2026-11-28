@@ -220,6 +220,10 @@ pub enum TlsError {
     #[error("failed to build TLS configuration: {0}")]
     RustlsConfig(String),
 
+    /// Upstream or guest TLS handshake failed or timed out.
+    #[error("TLS handshake failed: {0}")]
+    Handshake(String),
+
     /// Failed to generate or sign an ephemeral CA or leaf X.509 certificate.
     #[error("certificate generation failed: {0}")]
     CertGeneration(String),

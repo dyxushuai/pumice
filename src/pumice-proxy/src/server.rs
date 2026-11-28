@@ -904,6 +904,9 @@ async fn handle_mitm_http_request(
 ) -> Response<Full<Bytes>> {
     state.metrics.requests_total.fetch_add(1, Ordering::Relaxed);
     let method = req.method().clone();
+    // Always consume the pre-connected CONNECT upstream socket on Request 1 so an early
+    // rejection (400/403/408/413) never leaves a stale socket for a subsequent request.
+    let preconnected = first_upstream.lock().await.take();
 
     let Some(profile) = state.profile_source.resolve(&state.sandbox_id) else {
         state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
@@ -1001,7 +1004,6 @@ async fn handle_mitm_http_request(
         Err(resp) => return *resp,
     };
 
-    let preconnected = first_upstream.lock().await.take();
     execute_upstream_http_exchange(
         &state,
         &profile,
@@ -1199,69 +1201,14 @@ async fn execute_upstream_http_exchange(
         return secret_injection_error_response(state, &method, &host, port, err);
     }
 
-    let upstream_stream = if let Some(tls_stream) = preconnected_tls {
-        UpstreamStream::Tls(Box::new(tls_stream))
-    } else {
-        // Resolve DNS once and validate every IP against SSRF/private-IP guards.
-        let validated_addrs = match resolve_and_validate(
-            state.resolver.as_ref(),
-            profile.policy(),
-            &host,
-            port,
-        )
-        .await
-        {
-            Ok(addrs) => addrs,
-            Err(err) => return validation_error_response(state, &method, &host, port, err),
-        };
-
-        // Dial pinned upstream IP (and complete TLS handshake when upgrading) BEFORE materializing
-        // real credentials into request buffers or counting `secrets_injected`.
-        let (tcp_stream, _connected_addr) =
-            match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
-                Ok(pair) => pair,
-                Err(reason) => {
-                    state
-                        .metrics
-                        .upstream_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    state.record_audit(
-                        &method,
-                        &host,
-                        port,
-                        AuditDecision::UpstreamError { reason },
-                    );
-                    return text_response(StatusCode::BAD_GATEWAY, "failed to connect to upstream");
-                }
-            };
-
-        if use_tls {
-            match state
-                .upstream_tls
-                .connect_stream(tcp_stream, &host, state.limits.connect_timeout)
-                .await
-            {
-                Ok(tls_stream) => UpstreamStream::Tls(Box::new(tls_stream)),
-                Err(err) => {
-                    state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
-                    state
-                        .metrics
-                        .upstream_errors
-                        .fetch_add(1, Ordering::Relaxed);
-                    state.record_audit(
-                        &method,
-                        &host,
-                        port,
-                        AuditDecision::UpstreamError {
-                            reason: err.to_string(),
-                        },
-                    );
-                    return text_response(StatusCode::BAD_GATEWAY, "upstream TLS handshake failed");
-                }
-            }
-        } else {
-            UpstreamStream::Plain(tcp_stream)
-        }
+    let usable_preconnected = preconnected_tls.filter(|tls| !is_tcp_stream_closed(tls.get_ref().0));
+    let mut used_preconnected = usable_preconnected.is_some();
+    let mut upstream_stream = match usable_preconnected {
+        Some(tls_stream) => UpstreamStream::Tls(Box::new(tls_stream)),
+        None => match dial_upstream_stream(state, profile, &method, &host, port, use_tls).await {
+            Ok(stream) => stream,
+            Err(resp) => return *resp,
+        },
     };
 
     // Phase 2: inject real secrets in-flight strictly after policy, SSRF, and upstream dial/TLS
@@ -1294,33 +1241,49 @@ async fn execute_upstream_http_exchange(
         headers.insert(CONTENT_LENGTH, hv);
     }
 
-    let upstream_resp = match forward_http1(
-        upstream_stream,
-        method.clone(),
-        origin_uri,
-        headers,
-        body,
-        state.limits.request_timeout,
-        state.limits.max_response_body_bytes,
-    )
-    .await
-    {
-        Ok(resp) => resp,
-        Err(reason) => {
-            let scrubbed_reason = profile.vault().scrub_text(&injection_report, &reason);
-            state
-                .metrics
-                .upstream_errors
-                .fetch_add(1, Ordering::Relaxed);
-            state.record_audit(
-                &method,
-                &host,
-                port,
-                AuditDecision::UpstreamError {
-                    reason: scrubbed_reason,
-                },
-            );
-            return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP forwarding failed");
+    let upstream_resp = loop {
+        let attempt = forward_http1(
+            upstream_stream,
+            method.clone(),
+            origin_uri.clone(),
+            headers.clone(),
+            body.clone(),
+            state.limits.request_timeout,
+            state.limits.max_response_body_bytes,
+        )
+        .await;
+
+        match attempt {
+            Ok(resp) => break resp,
+            Err(ForwardFailure::Transport(_)) if used_preconnected && method.is_idempotent() => {
+                // RFC 9112 §6.3.2: if the pre-connected CONNECT upstream socket closed before
+                // serving an idempotent Request 1 (for example TLS 1.3 NewSessionTicket followed
+                // by server idle EOF), transparently re-dial once with full SSRF validation.
+                used_preconnected = false;
+                upstream_stream =
+                    match dial_upstream_stream(state, profile, &method, &host, port, use_tls).await
+                    {
+                        Ok(stream) => stream,
+                        Err(resp) => return *resp,
+                    };
+            }
+            Err(err) => {
+                let reason = err.into_message();
+                let scrubbed_reason = profile.vault().scrub_text(&injection_report, &reason);
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    &method,
+                    &host,
+                    port,
+                    AuditDecision::UpstreamError {
+                        reason: scrubbed_reason,
+                    },
+                );
+                return text_response(StatusCode::BAD_GATEWAY, "upstream HTTP forwarding failed");
+            }
         }
     };
 
@@ -1388,6 +1351,74 @@ async fn execute_upstream_http_exchange(
     builder
         .body(Full::new(resp_body))
         .unwrap_or_else(|_| text_response(StatusCode::BAD_GATEWAY, "failed to encode response"))
+}
+
+async fn dial_upstream_stream(
+    state: &ProxyState,
+    profile: &SandboxProfile,
+    method: &Method,
+    host: &str,
+    port: u16,
+    use_tls: bool,
+) -> Result<UpstreamStream, Box<Response<Full<Bytes>>>> {
+    let validated_addrs =
+        resolve_and_validate(state.resolver.as_ref(), profile.policy(), host, port)
+            .await
+            .map_err(|err| Box::new(validation_error_response(state, method, host, port, err)))?;
+
+    let (tcp_stream, _connected_addr) =
+        match connect_pinned(&validated_addrs, state.limits.connect_timeout).await {
+            Ok(pair) => pair,
+            Err(reason) => {
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(method, host, port, AuditDecision::UpstreamError { reason });
+                return Err(Box::new(text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "failed to connect to upstream",
+                )));
+            }
+        };
+
+    if use_tls {
+        match state
+            .upstream_tls
+            .connect_stream(tcp_stream, host, state.limits.connect_timeout)
+            .await
+        {
+            Ok(tls_stream) => Ok(UpstreamStream::Tls(Box::new(tls_stream))),
+            Err(err) => {
+                state.metrics.tls_errors.fetch_add(1, Ordering::Relaxed);
+                state
+                    .metrics
+                    .upstream_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                state.record_audit(
+                    method,
+                    host,
+                    port,
+                    AuditDecision::UpstreamError {
+                        reason: err.to_string(),
+                    },
+                );
+                Err(Box::new(text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream TLS handshake failed",
+                )))
+            }
+        }
+    } else {
+        Ok(UpstreamStream::Plain(tcp_stream))
+    }
+}
+
+fn is_tcp_stream_closed(stream: &TcpStream) -> bool {
+    let mut buf = [0u8; 1];
+    let mut fut = std::pin::pin!(stream.peek(&mut buf));
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(0) | Err(_)))
 }
 
 enum UpstreamStream {
@@ -1572,6 +1603,19 @@ fn secret_injection_error_response(
     )
 }
 
+enum ForwardFailure {
+    Transport(String),
+    Other(String),
+}
+
+impl ForwardFailure {
+    fn into_message(self) -> String {
+        match self {
+            Self::Transport(msg) | Self::Other(msg) => msg,
+        }
+    }
+}
+
 async fn forward_http1<S>(
     stream: S,
     method: Method,
@@ -1580,15 +1624,18 @@ async fn forward_http1<S>(
     body: Bytes,
     request_timeout: std::time::Duration,
     max_response_body_bytes: usize,
-) -> Result<(StatusCode, HeaderMap, Bytes), String>
+) -> Result<(StatusCode, HeaderMap, Bytes), ForwardFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let fut = async move {
         let io = TokioIo::new(stream);
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-            .await
-            .map_err(|err| format!("upstream HTTP/1 handshake failed: {err}"))?;
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(io)
+                .await
+                .map_err(|err| {
+                    ForwardFailure::Transport(format!("upstream HTTP/1 handshake failed: {err}"))
+                })?;
 
         let _conn_guard = AbortOnDrop(tokio::spawn(async move {
             let _ = conn.await;
@@ -1598,23 +1645,25 @@ where
         if let Some(map) = req_builder.headers_mut() {
             *map = headers;
         }
-        let upstream_req = req_builder
-            .body(Full::new(body))
-            .map_err(|err| format!("failed to build upstream request: {err}"))?;
+        let upstream_req = req_builder.body(Full::new(body)).map_err(|err| {
+            ForwardFailure::Other(format!("failed to build upstream request: {err}"))
+        })?;
 
         let resp = sender
             .send_request(upstream_req)
             .await
-            .map_err(|err| format!("upstream request failed: {err}"))?;
+            .map_err(|err| ForwardFailure::Transport(format!("upstream request failed: {err}")))?;
 
         let status = resp.status();
         let resp_headers = resp.headers().clone();
         let resp_body = collect_limited_body(resp.into_body(), max_response_body_bytes)
             .await
             .map_err(|err| match err {
-                BodyLimitFailure::TooLarge => "upstream response body exceeded limit".to_owned(),
+                BodyLimitFailure::TooLarge => {
+                    ForwardFailure::Other("upstream response body exceeded limit".to_owned())
+                }
                 BodyLimitFailure::Transport(msg) => {
-                    format!("failed reading upstream response body: {msg}")
+                    ForwardFailure::Other(format!("failed reading upstream response body: {msg}"))
                 }
             })?;
 
@@ -1623,7 +1672,7 @@ where
 
     timeout(request_timeout, fut)
         .await
-        .map_err(|_| "upstream request timed out".to_owned())?
+        .map_err(|_| ForwardFailure::Other("upstream request timed out".to_owned()))?
 }
 
 enum BodyLimitFailure {

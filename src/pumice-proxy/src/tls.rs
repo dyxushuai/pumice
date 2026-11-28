@@ -383,8 +383,8 @@ impl UpstreamTlsConfig {
         let connector = TlsConnector::from(Arc::clone(&self.client_config));
         timeout(connect_timeout, connector.connect(server_name, stream))
             .await
-            .map_err(|_| TlsError::RustlsConfig("upstream TLS handshake timed out".to_owned()))?
-            .map_err(|err| TlsError::RustlsConfig(format!("upstream TLS handshake failed: {err}")))
+            .map_err(|_| TlsError::Handshake("upstream TLS handshake timed out".to_owned()))?
+            .map_err(|err| TlsError::Handshake(format!("upstream TLS handshake failed: {err}")))
     }
 }
 
@@ -441,8 +441,9 @@ impl UpstreamTlsConfigBuilder {
     }
 
     /// Append a DER-encoded X.509 root CA certificate.
-    pub fn add_custom_ca_der(&mut self, der: CertificateDer<'static>) -> &mut Self {
-        self.custom_roots.push(der);
+    pub fn add_custom_ca_der(&mut self, der: impl AsRef<[u8]>) -> &mut Self {
+        self.custom_roots
+            .push(CertificateDer::from(der.as_ref().to_vec()));
         self
     }
 
@@ -539,15 +540,18 @@ struct CachedLeafCert {
 
 struct LeafCertCache {
     capacity: usize,
+    refresh_margin: Duration,
     order: VecDeque<String>,
     entries: HashMap<String, CachedLeafCert>,
 }
 
 impl LeafCertCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, leaf_validity: Duration) -> Self {
         let cap = capacity.max(1);
+        let refresh_margin = LEAF_REFRESH_MARGIN.min(leaf_validity / 4);
         Self {
             capacity: cap,
+            refresh_margin,
             order: VecDeque::with_capacity(cap),
             entries: HashMap::with_capacity(cap),
         }
@@ -555,7 +559,7 @@ impl LeafCertCache {
 
     fn get_valid(&mut self, host: &str, now: SystemTime) -> Option<Arc<CertifiedKey>> {
         let entry = self.entries.get(host)?;
-        let refresh_deadline = now.checked_add(LEAF_REFRESH_MARGIN).unwrap_or(now);
+        let refresh_deadline = now.checked_add(self.refresh_margin).unwrap_or(now);
         if entry.expires_at <= refresh_deadline {
             self.entries.remove(host);
             self.order.retain(|k| k != host);
@@ -592,6 +596,7 @@ struct MitmCaInner {
     sha256_fingerprint_hex: String,
     ca_cert_pem: String,
     ca_cert_der: CertificateDer<'static>,
+    ca_not_after: SystemTime,
     signing: CaSigningMaterial,
     leaf_validity: Duration,
     max_cached_leaf_certs: usize,
@@ -685,10 +690,14 @@ impl EphemeralMitmCa {
                 sha256_fingerprint_hex,
                 ca_cert_pem,
                 ca_cert_der,
+                ca_not_after: not_after,
                 signing: CaSigningMaterial { ca_params, ca_key },
                 leaf_validity: config.leaf_validity,
                 max_cached_leaf_certs,
-                leaf_cache: Mutex::new(LeafCertCache::new(max_cached_leaf_certs)),
+                leaf_cache: Mutex::new(LeafCertCache::new(
+                    max_cached_leaf_certs,
+                    config.leaf_validity,
+                )),
                 leaf_minted_total: AtomicU64::new(0),
                 provider: Arc::new(aws_lc_default_provider()),
             }),
@@ -705,8 +714,8 @@ impl EphemeralMitmCa {
 
     /// Return the exportable public root CA certificate in DER format.
     #[must_use]
-    pub fn root_cert_der(&self) -> &CertificateDer<'static> {
-        &self.inner.ca_cert_der
+    pub fn root_cert_der(&self) -> &[u8] {
+        self.inner.ca_cert_der.as_ref()
     }
 
     /// Return a non-sensitive metadata snapshot for this CA and its leaf cache.
@@ -789,12 +798,18 @@ impl EphemeralMitmCa {
         normalized_host: &str,
         now: SystemTime,
     ) -> Result<(Arc<CertifiedKey>, SystemTime), TlsError> {
+        if now >= self.inner.ca_not_after {
+            return Err(TlsError::CertGeneration(
+                "ephemeral MITM root CA has expired".to_owned(),
+            ));
+        }
         let not_before = now
             .checked_sub(CERT_NOT_BEFORE_BACKDATE)
             .unwrap_or(SystemTime::UNIX_EPOCH);
-        let not_after = now.checked_add(self.inner.leaf_validity).ok_or_else(|| {
+        let requested_not_after = now.checked_add(self.inner.leaf_validity).ok_or_else(|| {
             TlsError::CertGeneration("leaf certificate validity duration overflow".to_owned())
         })?;
+        let not_after = requested_not_after.min(self.inner.ca_not_after);
 
         let san = match normalized_host.parse::<IpAddr>() {
             Ok(ip) => SanType::IpAddress(ip),
@@ -919,7 +934,7 @@ impl ProxyTlsInspector {
     /// Export the ephemeral MITM root CA certificate in DER format.
     #[must_use]
     pub fn mitm_root_cert_der(&self) -> Option<&[u8]> {
-        self.mitm_ca.as_ref().map(|ca| ca.root_cert_der().as_ref())
+        self.mitm_ca.as_ref().map(EphemeralMitmCa::root_cert_der)
     }
 
     /// Snapshot metadata and bounded leaf-cache counters for the active MITM root CA.
@@ -1009,5 +1024,63 @@ mod tests {
         assert!(kp.serialized_der().iter().any(|&b| b != 0));
         kp.zeroize();
         assert!(kp.serialized_der().iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn short_leaf_validity_caches_hits_and_clamps_to_ca_validity() {
+        let ca = EphemeralMitmCa::generate(MitmCaConfig {
+            ca_validity: Duration::from_secs(600),
+            leaf_validity: Duration::from_secs(60),
+            max_cached_leaf_certs: 4,
+            ..Default::default()
+        })
+        .expect("generate CA");
+
+        // Short leaf_validity (60s < 300s default margin) must still hit the cache!
+        let k1 = ca.mint_or_get_leaf("api.example.com").expect("leaf 1");
+        let k2 = ca.mint_or_get_leaf("api.example.com").expect("leaf 2");
+        assert!(Arc::ptr_eq(&k1, &k2));
+        assert_eq!(ca.ca_info().leaf_minted_total, 1);
+
+        // Leaf not_after must clamp to ca_not_after when leaf_validity > ca_validity.
+        let clamped_ca = EphemeralMitmCa::generate(MitmCaConfig {
+            ca_validity: Duration::from_secs(30),
+            leaf_validity: Duration::from_secs(3600),
+            max_cached_leaf_certs: 2,
+            ..Default::default()
+        })
+        .expect("generate clamped CA");
+        let (_cert, expires_at) = clamped_ca
+            .mint_leaf_uncached("clamped.example.com", SystemTime::now())
+            .expect("clamped leaf");
+        assert!(expires_at <= clamped_ca.inner.ca_not_after);
+
+        // add_custom_ca_der works with raw &[u8] from root_cert_der() without foreign types.
+        let mut builder = UpstreamTlsConfig::builder();
+        builder.root_policy(RootTrustPolicy::CustomOnly);
+        builder.add_custom_ca_der(ca.root_cert_der());
+        let upstream = builder.build().expect("custom DER trust store");
+        assert_eq!(upstream.custom_root_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn upstream_tls_handshake_timeout_returns_handshake_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let _accept = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.expect("accept");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let cfg = UpstreamTlsConfig::webpki_default().expect("cfg");
+        let err = cfg
+            .connect_stream(stream, "api.openai.com", Duration::from_millis(50))
+            .await
+            .expect_err("silent peer must time out");
+        assert!(matches!(err, TlsError::Handshake(_)), "got {err:?}");
+        assert!(err.to_string().contains("TLS handshake failed"));
     }
 }

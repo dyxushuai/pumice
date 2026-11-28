@@ -1343,4 +1343,459 @@ mod tests {
             .expect("wait");
         assert!(exit.success());
     }
+
+    #[tokio::test]
+    async fn mode1_matched_hosts_preserves_plain_http_and_all_allowlisted_works_over_unix_socket() {
+        let pki = TestPki::new("Mode1 Mixed CA");
+        let https_upstream =
+            MockHttpsUpstream::spawn(pki.server_config_for_hosts(&["tls.example"])).await;
+
+        // Plain HTTP upstream for non-upgraded allowlisted host.
+        let plain_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind plain");
+        let plain_port = plain_listener.local_addr().expect("addr").port();
+        let plain_hits = Arc::new(AtomicUsize::new(0));
+        let plain_hits_bg = Arc::clone(&plain_hits);
+        let plain_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = plain_listener.accept().await else {
+                    break;
+                };
+                let hits = Arc::clone(&plain_hits_bg);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(stream);
+                    let svc = service_fn(move |_req: Request<Incoming>| {
+                        let hits_r = Arc::clone(&hits);
+                        async move {
+                            hits_r.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(b"plain-ok")))
+                                    .expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "tls.example".parse().expect("host"),
+                PortFilter::exact(https_upstream.port()).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "plain.example".parse().expect("host"),
+                PortFilter::exact(plain_port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::MatchedHosts {
+                rules: vec![
+                    UpstreamTlsRule::with_port(
+                        "tls.example".parse().expect("host"),
+                        https_upstream.port(),
+                    )
+                    .expect("port"),
+                ],
+            },
+            MitmPolicy::Disabled,
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("tls.example", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("plain.example", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode1-mixed").expect("id"),
+            SandboxProfile::with_tls(policy_builder.build(), SecretVault::empty(), tls_policy),
+        );
+        builder
+            .resolver(Arc::new(resolver.clone()))
+            .upstream_tls(pki.upstream_tls_custom_only());
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn");
+
+        // Matched host upgrades to TLS.
+        let tls_req = "GET http://tls.example/hello HTTP/1.1\r\nHost: tls.example\r\nConnection: \
+                       close\r\n\r\n";
+        let tls_resp = send_raw_http_tcp(handle.local_addr(), tls_req).await;
+        assert!(tls_resp.starts_with("HTTP/1.1 200 OK"), "{tls_resp}");
+        assert_eq!(https_upstream.hit_count(), 1);
+
+        // Non-matched allowlisted host stays plain HTTP.
+        let plain_req = format!(
+            "GET http://plain.example:{plain_port}/plain HTTP/1.1\r\nHost: \
+             plain.example:{plain_port}\r\nConnection: close\r\n\r\n"
+        );
+        let plain_resp = send_raw_http_tcp(handle.local_addr(), &plain_req).await;
+        assert!(plain_resp.starts_with("HTTP/1.1 200 OK"), "{plain_resp}");
+        assert!(plain_resp.ends_with("plain-ok"), "{plain_resp}");
+        assert_eq!(plain_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(handle.metrics().tls_upgrades, 1);
+        handle.shutdown().await;
+        plain_task.abort();
+
+        // Also verify AllAllowlisted over a Unix domain socket (zero-root proxy tunnel).
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let uds_path = tmp.path().join("mode1.sock");
+        let all_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::AllAllowlisted {
+                overrides: Vec::new(),
+            },
+            MitmPolicy::Disabled,
+        );
+        let mut policy2 = EgressPolicy::builder();
+        policy2
+            .allow_rule(AllowRule::with_ports(
+                "tls.example".parse().expect("host"),
+                PortFilter::exact(https_upstream.port()).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let mut custom_der_tls = UpstreamTlsConfig::builder();
+        custom_der_tls.root_policy(RootTrustPolicy::CustomOnly);
+        custom_der_tls.add_custom_ca_der(pki.ca_der.as_ref());
+
+        let mut uds_builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode1-uds").expect("id"),
+            SandboxProfile::with_tls(policy2.build(), SecretVault::empty(), all_policy),
+        );
+        uds_builder
+            .resolver(Arc::new(resolver))
+            .upstream_tls(custom_der_tls.build().expect("tls cfg"));
+        let uds_handle = uds_builder
+            .build()
+            .spawn_unix(&uds_path)
+            .await
+            .expect("spawn unix");
+
+        let mut uds = tokio::net::UnixStream::connect(&uds_path)
+            .await
+            .expect("connect uds");
+        let uds_req = format!(
+            "GET http://tls.example:{}/via-uds HTTP/1.1\r\nHost: tls.example:{}\r\nConnection: \
+             close\r\n\r\n",
+            https_upstream.port(),
+            https_upstream.port()
+        );
+        uds.write_all(uds_req.as_bytes()).await.expect("write uds");
+        uds.shutdown().await.expect("shutdown uds");
+        let mut uds_resp = Vec::new();
+        uds.read_to_end(&mut uds_resp).await.expect("read uds");
+        let uds_resp_str = String::from_utf8_lossy(&uds_resp);
+        assert!(
+            uds_resp_str.starts_with("HTTP/1.1 200 OK"),
+            "{uds_resp_str}"
+        );
+        assert_eq!(https_upstream.hit_count(), 2);
+        assert_eq!(uds_handle.metrics().tls_upgrades, 1);
+
+        uds_handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mode2_ssrf_and_non_allowlisted_mitm_host_fail_closed_without_minting_leaf() {
+        let upstream_pki = TestPki::new("Mode2 SSRF CA");
+        let mitm_ca = EphemeralMitmCa::generate_default().expect("ca");
+        let audit = Arc::new(MemoryAuditSink::with_capacity(16));
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "rebind-mitm.example".parse().expect("host"),
+                PortFilter::exact(443).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::BlockAll);
+
+        // Deliberately include BOTH an allowlisted-SSRF host AND a non-allowlisted host in
+        // MitmPolicy to confirm EgressPolicy default-deny and SSRF always win before MITM!
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![
+                    AllowRule::with_ports(
+                        "rebind-mitm.example".parse().expect("host"),
+                        PortFilter::exact(443).expect("port"),
+                    ),
+                    AllowRule::with_ports(
+                        "not-allowlisted.example".parse().expect("host"),
+                        PortFilter::exact(443).expect("port"),
+                    ),
+                ],
+            },
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert(
+            "rebind-mitm.example",
+            [IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254))],
+        );
+        resolver.insert(
+            "not-allowlisted.example",
+            [IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+        );
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode2-ssrf").expect("id"),
+            SandboxProfile::with_tls(policy_builder.build(), SecretVault::empty(), tls_policy),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>)
+            .upstream_tls(upstream_pki.upstream_tls_custom_only())
+            .mitm_ca(mitm_ca);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn");
+
+        let denied_resp = send_raw_http_tcp(
+            handle.local_addr(),
+            "CONNECT not-allowlisted.example:443 HTTP/1.1\r\nHost: \
+             not-allowlisted.example:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            denied_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{denied_resp}"
+        );
+
+        let ssrf_resp = send_raw_http_tcp(
+            handle.local_addr(),
+            "CONNECT rebind-mitm.example:443 HTTP/1.1\r\nHost: rebind-mitm.example:443\r\n\r\n",
+        )
+        .await;
+        assert!(
+            ssrf_resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "{ssrf_resp}"
+        );
+
+        let ca_info = handle.tls_inspector().mitm_ca_info().expect("mitm ca info");
+        assert_eq!(ca_info.leaf_minted_total, 0);
+        assert_eq!(handle.metrics().denied_policy, 1);
+        assert_eq!(handle.metrics().denied_ssrf, 1);
+        assert_eq!(handle.metrics().mitm_connects, 0);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mode2_slowloris_header_timeout_and_stale_preconnected_socket_recovery() {
+        let upstream_pki = TestPki::new("Recovery CA");
+        let server_cfg = upstream_pki.server_config_for_hosts(&["api.openai.com"]);
+        let acceptor = TlsAcceptor::from(server_cfg);
+
+        // Custom upstream server that closes connection #1 right after TLS handshake (simulating
+        // an upstream idle drop between CONNECT and Request 1), then serves connection #2 normally.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let conn_seq = Arc::new(AtomicUsize::new(0));
+        let conn_seq_bg = Arc::clone(&conn_seq);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let seq = conn_seq_bg.fetch_add(1, Ordering::SeqCst);
+                let acc = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else {
+                        return;
+                    };
+                    if seq == 0 {
+                        // Drop immediately after TLS handshake on first connection -> TCP FIN!
+                        drop(tls);
+                        return;
+                    }
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |req: Request<Incoming>| async move {
+                        Ok::<_, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(format!("ok:{}", req.uri()))))
+                                .expect("resp"),
+                        )
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![AllowRule::with_ports(
+                    "api.openai.com".parse().expect("host"),
+                    PortFilter::exact(port).expect("port"),
+                )],
+            },
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let sandbox_id = SandboxId::try_new("sb-recovery").expect("id");
+        let registry = SandboxRegistry::new();
+        registry.upsert(
+            sandbox_id.clone(),
+            SandboxProfile::with_tls(policy_builder.build(), SecretVault::empty(), tls_policy),
+        );
+
+        let mitm_ca = EphemeralMitmCa::generate_default().expect("ca");
+        let mut builder = ProxyServer::builder_with_registry(sandbox_id.clone(), registry.clone());
+        builder
+            .resolver(Arc::new(resolver))
+            .upstream_tls(upstream_pki.upstream_tls_custom_only())
+            .mitm_ca(mitm_ca)
+            .limits(ProxyLimits {
+                request_timeout: Duration::from_millis(150),
+                tunnel_idle_timeout: Duration::from_secs(2),
+                ..ProxyLimits::default()
+            });
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn");
+        let mitm_der = handle
+            .tls_inspector()
+            .mitm_root_cert_der()
+            .expect("der")
+            .to_vec();
+        let connector = client_tls_connector_for_der(&mitm_der);
+
+        // 1. Upstream drops preconnected socket #0 after CONNECT -> proxy detects closed TCP FIN
+        //    and transparently re-dials connection #1 so Request 1 succeeds!
+        let (hdr1, tcp1) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"));
+        let mut tls1 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp1)
+            .await
+            .expect("tls1");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let req1 = format!(
+            "GET /recovered HTTP/1.1\r\nHost: api.openai.com:{port}\r\nConnection: close\r\n\r\n"
+        );
+        tls1.write_all(req1.as_bytes()).await.expect("write");
+        tls1.flush().await.expect("flush");
+        let mut resp1 = Vec::new();
+        tls1.read_to_end(&mut resp1).await.expect("read");
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(resp1_str.starts_with("HTTP/1.1 200 OK"), "{resp1_str}");
+        assert!(resp1_str.ends_with("ok:/recovered"), "{resp1_str}");
+
+        // 2. Request 1 fails early (400 Host smuggling) -> preconnected socket MUST be dropped;
+        //    after registry policy revocation, Request 2 on same tunnel MUST fail with 403!
+        let (hdr2, tcp2) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr2.starts_with("HTTP/1.1 200 OK"));
+        let mut tls2 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp2)
+            .await
+            .expect("tls2");
+        tls2.write_all(b"GET /bad HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+            .await
+            .expect("write bad");
+        tls2.flush().await.expect("flush bad");
+        let mut hdr_buf = Vec::new();
+        let mut b = [0u8; 1];
+        loop {
+            let n = tls2.read(&mut b).await.expect("read 400");
+            assert!(n > 0);
+            hdr_buf.push(b[0]);
+            if hdr_buf.ends_with(b"\r\n\r\n") {
+                break;
+            }
+        }
+        let hdr_400 = String::from_utf8_lossy(&hdr_buf);
+        assert!(hdr_400.starts_with("HTTP/1.1 400 Bad Request"), "{hdr_400}");
+        let cl: usize = hdr_400
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("content-length:")
+                    .or_else(|| l.strip_prefix("Content-Length:"))
+            })
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        if cl > 0 {
+            let mut drain = vec![0u8; cl];
+            tls2.read_exact(&mut drain).await.expect("drain 400");
+        }
+
+        registry.remove(&sandbox_id);
+        let req_after =
+            format!("GET /ok HTTP/1.1\r\nHost: api.openai.com:{port}\r\nConnection: close\r\n\r\n");
+        tls2.write_all(req_after.as_bytes()).await.expect("write");
+        tls2.flush().await.expect("flush");
+        let mut resp2 = Vec::new();
+        tls2.read_to_end(&mut resp2).await.expect("read 403");
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 403 Forbidden"),
+            "{}",
+            String::from_utf8_lossy(&resp2)
+        );
+
+        // 3. Slowloris partial HTTP header inside MITM tunnel -> closed by header_read_timeout.
+        registry.upsert(
+            sandbox_id,
+            SandboxProfile::with_tls(
+                {
+                    let mut pb = EgressPolicy::builder();
+                    pb.allow_rule(AllowRule::with_ports(
+                        "api.openai.com".parse().expect("host"),
+                        PortFilter::exact(port).expect("port"),
+                    ))
+                    .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+                    pb.build()
+                },
+                SecretVault::empty(),
+                SandboxTlsPolicy::new(
+                    UpstreamTlsPolicy::Disabled,
+                    MitmPolicy::AllowlistedHosts {
+                        rules: vec![AllowRule::with_ports(
+                            "api.openai.com".parse().expect("host"),
+                            PortFilter::exact(port).expect("port"),
+                        )],
+                    },
+                ),
+            ),
+        );
+
+        let (hdr3, tcp3) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr3.starts_with("HTTP/1.1 200 OK"));
+        let mut tls3 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp3)
+            .await
+            .expect("tls3");
+        tls3.write_all(b"GET /stall HTTP/1.1\r\nX-Partial: ")
+            .await
+            .expect("write partial hdr");
+        tls3.flush().await.expect("flush partial hdr");
+        let mut slow_buf = [0u8; 64];
+        let slow_res = tokio::time::timeout(Duration::from_secs(1), tls3.read(&mut slow_buf))
+            .await
+            .expect("header_read_timeout must close slowloris MITM header");
+        assert!(matches!(slow_res, Ok(0) | Err(_)));
+
+        handle.shutdown().await;
+        upstream_task.abort();
+    }
 }

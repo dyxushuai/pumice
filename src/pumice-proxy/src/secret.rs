@@ -1446,4 +1446,31 @@ mod tests {
             Err(SecretError::ConflictingPlaceholder { .. })
         ));
     }
+
+    #[test]
+    fn scrub_text_redacts_raw_and_encoded_secrets_in_errors() {
+        let (vault, openai_ph, github_ph) = sample_vault(PlaceholderMismatchAction::RejectRequest);
+
+        let mut git_headers = HeaderMap::new();
+        let guest_basic = BASE64_STD.encode(format!("x-access-token:{github_ph}"));
+        let real_basic = BASE64_STD.encode("x-access-token:ghp_realTokenValue0123456789");
+        git_headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {guest_basic}")).expect("hdr"),
+        );
+        let mut git_uri: Uri = "/org/repo".parse().expect("uri");
+        let mut git_body = Bytes::new();
+        let report = vault
+            .inject_request("github.com", &mut git_headers, &mut git_uri, &mut git_body)
+            .expect("inject");
+
+        let raw_err = format!(
+            "upstream rejected Bearer sk-live-super-secret-openai-987654321 and Basic {real_basic}"
+        );
+        let scrubbed = vault.scrub_text(&report, &raw_err);
+        assert!(!scrubbed.contains("sk-live-super-secret-openai-987654321"));
+        assert!(!scrubbed.contains(&real_basic));
+        assert!(scrubbed.contains(openai_ph.as_str()));
+        assert!(scrubbed.contains(&guest_basic));
+    }
 }
