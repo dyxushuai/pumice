@@ -138,6 +138,9 @@ class NetworkConfig:
     mitm_ca_guest_path: str = ""
 
     def __post_init__(self) -> None:
+        if isinstance(self.upstream_tls_mode, bool):
+            raise ValueError("NetworkConfig.upstream_tls_mode must be a ProxyUpstreamTlsMode")
+        ProxyUpstreamTlsMode(self.upstream_tls_mode)
         if isinstance(self.allowed_hosts, (str, bytes)):
             raise ValueError(
                 "NetworkConfig.allowed_hosts must be a sequence of host strings, not a bare string"
@@ -252,6 +255,8 @@ class PtyConfig:
     term: str = "xterm-256color"
 
     def __post_init__(self) -> None:
+        if isinstance(self.rows, bool) or isinstance(self.cols, bool):
+            raise ValueError("PtyConfig rows and cols must be integers, not bool")
         if self.rows < 0 or self.cols < 0:
             raise ValueError("PtyConfig rows and cols must be non-negative")
         if self.enabled and (self.rows == 0 or self.cols == 0):

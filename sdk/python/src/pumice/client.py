@@ -101,6 +101,7 @@ class PtySession:
         self._eof_sent = False
         self._recv_done = False
         self._recv_error: BaseException | None = None
+        self._stream_error: BaseException | None = None
         self._last_exit: CommandExit | None = None
 
         start_req = pb.RunCommandRequest(
@@ -124,8 +125,14 @@ class PtySession:
             self._call = stub.RunInteractive(_request_iter(), timeout=rpc_timeout)
         except grpc.RpcError as err:
             self._closed = True
+            self._recv_done = True
             self._send_queue.put(None)
             raise_for_rpc_error(err)
+        except BaseException:
+            self._closed = True
+            self._recv_done = True
+            self._send_queue.put(None)
+            raise
 
         self._reader_thread = threading.Thread(
             target=self._read_loop,
@@ -141,6 +148,8 @@ class PtySession:
         except BaseException as err:
             with self._state_lock:
                 closed = self._closed
+                if not closed:
+                    self._stream_error = err
             if not closed:
                 self._recv_queue.put(err)
         finally:
@@ -149,6 +158,13 @@ class PtySession:
     def _raise_if_recv_error_locked(self) -> None:
         if self._recv_error is not None:
             err = self._recv_error
+            if isinstance(err, grpc.RpcError):
+                raise_for_rpc_error(err)
+            raise err
+
+    def _raise_if_write_error_locked(self) -> None:
+        err = self._recv_error if self._recv_error is not None else self._stream_error
+        if err is not None:
             if isinstance(err, grpc.RpcError):
                 raise_for_rpc_error(err)
             raise err
@@ -163,7 +179,7 @@ class PtySession:
         with self._state_lock:
             if self._closed:
                 raise PumiceError("PTY session is closed")
-            self._raise_if_recv_error_locked()
+            self._raise_if_write_error_locked()
             if self._eof_sent:
                 raise PumiceError("cannot write to PTY after send_eof()")
             if not payload:
@@ -174,19 +190,19 @@ class PtySession:
         with self._state_lock:
             if self._closed:
                 raise PumiceError("PTY session is closed")
-            self._raise_if_recv_error_locked()
+            self._raise_if_write_error_locked()
             if self._eof_sent:
                 return
             self._eof_sent = True
             self._send_queue.put(pb.RunInteractiveRequest(stdin_eof=True))
 
     def resize(self, cols: int, rows: int) -> None:
-        if cols <= 0 or rows <= 0:
+        if isinstance(cols, bool) or isinstance(rows, bool) or cols <= 0 or rows <= 0:
             raise ValueError(f"cols and rows must be > 0, got cols={cols}, rows={rows}")
         with self._state_lock:
             if self._closed:
                 raise PumiceError("PTY session is closed")
-            self._raise_if_recv_error_locked()
+            self._raise_if_write_error_locked()
             self._send_queue.put(
                 pb.RunInteractiveRequest(resize=pb.PtyResizeRequest(cols=cols, rows=rows))
             )

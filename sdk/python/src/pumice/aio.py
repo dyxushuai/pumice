@@ -110,6 +110,7 @@ class AsyncPtySession:
         self._eof_sent = False
         self._recv_done = False
         self._recv_error: BaseException | None = None
+        self._stream_error: BaseException | None = None
         self._last_exit: CommandExit | None = None
         self._call: grpc.aio.StreamStreamCall[pb.RunInteractiveRequest, pb.RunCommandEvent] | None = (
             None
@@ -135,8 +136,14 @@ class AsyncPtySession:
             self._call = self._stub.RunInteractive(_request_iter(), timeout=self._rpc_timeout)
         except grpc.RpcError as err:
             self._closed = True
-            await self._send_queue.put(None)
+            self._recv_done = True
+            self._send_queue.put_nowait(None)
             raise_for_rpc_error(err)
+        except BaseException:
+            self._closed = True
+            self._recv_done = True
+            self._send_queue.put_nowait(None)
+            raise
 
         self._reader_task = asyncio.create_task(self._read_loop())
         return self
@@ -151,6 +158,7 @@ class AsyncPtySession:
                 raise
         except BaseException as err:
             if not self._closed:
+                self._stream_error = err
                 await self._recv_queue.put(err)
         finally:
             await self._recv_queue.put(_PTY_STREAM_END)
@@ -158,6 +166,13 @@ class AsyncPtySession:
     def _raise_if_recv_error(self) -> None:
         if self._recv_error is not None:
             err = self._recv_error
+            if isinstance(err, grpc.RpcError):
+                raise_for_rpc_error(err)
+            raise err
+
+    def _raise_if_write_error(self) -> None:
+        err = self._recv_error if self._recv_error is not None else self._stream_error
+        if err is not None:
             if isinstance(err, grpc.RpcError):
                 raise_for_rpc_error(err)
             raise err
@@ -173,7 +188,7 @@ class AsyncPtySession:
             raise PumiceError("PTY session is closed")
         if not self._started:
             await self.start()
-        self._raise_if_recv_error()
+        self._raise_if_write_error()
         if self._eof_sent:
             raise PumiceError("cannot write to PTY after send_eof()")
         if not payload:
@@ -185,26 +200,28 @@ class AsyncPtySession:
             raise PumiceError("PTY session is closed")
         if not self._started:
             await self.start()
-        self._raise_if_recv_error()
+        self._raise_if_write_error()
         if self._eof_sent:
             return
         self._eof_sent = True
         await self._send_queue.put(pb.RunInteractiveRequest(stdin_eof=True))
 
     async def resize(self, cols: int, rows: int) -> None:
-        if cols <= 0 or rows <= 0:
+        if isinstance(cols, bool) or isinstance(rows, bool) or cols <= 0 or rows <= 0:
             raise ValueError(f"cols and rows must be > 0, got cols={cols}, rows={rows}")
         if self._closed:
             raise PumiceError("PTY session is closed")
         if not self._started:
             await self.start()
-        self._raise_if_recv_error()
+        self._raise_if_write_error()
         await self._send_queue.put(
             pb.RunInteractiveRequest(resize=pb.PtyResizeRequest(cols=cols, rows=rows))
         )
 
     async def events(self) -> AsyncIterator[RunEvent]:
-        if not self._started and not self._closed:
+        if not self._started:
+            if self._closed:
+                raise PumiceError("PTY session is closed")
             await self.start()
         while True:
             self._raise_if_recv_error()
@@ -256,6 +273,7 @@ class AsyncPtySession:
             return
         self._closed = True
         if not self._started:
+            self._recv_done = True
             return
         self._send_queue.put_nowait(None)
         if self._reader_task is not None and not self._reader_task.done():

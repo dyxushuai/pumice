@@ -741,6 +741,11 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             f"cwd={start.cwd}:cmd={' '.join(start.argv)}\n"
         ).encode("utf-8")
         yield pb.RunCommandEvent(seq=seq, stdout=banner)
+        if start.env.get("MOCK_PTY_STDERR") == "1":
+            seq += 1
+            yield pb.RunCommandEvent(seq=seq, stderr=b"pty-err\n")
+        if start.env.get("MOCK_PTY_NO_EXIT") == "1":
+            return
 
         for req in request_iterator:
             which = req.WhichOneof("input")
@@ -1773,6 +1778,12 @@ def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
         PersistentDiskConfig(disk_id="d1", mount_path="  ")
     with pytest.raises(ValueError, match="rows and cols"):
         PtyConfig(enabled=True, cols=0, rows=24)
+    with pytest.raises(ValueError, match="not bool"):
+        PtyConfig(enabled=True, cols=True, rows=24)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        NetworkConfig(upstream_tls_mode=999)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="ProxyUpstreamTlsMode"):
+        NetworkConfig(upstream_tls_mode=True)  # type: ignore[arg-type]
 
 
 def test_sync_persistent_disk_lifecycle_and_attachment(mock_uds_server):
@@ -1928,12 +1939,23 @@ def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server):
             assert servicer.last_interactive_start.pty.cols == 100
             assert servicer.last_interactive_start.pty.rows == 32
             assert servicer.last_interactive_start.pty.term == "vt100"
+            assert dict(servicer.last_interactive_start.env) == {"FOO": "bar"}
             assert servicer.interactive_inputs == [b"hello ", b"world\n"]
             assert servicer.interactive_resizes == [(132, 48)]
             assert servicer.interactive_eof is True
 
             with pytest.raises(PumiceError, match="closed"):
                 pty.write("after-close")
+
+            # Verify stderr aggregation and missing CommandExit guard.
+            with sb.open_pty(["/bin/sh"], env={"MOCK_PTY_STDERR": "1"}) as pty_err:
+                pty_err.send_eof()
+                res_err = pty_err.read_until_exit()
+                assert res_err.stderr == "pty-err\n"
+
+            with sb.open_pty(["/bin/sh"], env={"MOCK_PTY_NO_EXIT": "1"}) as pty_no_exit:
+                with pytest.raises(PumiceError, match="without a terminal CommandExit"):
+                    pty_no_exit.read_until_exit()
 
             # Test streaming `events()` and early context manager exit cleanup.
             with sb.open_pty(["/bin/sh"]) as pty2:
@@ -1946,6 +1968,15 @@ def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server):
                 assert second_ev.stdout == b"echo:ping\n"
 
         with client.open_pty("sb-missing", ["/bin/sh"]) as missing_pty:
+            import time
+
+            time.sleep(0.05)
+            with pytest.raises(SandboxNotFoundError):
+                missing_pty.write("should-fail")
+            with pytest.raises(SandboxNotFoundError):
+                missing_pty.resize(80, 24)
+            with pytest.raises(SandboxNotFoundError):
+                missing_pty.send_eof()
             with pytest.raises(SandboxNotFoundError):
                 missing_pty.read_until_exit()
 
@@ -2025,7 +2056,29 @@ async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_u
                 assert b"echo:step1\n" in joined
                 assert b"resize:110x40\n" in joined
 
+            async with sb.open_pty(["/bin/sh"], env={"MOCK_PTY_STDERR": "1"}) as pty_err:
+                await pty_err.send_eof()
+                res_err = await pty_err.read_until_exit()
+                assert res_err.stderr == "pty-err\n"
+
+            async with sb.open_pty(["/bin/sh"], env={"MOCK_PTY_NO_EXIT": "1"}) as pty_no_exit:
+                with pytest.raises(PumiceError, match="without a terminal CommandExit"):
+                    await pty_no_exit.read_until_exit()
+
+            # Closing an unstarted AsyncPtySession must not deadlock events() / read_until_exit().
+            unstarted_pty = sb.open_pty(["/bin/sh"])
+            await unstarted_pty.close()
+            with pytest.raises(PumiceError, match="closed"):
+                await asyncio.wait_for(unstarted_pty.read_until_exit(), timeout=1.0)
+
         async with client.open_pty("sb-missing", ["/bin/sh"]) as missing_pty:
+            await asyncio.sleep(0.05)
+            with pytest.raises(SandboxNotFoundError):
+                await missing_pty.write("should-fail")
+            with pytest.raises(SandboxNotFoundError):
+                await missing_pty.resize(80, 24)
+            with pytest.raises(SandboxNotFoundError):
+                await missing_pty.send_eof()
             with pytest.raises(SandboxNotFoundError):
                 await missing_pty.read_until_exit()
 
