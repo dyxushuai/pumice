@@ -820,6 +820,83 @@ async fn ndjson_run_stream_and_binary_file_copy_and_64mib_limit_roundtrip() {
                         drop(conn);
                         return;
                     }
+                    if req.argv.first().map(String::as_str) == Some("incremental") {
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(
+                                MsgType::ExecStdout,
+                                FLAG_NONE,
+                                ep,
+                                req_id,
+                                b"first-line\n".to_vec(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                        )
+                        .await;
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                        )
+                        .await;
+                        let exit = ExecExit {
+                            exit_code: 0,
+                            signal: 0,
+                            status: ExecExitStatus::Exited,
+                            duration_ms: 250,
+                            error_message: String::new(),
+                        };
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(
+                                MsgType::ExecExit,
+                                FLAG_NONE,
+                                ep,
+                                req_id,
+                                exit.encode().unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                        continue;
+                    }
+                    if req.argv.first().map(String::as_str) == Some("timed-out") {
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                        )
+                        .await;
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                        )
+                        .await;
+                        let exit = ExecExit {
+                            exit_code: -1,
+                            signal: 9,
+                            status: ExecExitStatus::TimedOut,
+                            duration_ms: 50,
+                            error_message: "command timed out".to_string(),
+                        };
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(
+                                MsgType::ExecExit,
+                                FLAG_NONE,
+                                ep,
+                                req_id,
+                                exit.encode().unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                        continue;
+                    }
                     if req.argv.first().map(String::as_str) == Some("slow") {
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
@@ -1103,6 +1180,30 @@ async fn ndjson_run_stream_and_binary_file_copy_and_64mib_limit_roundtrip() {
     assert_eq!(busy_resp.status, 412);
     assert_eq!(busy_resp.json()["error"]["code"], "failed_precondition");
 
+    let busy_put = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/busy",
+        None,
+        Some("application/octet-stream"),
+        Some(b"hi"),
+    )
+    .await;
+    assert_eq!(busy_put.status, 412);
+    assert_eq!(busy_put.json()["error"]["code"], "failed_precondition");
+
+    let busy_get = send_raw_http(
+        http_addr,
+        "GET",
+        "/v1/sandboxes/sb-io/files?path=/tmp/busy",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(busy_get.status, 412);
+    assert_eq!(busy_get.json()["error"]["code"], "failed_precondition");
+
     let slow_resp = slow_task.await.unwrap();
     assert_eq!(slow_resp.status, 200);
     assert_eq!(
@@ -1323,7 +1424,175 @@ async fn ndjson_run_stream_and_binary_file_copy_and_64mib_limit_roundtrip() {
     assert_eq!(chunk_resp.status, 413);
     assert_eq!(chunk_resp.json()["error"]["code"], "invalid_argument");
 
-    // 7. Mid-stream failure on /run/stream emits {"type":"error",...} after headers are sent.
+    // 7. Incremental streaming: first NDJSON stdout event arrives BEFORE the 250ms command finishes.
+    let mut inc_stream = TcpStream::connect(http_addr).await.unwrap();
+    let inc_body = serde_json::to_vec(&json!({ "argv": ["incremental"] })).unwrap();
+    let inc_req = format!(
+        "POST /v1/sandboxes/sb-io/run/stream HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        inc_body.len()
+    );
+    inc_stream.write_all(inc_req.as_bytes()).await.unwrap();
+    inc_stream.write_all(&inc_body).await.unwrap();
+    inc_stream.flush().await.unwrap();
+    let mut inc_buf = Vec::new();
+    let mut tmp_chunk = [0u8; 4096];
+    let first_line_found = tokio::time::timeout(Duration::from_millis(150), async {
+        loop {
+            let n = inc_stream.read(&mut tmp_chunk).await.unwrap();
+            assert!(n > 0, "stream closed before first NDJSON event");
+            inc_buf.extend_from_slice(&tmp_chunk[..n]);
+            if String::from_utf8_lossy(&inc_buf).contains("\"first-line\\n\"") {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        first_line_found.is_ok(),
+        "expected first NDJSON stdout line before 250ms command exit, got: {}",
+        String::from_utf8_lossy(&inc_buf)
+    );
+    inc_stream.read_to_end(&mut inc_buf).await.unwrap();
+    let inc_sep = inc_buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let inc_decoded = decode_chunked(&inc_buf[inc_sep + 4..]);
+    let inc_events: Vec<Value> = String::from_utf8(inc_decoded)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(inc_events.len(), 2);
+    assert_eq!(inc_events[0]["type"], "stdout");
+    assert_eq!(inc_events[0]["data"], "first-line\n");
+    assert_eq!(inc_events[1]["type"], "exit");
+    assert_eq!(inc_events[1]["status"], "EXITED");
+
+    // 9. Timed-out NDJSON exit event fields.
+    let to_resp = send_json(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/sb-io/run/stream",
+        None,
+        Some(json!({ "argv": ["timed-out"] })),
+    )
+    .await;
+    assert_eq!(to_resp.status, 200);
+    let to_events: Vec<Value> = String::from_utf8(to_resp.body)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(to_events.len(), 1);
+    assert_eq!(to_events[0]["type"], "exit");
+    assert_eq!(to_events[0]["status"], "TIMED_OUT");
+    assert_eq!(to_events[0]["timed_out"], true);
+    assert_eq!(to_events[0]["cancelled"], false);
+
+    // 10. Uncompressed `format=tar` upload & download roundtrip + 0-byte single_file roundtrip.
+    let mut raw_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw_tar);
+        let mut hdr = tar::Header::new_gnu();
+        let data = b"uncompressed-tar";
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "plain.txt", &data[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let put_raw_tar = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/raw_tar_dir&format=tar",
+        None,
+        Some("application/x-tar"),
+        Some(&raw_tar),
+    )
+    .await;
+    assert_eq!(put_raw_tar.status, 200);
+    assert_eq!(put_raw_tar.json()["files_transferred"], 1);
+
+    let get_raw_tar = send_raw_http(
+        http_addr,
+        "GET",
+        "/v1/sandboxes/sb-io/files?path=/tmp/raw_tar_dir&format=tar",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_raw_tar.status, 200);
+    assert_eq!(
+        get_raw_tar.headers.get("content-type").map(String::as_str),
+        Some("application/x-tar")
+    );
+    assert_eq!(
+        get_raw_tar
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("TAR")
+    );
+    assert_eq!(get_raw_tar.body, raw_tar);
+
+    let put_empty = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/empty.bin",
+        None,
+        Some("application/octet-stream"),
+        Some(b""),
+    )
+    .await;
+    assert_eq!(put_empty.status, 200);
+    assert_eq!(put_empty.json()["bytes_written"], 0);
+
+    let get_empty = send_raw_http(
+        http_addr,
+        "GET",
+        "/v1/sandboxes/sb-io/files?path=/tmp/empty.bin&format=single_file",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_empty.status, 200);
+    assert_eq!(
+        get_empty
+            .headers
+            .get("x-pumice-total-bytes")
+            .map(String::as_str),
+        Some("0")
+    );
+    assert!(get_empty.body.is_empty());
+
+    // 11. Exact 64 MiB boundary upload is accepted (while 64 MiB + 1 was rejected above).
+    let exact_64mib = vec![0x5Au8; MAX_FILE_COPY_UPLOAD_BYTES];
+    let exact_sha = format!("{:x}", Sha256::digest(&exact_64mib));
+    let put_exact = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/exact64m.bin&format=single_file",
+        None,
+        Some("application/octet-stream"),
+        Some(&exact_64mib),
+    )
+    .await;
+    assert_eq!(
+        put_exact.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&put_exact.body)
+    );
+    assert_eq!(
+        put_exact.json()["bytes_written"],
+        MAX_FILE_COPY_UPLOAD_BYTES as u64
+    );
+    assert_eq!(put_exact.json()["sha256"], exact_sha);
+
+    // 11. Mid-stream failure on /run/stream emits {"type":"error",...} after headers are sent
+    // (must run last because mock_guest drops the VirtioConsole connection to simulate mid-stream failure).
     let mid_err = send_json(
         http_addr,
         "POST",

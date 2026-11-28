@@ -89,34 +89,7 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn send_http_with_content_type(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    bearer: Option<&str>,
-    content_type: &str,
-    body: Option<&[u8]>,
-) -> HttpResp {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let payload = body.unwrap_or(&[]);
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        payload.len()
-    );
-    if body.is_some() {
-        req.push_str(&format!("Content-Type: {content_type}\r\n"));
-    }
-    if let Some(tok) = bearer {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-
-    stream.write_all(req.as_bytes()).await.unwrap();
-    if !payload.is_empty() {
-        stream.write_all(payload).await.unwrap();
-    }
-    stream.flush().await.unwrap();
-
+async fn read_http_response(stream: &mut TcpStream) -> HttpResp {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let sep = raw
@@ -153,6 +126,37 @@ async fn send_http_with_content_type(
         headers,
         body: decoded,
     }
+}
+
+async fn send_http_with_content_type(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    content_type: &str,
+    body: Option<&[u8]>,
+) -> HttpResp {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if body.is_some() {
+        req.push_str(&format!("Content-Type: {content_type}\r\n"));
+    }
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !payload.is_empty() {
+        stream.write_all(payload).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    read_http_response(&mut stream).await
 }
 
 async fn send_http(
@@ -1113,6 +1117,145 @@ async fn kvm_e2e_http_gateway_full_lifecycle() {
         unpacked.get("raw.bin").map(Vec::as_slice),
         Some(&b"\x00\xff\x01"[..])
     );
+
+    // 2c. Live KVM uncompressed tar roundtrip, auto-detect, 404/400/413, and streaming timeout.
+    let mut raw_tar_buf = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut raw_tar_buf);
+        let mut hdr = tar::Header::new_gnu();
+        let data = b"plain-tar-live\n";
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o644);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "plain.txt", &data[..])
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let put_plain_tar = send_binary(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_raw_tar&format=tar"),
+        Some(token),
+        Some(&raw_tar_buf),
+    )
+    .await;
+    assert_eq!(put_plain_tar.status, 200);
+    assert_eq!(put_plain_tar.json()["files_transferred"], 1);
+
+    let get_plain_tar = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_raw_tar&format=tar"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_plain_tar.status, 200);
+    assert_eq!(
+        get_plain_tar
+            .headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("application/x-tar")
+    );
+    assert_eq!(
+        get_plain_tar
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("TAR")
+    );
+    let mut plain_entries = HashMap::new();
+    let mut plain_ar = tar::Archive::new(get_plain_tar.body.as_slice());
+    for entry in plain_ar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.header().entry_type().is_file() {
+            let p = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).unwrap();
+            plain_entries.insert(p, contents);
+        }
+    }
+    assert_eq!(
+        plain_entries.get("plain.txt").map(Vec::as_slice),
+        Some(&b"plain-tar-live\n"[..])
+    );
+
+    // Auto-detect directory download (omitting format) yields TAR_GZ.
+    let get_auto = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_raw_tar"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_auto.status, 200);
+    assert_eq!(
+        get_auto
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("TAR_GZ")
+    );
+
+    // Pre-header 404/400 and 413 on live KVM sandbox.
+    let get_missing_file = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/no-such-file"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_missing_file.status, 404);
+    assert_eq!(get_missing_file.json()["error"]["code"], "not_found");
+
+    let get_bad_path = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=relative/bad"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_bad_path.status, 400);
+    assert_eq!(get_bad_path.json()["error"]["code"], "invalid_argument");
+
+    let mut oversized_cl = TcpStream::connect(addr).await.unwrap();
+    let oversized_req = format!(
+        "PUT /v1/sandboxes/{sb_id}/files?path=/tmp/too-big HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nAuthorization: Bearer {token}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        pumice_daemon::http_gateway::MAX_FILE_COPY_UPLOAD_BYTES + 1
+    );
+    oversized_cl
+        .write_all(oversized_req.as_bytes())
+        .await
+        .unwrap();
+    oversized_cl.flush().await.unwrap();
+    let oversized_resp = read_http_response(&mut oversized_cl).await;
+    assert_eq!(oversized_resp.status, 413);
+    assert_eq!(oversized_resp.json()["error"]["code"], "invalid_argument");
+
+    let stream_timeout = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/run/stream"),
+        Some(token),
+        Some(json!({ "argv": ["/bin/sleep", "2"], "timeout_ms": 150 })),
+    )
+    .await;
+    assert_eq!(stream_timeout.status, 200);
+    let timeout_events: Vec<Value> = String::from_utf8(stream_timeout.body)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    let timeout_exit = timeout_events.last().expect("expected timeout exit event");
+    assert_eq!(timeout_exit["type"], "exit");
+    assert_eq!(timeout_exit["timed_out"], true);
+    assert_eq!(timeout_exit["status"], "TIMED_OUT");
 
     // 3. Create checkpoint C0
     let cp_resp = send_json(

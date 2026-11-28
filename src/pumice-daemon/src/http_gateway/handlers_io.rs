@@ -2,6 +2,7 @@
 
 use std::convert::Infallible;
 use std::fmt::Write as _;
+use std::io;
 use std::time::Duration;
 
 use axum::body::{Body, Bytes};
@@ -462,7 +463,7 @@ pub(super) async fn handle_copy_from_sandbox(
         }
     };
 
-    let (tx, rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+    let (tx, rx) = mpsc::channel::<Result<Bytes, io::Error>>(32);
     tokio::spawn(async move {
         while let Some(item) = grpc_stream.next().await {
             match item {
@@ -475,9 +476,22 @@ pub(super) async fn handle_copy_from_sandbox(
                     Some(copy_from_sandbox_response::Payload::Trailer(_)) => return,
                     Some(copy_from_sandbox_response::Payload::Header(_)) | None => {}
                 },
-                Err(_) => return,
+                Err(status) => {
+                    let _ = tx
+                        .send(Err(io::Error::other(format!(
+                            "copy_from_sandbox stream error: {status}"
+                        ))))
+                        .await;
+                    return;
+                }
             }
         }
+        let _ = tx
+            .send(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "copy_from_sandbox stream ended without trailer",
+            )))
+            .await;
     });
 
     let mode_header = HeaderValue::from_str(&header.mode.to_string()).map_err(|err| {
