@@ -215,6 +215,7 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
                 rows: 24,
                 cols: 80,
                 term: "xterm".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })
@@ -231,6 +232,7 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
                 rows: 24,
                 cols: u32::from(u16::MAX) + 1,
                 term: "xterm".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })

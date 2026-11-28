@@ -905,4 +905,311 @@ mod tests {
         assert_eq!(after_termios.c_oflag, before_termios.c_oflag);
         drop(async_master);
     }
+
+    #[tokio::test]
+    async fn cli_named_pty_session_run_detach_sessions_attach_and_close() {
+        let server = MockServer::start().await;
+        let created_out = run_pumice(&server.socket_path, &["sandbox", "create", "--json"]).await;
+        assert!(created_out.status.success());
+        let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+        let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+
+        // 1. CLI flag validation: `--session` and `--detach-on-disconnect` require `-t/--tty`.
+        let err_session_no_tty = run_pumice(
+            &server.socket_path,
+            &["sandbox", "run", &sb_id, "--session", "dev", "--", "sh"],
+        )
+        .await;
+        assert!(!err_session_no_tty.status.success());
+        assert!(
+            String::from_utf8_lossy(&err_session_no_tty.stderr)
+                .contains("--session and --detach-on-disconnect require -t/--tty")
+        );
+
+        let err_detach_no_tty = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "run",
+                &sb_id,
+                "--detach-on-disconnect",
+                "--",
+                "sh",
+            ],
+        )
+        .await;
+        assert!(!err_detach_no_tty.status.success());
+
+        let err_detach_no_session = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "run",
+                "-t",
+                &sb_id,
+                "--detach-on-disconnect",
+                "--",
+                "sh",
+            ],
+        )
+        .await;
+        assert!(!err_detach_no_session.status.success());
+        assert!(
+            String::from_utf8_lossy(&err_detach_no_session.stderr)
+                .contains("--detach-on-disconnect requires --session")
+        );
+
+        // 2. Spawn `pumice sandbox run -it --session dev --detach-on-disconnect -- echo-pty` over a
+        //    real host PTY, write BEFORE_DETACH, then SIGINT to detach.
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let ws = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid pointers for `openpty`.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `openpty` returned owned file descriptors.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        // SAFETY: `openpty` returned owned file descriptors.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: `fd` is a valid open file descriptor.
+            let rc_cloexec = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc_cloexec, 0);
+        }
+        // SAFETY: `master` is a valid PTY master fd.
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `master` is valid.
+        let rc_nb =
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(rc_nb, 0);
+        // SAFETY: `master` is valid and non-blocking.
+        let async_master = unsafe { AsyncFd::register(master) }.unwrap();
+
+        let mut child_run = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args([
+                "sandbox",
+                "run",
+                "-it",
+                "--session",
+                "dev",
+                "--detach-on-disconnect",
+                &sb_id,
+                "--",
+                "echo-pty",
+            ])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .expect("spawn named pty run");
+        let run_pid = i32::try_from(child_run.id().expect("child pid")).unwrap();
+
+        async fn read_until(master_ref: &AsyncFd<OwnedFd>, needle: &str) -> String {
+            let mut collected = Vec::new();
+            let mut buf = [0u8; 512];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !String::from_utf8_lossy(&collected).contains(needle) {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for {needle:?}");
+                let mut guard = tokio::time::timeout(rem, master_ref.readable())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                match guard.try_io(|inner| {
+                    // SAFETY: `inner` is valid and `buf` is writable.
+                    let n = unsafe {
+                        libc::read(
+                            inner.get_ref().as_raw_fd(),
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                }) {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => collected.extend_from_slice(&buf[..n]),
+                    Ok(Err(err)) => panic!("master read error: {err}"),
+                    Err(_) => continue,
+                }
+            }
+            String::from_utf8_lossy(&collected).into_owned()
+        }
+
+        let banner = read_until(&async_master, "pty=true").await;
+        assert!(banner.contains("cols=80 rows=24"), "banner={banner}");
+
+        {
+            let mut guard = async_master.writable().await.unwrap();
+            guard
+                .try_io(|inner| {
+                    let payload = b"BEFORE_DETACH\n";
+                    // SAFETY: `inner` is valid and `payload` is a readable byte buffer.
+                    let n = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                })
+                .unwrap()
+                .unwrap();
+        }
+        let echoed = read_until(&async_master, "BEFORE_DETACH").await;
+        assert!(echoed.contains("BEFORE_DETACH"));
+
+        // Send SIGINT to detach cleanly while keeping session alive in mock daemon.
+        // SAFETY: `run_pid` is our live child process.
+        assert_eq!(unsafe { libc::kill(run_pid, libc::SIGINT) }, 0);
+        let run_status = tokio::time::timeout(Duration::from_secs(5), child_run.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run_status.code(), Some(130));
+        let detach_msg = read_until(&async_master, "detached from PTY session 'dev'").await;
+        assert!(detach_msg.contains("detached from PTY session 'dev'"));
+
+        // 3. `pumice sandbox sessions <id>` (human and `--json`) shows `dev` in DETACHED state.
+        let mut detached_found = false;
+        for _ in 0..30 {
+            let sess_json_out = run_pumice(
+                &server.socket_path,
+                &["--json", "sandbox", "sessions", &sb_id],
+            )
+            .await;
+            assert!(sess_json_out.status.success());
+            let sess_json: Value = serde_json::from_slice(&sess_json_out.stdout).unwrap();
+            let arr = sess_json["sessions"].as_array().unwrap();
+            if arr.len() == 1 && arr[0]["state"] == "DETACHED" {
+                assert_eq!(arr[0]["session_id"], "dev");
+                assert!(arr[0]["buffered_bytes"].as_u64().unwrap() > 0);
+                detached_found = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            detached_found,
+            "expected DETACHED session in sessions --json"
+        );
+
+        let sess_human = run_pumice(&server.socket_path, &["sandbox", "sessions", &sb_id]).await;
+        assert!(sess_human.status.success());
+        let sess_human_str = String::from_utf8_lossy(&sess_human.stdout);
+        assert!(sess_human_str.contains("SESSION_ID"));
+        assert!(sess_human_str.contains("dev"));
+        assert!(sess_human_str.contains("DETACHED"));
+
+        // 4. `pumice sandbox attach <id> dev --replay-bytes 4096 --cols 120 --rows 40`
+        let mut child_attach = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args([
+                "sandbox",
+                "attach",
+                &sb_id,
+                "dev",
+                "--replay-bytes",
+                "4096",
+                "--cols",
+                "120",
+                "--rows",
+                "40",
+            ])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave))
+            .spawn()
+            .expect("spawn pty attach");
+
+        let replayed = read_until(&async_master, "BEFORE_DETACH").await;
+        assert!(replayed.contains("BEFORE_DETACH"), "replayed={replayed}");
+
+        {
+            let mut guard = async_master.writable().await.unwrap();
+            guard
+                .try_io(|inner| {
+                    let payload = b"__EXIT__";
+                    // SAFETY: `inner` is valid and `payload` is a readable byte buffer.
+                    let n = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                })
+                .unwrap()
+                .unwrap();
+        }
+
+        let attach_status = tokio::time::timeout(Duration::from_secs(5), child_attach.wait())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            attach_status.success(),
+            "attach exited with {attach_status}"
+        );
+        drop(async_master);
+
+        let resizes = server
+            .state
+            .last_interactive_resizes
+            .lock()
+            .unwrap()
+            .clone();
+        assert!(resizes.contains(&(120, 40)), "resizes={resizes:?}");
+
+        // 5. `pumice sandbox close-session <id> dev --json`
+        let close_out = run_pumice(
+            &server.socket_path,
+            &["--json", "sandbox", "close-session", &sb_id, "dev"],
+        )
+        .await;
+        assert!(close_out.status.success());
+        let close_json: Value = serde_json::from_slice(&close_out.stdout).unwrap();
+        assert_eq!(close_json["sandbox_id"], sb_id);
+        assert_eq!(close_json["session_id"], "dev");
+        assert_eq!(close_json["closed"], true);
+
+        let empty_out = run_pumice(
+            &server.socket_path,
+            &["--json", "sandbox", "sessions", &sb_id],
+        )
+        .await;
+        assert!(empty_out.status.success());
+        let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
+        assert_eq!(empty_json["sessions"].as_array().unwrap().len(), 0);
+    }
 }

@@ -9,6 +9,7 @@ mod console_transport;
 pub mod disk_manager;
 pub mod doctor;
 pub mod proxy_manager;
+pub mod pty_session;
 pub mod sandbox;
 mod sandbox_io;
 mod sandbox_lifecycle;

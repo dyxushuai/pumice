@@ -6,24 +6,25 @@ use std::sync::Arc;
 
 use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
-    CapabilityFlags, CloneDiskRequest, CloneDiskResponse, CopyFormat as ProtoCopyFormat,
-    CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
-    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse,
-    CreateDiskRequest, CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse,
-    DeleteDiskRequest, DeleteDiskResponse, DeleteWorkspaceBranchRequest,
-    DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
-    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
-    GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
-    GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse,
-    ListDisksRequest, ListDisksResponse, ListSandboxesRequest, ListSandboxesResponse,
-    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
-    MergeBackWorkspaceResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
-    RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse,
-    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
-    RunInteractiveRequest, SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest,
-    SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
-    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
-    copy_to_sandbox_request,
+    CapabilityFlags, CloneDiskRequest, CloneDiskResponse, ClosePtySessionRequest,
+    ClosePtySessionResponse, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader,
+    CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest,
+    CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest,
+    CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest,
+    DeleteDiskResponse, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
+    DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse,
+    ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse, GetSandboxRequest,
+    GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse, ListDisksRequest,
+    ListDisksResponse, ListPtySessionsRequest, ListPtySessionsResponse, ListSandboxesRequest,
+    ListSandboxesResponse, ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse,
+    MergeBackWorkspaceRequest, MergeBackWorkspaceResponse, RemoveCheckpointRequest,
+    RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest,
+    RollbackDiskResponse, RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent,
+    RunCommandRequest, RunInteractiveRequest, SnapshotDiskRequest, SnapshotDiskResponse,
+    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
+    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
+    SyncWorkspaceToSandboxResponse, copy_from_sandbox_response, copy_to_sandbox_request,
 };
 use pumice_proto::wire::{CopyFormat as WireCopyFormat, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -614,6 +615,44 @@ impl SandboxService for SandboxServiceImpl {
             .map_err(map_sandbox_error)?;
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn list_pty_sessions(
+        &self,
+        request: Request<ListPtySessionsRequest>,
+    ) -> Result<Response<ListPtySessionsResponse>, Status> {
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        let sessions = self
+            .manager
+            .list_pty_sessions(&req.sandbox_id)
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(ListPtySessionsResponse { sessions }))
+    }
+
+    async fn close_pty_session(
+        &self,
+        request: Request<ClosePtySessionRequest>,
+    ) -> Result<Response<ClosePtySessionResponse>, Status> {
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        if req.session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id must not be empty"));
+        }
+        let closed = self
+            .manager
+            .close_pty_session(&req.sandbox_id, &req.session_id, req.signal)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(ClosePtySessionResponse {
+            sandbox_id: req.sandbox_id,
+            session_id: req.session_id,
+            closed,
+        }))
     }
 
     async fn create_disk(

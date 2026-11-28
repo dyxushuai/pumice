@@ -72,6 +72,12 @@ service SandboxService {
   // Execute an interactive command inside a sandbox (with optional PTY resize and stdin stream).
   rpc RunInteractive(stream RunInteractiveRequest) returns (stream RunCommandEvent);
 
+  // List named persistent PTY sessions inside a sandbox.
+  rpc ListPtySessions(ListPtySessionsRequest) returns (ListPtySessionsResponse);
+
+  // Close (terminate and remove) a named persistent PTY session inside a sandbox.
+  rpc ClosePtySession(ClosePtySessionRequest) returns (ClosePtySessionResponse);
+
   // Create a sparse CoW persistent workspace disk (`pumice-disk`).
   rpc CreateDisk(CreateDiskRequest) returns (CreateDiskResponse);
 
@@ -211,12 +217,15 @@ message SandboxDiskInfo {
   reserved 10 to 19;
 }
 
-// Forward-compatibility placeholder for MVP 2 interactive PTY sessions.
+// Interactive PTY session configuration and optional persistent session attachment settings.
 message PtyConfig {
   bool enabled = 1;
   uint32 rows = 2;
   uint32 cols = 3;
   string term = 4;
+  string session_id = 5;
+  bool detach_on_disconnect = 6;
+  uint32 replay_bytes = 7;
   reserved 10 to 29;
 }
 
@@ -804,5 +813,54 @@ message RollbackDiskRequest {
 message RollbackDiskResponse {
   DiskInfo disk = 1;
   DiskCloneMethod clone_method = 2;
+  reserved 10 to 19;
+}
+
+// --- Named Persistent PTY Session RPC Messages ---
+
+enum PtySessionState {
+  PTY_SESSION_STATE_UNSPECIFIED = 0;
+  PTY_SESSION_STATE_ATTACHED = 1;
+  PTY_SESSION_STATE_DETACHED = 2;
+  PTY_SESSION_STATE_EXITED = 3;
+}
+
+message PtySessionInfo {
+  string session_id = 1;
+  string sandbox_id = 2;
+  PtySessionState state = 3;
+  repeated string argv = 4;
+  uint32 cols = 5;
+  uint32 rows = 6;
+  string term = 7;
+  uint64 created_at_unix_ms = 8;
+  uint64 last_attached_unix_ms = 9;
+  uint64 buffered_bytes = 10;
+  CommandExit exit = 11;
+  bool detach_on_disconnect = 12;
+  reserved 20 to 29;
+}
+
+message ListPtySessionsRequest {
+  string sandbox_id = 1;
+  reserved 10 to 19;
+}
+
+message ListPtySessionsResponse {
+  repeated PtySessionInfo sessions = 1;
+  reserved 10 to 19;
+}
+
+message ClosePtySessionRequest {
+  string sandbox_id = 1;
+  string session_id = 2;
+  int32 signal = 3;
+  reserved 10 to 19;
+}
+
+message ClosePtySessionResponse {
+  string sandbox_id = 1;
+  string session_id = 2;
+  bool closed = 3;
   reserved 10 to 19;
 }

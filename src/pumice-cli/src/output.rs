@@ -9,8 +9,9 @@ use pumice_proto::v1::{
     CapabilityFlags, CheckpointInfo, CloneDiskResponse, CommandExit, CommandExitStatus, CopyFormat,
     CopyToSandboxResponse, CreateCheckpointResponse, CreateDiskResponse, CreateSandboxResponse,
     DiskCloneMethod, DiskInfo, ForkSandboxResponse, GetCapabilitiesResponse, ProxyUpstreamTlsMode,
-    RollbackDiskResponse, RollbackSandboxResponse, SandboxDiskInfo, SandboxInfo,
-    SandboxNetworkInfo, SandboxState, SandboxWorkspaceInfo, SnapshotDiskResponse,
+    PtySessionInfo, PtySessionState, RollbackDiskResponse, RollbackSandboxResponse,
+    SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxState, SandboxWorkspaceInfo,
+    SnapshotDiskResponse,
 };
 use serde::Serialize;
 
@@ -1024,6 +1025,105 @@ pub fn format_checkpoint_tree(checkpoints: &[CheckpointInfo]) -> String {
 /// Print checkpoints as an indented Unicode tree (`C0 -> C1 -> C2`).
 pub fn print_checkpoint_tree(checkpoints: &[CheckpointInfo]) {
     print!("{}", format_checkpoint_tree(checkpoints));
+}
+
+/// Human-readable string representation of `PtySessionState`.
+#[must_use]
+pub fn pty_session_state_name(state: i32) -> &'static str {
+    match PtySessionState::try_from(state).unwrap_or(PtySessionState::Unspecified) {
+        PtySessionState::Unspecified => "UNSPECIFIED",
+        PtySessionState::Attached => "ATTACHED",
+        PtySessionState::Detached => "DETACHED",
+        PtySessionState::Exited => "EXITED",
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PtyExitView {
+    pub exit_code: i32,
+    pub signal: i32,
+    pub status: &'static str,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub error_message: String,
+}
+
+impl From<&CommandExit> for PtyExitView {
+    fn from(exit: &CommandExit) -> Self {
+        Self {
+            exit_code: exit.exit_code,
+            signal: exit.signal,
+            status: exit_status_name(exit.status),
+            duration_ms: exit.duration_ms,
+            error_message: exit.error_message.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct PtySessionView {
+    pub session_id: String,
+    pub sandbox_id: String,
+    pub state: &'static str,
+    pub argv: Vec<String>,
+    pub cols: u32,
+    pub rows: u32,
+    pub term: String,
+    pub created_at_unix_ms: u64,
+    pub last_attached_unix_ms: u64,
+    pub buffered_bytes: u64,
+    pub detach_on_disconnect: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit: Option<PtyExitView>,
+}
+
+impl From<&PtySessionInfo> for PtySessionView {
+    fn from(s: &PtySessionInfo) -> Self {
+        Self {
+            session_id: s.session_id.clone(),
+            sandbox_id: s.sandbox_id.clone(),
+            state: pty_session_state_name(s.state),
+            argv: s.argv.clone(),
+            cols: s.cols,
+            rows: s.rows,
+            term: s.term.clone(),
+            created_at_unix_ms: s.created_at_unix_ms,
+            last_attached_unix_ms: s.last_attached_unix_ms,
+            buffered_bytes: s.buffered_bytes,
+            detach_on_disconnect: s.detach_on_disconnect,
+            exit: s.exit.as_ref().map(PtyExitView::from),
+        }
+    }
+}
+
+/// Print named persistent PTY sessions as a human-readable table.
+pub fn print_pty_sessions_table(sessions: &[PtySessionInfo]) {
+    if sessions.is_empty() {
+        println!("No named PTY sessions.");
+        return;
+    }
+    println!(
+        "{:<18} {:<10} {:<10} {:<10} {:<16} ARGV",
+        "SESSION_ID", "STATE", "SIZE", "BUFFERED", "TERM"
+    );
+    for s in sessions {
+        let size = format!("{}x{}", s.cols, s.rows);
+        let term = if s.term.is_empty() { "-" } else { &s.term };
+        let argv = if s.argv.is_empty() {
+            "-".to_string()
+        } else {
+            s.argv.join(" ")
+        };
+        println!(
+            "{:<18} {:<10} {:<10} {:<10} {:<16} {}",
+            s.session_id,
+            pty_session_state_name(s.state),
+            size,
+            s.buffered_bytes,
+            term,
+            argv
+        );
+    }
 }
 
 #[cfg(test)]

@@ -28,11 +28,12 @@ use pumice_daemon::sandbox::SandboxManager;
 use pumice_daemon::server::DaemonServer;
 use pumice_proto::v1::sandbox_service_client::SandboxServiceClient;
 use pumice_proto::v1::{
-    CloneDiskRequest, CreateCheckpointRequest, CreateDiskRequest, CreateSandboxRequest,
-    DeleteDiskRequest, ForkSandboxRequest, GetCapabilitiesRequest, GetDiskRequest,
-    ListDisksRequest, NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig,
-    PtyResizeRequest, RemoveCheckpointRequest, RemoveSandboxRequest, RollbackDiskRequest,
-    RollbackSandboxRequest, RunCommandRequest, RunInteractiveRequest, SecretPlaceholderConfig,
+    CloneDiskRequest, ClosePtySessionRequest, CreateCheckpointRequest, CreateDiskRequest,
+    CreateSandboxRequest, DeleteDiskRequest, ForkSandboxRequest, GetCapabilitiesRequest,
+    GetDiskRequest, GetSandboxRequest, ListDisksRequest, ListPtySessionsRequest, NetworkConfig,
+    PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig, PtyResizeRequest, PtySessionState,
+    RemoveCheckpointRequest, RemoveSandboxRequest, RollbackDiskRequest, RollbackSandboxRequest,
+    RunCommandRequest, RunInteractiveRequest, SandboxState, SecretPlaceholderConfig,
     SnapshotDiskRequest, run_command_event, run_interactive_request,
 };
 use pumice_proto::wire::{
@@ -652,6 +653,7 @@ async fn grpc_run_interactive_validation_pty_env_and_disconnect_abort() {
                 cols: 120,
                 rows: 40,
                 term: "vt100".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -883,9 +885,10 @@ async fn live_kvm_e2e_tls_mode1_and_mode2_mitm() {
          echo REQ=$REQUESTS_CA_BUNDLE\n\
          echo NODE=$NODE_EXTRA_CA_CERTS\n\
          echo CURL=$CURL_CA_BUNDLE\n\
+         echo GIT_CA=$GIT_SSL_CAINFO\n\
          echo KEY=$OPENAI_API_KEY\n\
          cat {custom_ca_path}\n\
-         git -c http.sslCAInfo=\"$SSL_CERT_FILE\" -c http.extraHeader=\"Authorization: Bearer $OPENAI_API_KEY\" ls-remote https://tls.local.test:{upstream_port}/repo.git\n\
+         git -c http.extraHeader=\"Authorization: Bearer $OPENAI_API_KEY\" ls-remote https://tls.local.test:{upstream_port}/repo.git\n\
          echo GIT_OK=1\n"
     );
     let (out2, err2, code2) = run_command_collect(
@@ -902,6 +905,7 @@ async fn live_kvm_e2e_tls_mode1_and_mode2_mitm() {
     assert!(out2.contains(&format!("REQ={custom_ca_path}")));
     assert!(out2.contains(&format!("NODE={custom_ca_path}")));
     assert!(out2.contains(&format!("CURL={custom_ca_path}")));
+    assert!(out2.contains(&format!("GIT_CA={custom_ca_path}")));
     assert!(out2.contains(&format!("KEY={placeholder2}")));
     assert!(out2.contains(net2.mitm_ca_cert_pem.trim()));
     assert!(out2.contains("GIT_OK=1"));
@@ -973,7 +977,8 @@ async fn live_kvm_e2e_tls_mode1_and_mode2_mitm() {
     let fork_script = format!(
         "set -eu\n\
          test \"$SSL_CERT_FILE\" = '{DEFAULT_MITM_CA_GUEST_PATH}'\n\
-         git -c http.sslCAInfo=\"$SSL_CERT_FILE\" -c http.extraHeader=\"Authorization: Bearer $OPENAI_API_KEY\" ls-remote https://tls.local.test:{upstream_port}/repo.git\n\
+         test \"$GIT_SSL_CAINFO\" = '{DEFAULT_MITM_CA_GUEST_PATH}'\n\
+         git -c http.extraHeader=\"Authorization: Bearer $OPENAI_API_KEY\" ls-remote https://tls.local.test:{upstream_port}/repo.git\n\
          echo FORK_MITM_OK=1\n"
     );
     let (out_fm, err_fm, code_fm) = run_command_collect(
@@ -1364,6 +1369,7 @@ async fn live_kvm_e2e_interactive_pty() {
                 cols: 80,
                 rows: 24,
                 term: "xterm-256color".into(),
+                ..Default::default()
             }),
             ..Default::default()
         })),
@@ -1464,6 +1470,7 @@ async fn live_kvm_e2e_interactive_pty() {
                     cols: 80,
                     rows: 24,
                     term: String::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1557,6 +1564,7 @@ async fn live_kvm_e2e_interactive_pty() {
                     cols: 80,
                     rows: 24,
                     term: String::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1618,6 +1626,7 @@ async fn live_kvm_e2e_interactive_pty() {
                     cols: 80,
                     rows: 24,
                     term: String::new(),
+                    ..Default::default()
                 }),
                 ..Default::default()
             })),
@@ -1664,6 +1673,711 @@ async fn live_kvm_e2e_interactive_pty() {
     client
         .remove_checkpoint(RemoveCheckpointRequest {
             checkpoint_id: cp_pty.id,
+            force: false,
+            recursive: false,
+        })
+        .await
+        .unwrap();
+
+    let _ = spawned.shutdown_tx.send(());
+    let _ = spawned.task.await;
+}
+
+#[tokio::test]
+async fn grpc_named_pty_session_validation_detach_reattach_and_close() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_config(&tmp);
+    let sock = cfg.socket_path.clone();
+    let spawned = DaemonServer::spawn_with_shutdown(cfg).unwrap();
+    let mgr = Arc::clone(&spawned.manager);
+    let mut client = SandboxServiceClient::new(connect_channel(&sock).await);
+
+    let console_sock = tmp.path().join("mock-named-pty.sock");
+    let listener = UnixListener::bind(&console_sock).unwrap();
+
+    let (got_stdin_tx, mut got_stdin_rx) = mpsc::channel::<Vec<u8>>(16);
+    let (got_cancel_tx, got_cancel_rx) = tokio::sync::oneshot::channel::<u64>();
+    let mock_agent = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut tmp_buf = [0u8; 4096];
+        let mut req_id_opt = None;
+        let mut epoch_opt = None;
+        let mut cancel_tx = Some(got_cancel_tx);
+
+        loop {
+            while let Some((frame, consumed)) = Frame::decode_stream(&buf).unwrap() {
+                buf.drain(..consumed);
+                match frame.header.msg_type {
+                    MsgType::ExecStart => {
+                        let start = ExecStart::decode(&frame.payload).unwrap();
+                        assert!(start.tty);
+                        assert_eq!(start.timeout_ms, 0);
+                        req_id_opt = Some(frame.header.req_id);
+                        epoch_opt = Some(frame.header.epoch_id);
+                        let out = Frame::new(
+                            MsgType::ExecStdout,
+                            FLAG_NONE,
+                            frame.header.epoch_id,
+                            frame.header.req_id,
+                            b"BEFORE_DETACH\n".to_vec(),
+                        )
+                        .unwrap()
+                        .encode()
+                        .unwrap();
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, &out)
+                            .await
+                            .unwrap();
+                    }
+                    MsgType::ExecStdin => {
+                        let stdin = ExecStdin::decode(&frame.payload).unwrap();
+                        let _ = got_stdin_tx.send(stdin.data.clone()).await;
+                        if let (Some(req_id), Some(epoch_id)) = (req_id_opt, epoch_opt) {
+                            let echo = Frame::new(
+                                MsgType::ExecStdout,
+                                FLAG_NONE,
+                                epoch_id,
+                                req_id,
+                                stdin.data,
+                            )
+                            .unwrap()
+                            .encode()
+                            .unwrap();
+                            tokio::io::AsyncWriteExt::write_all(&mut stream, &echo)
+                                .await
+                                .unwrap();
+                        }
+                    }
+                    MsgType::ExecCancel => {
+                        if let Some(tx) = cancel_tx.take() {
+                            let _ = tx.send(frame.header.req_id);
+                        }
+                        if let (Some(req_id), Some(epoch_id)) = (req_id_opt, epoch_opt) {
+                            let eof_out = Frame::new(
+                                MsgType::ExecStdout,
+                                FLAG_EOF,
+                                epoch_id,
+                                req_id,
+                                Vec::new(),
+                            )
+                            .unwrap()
+                            .encode()
+                            .unwrap();
+                            let eof_err = Frame::new(
+                                MsgType::ExecStderr,
+                                FLAG_EOF,
+                                epoch_id,
+                                req_id,
+                                Vec::new(),
+                            )
+                            .unwrap()
+                            .encode()
+                            .unwrap();
+                            let exit = Frame::new(
+                                MsgType::ExecExit,
+                                FLAG_NONE,
+                                epoch_id,
+                                req_id,
+                                ExecExit {
+                                    exit_code: -1,
+                                    signal: libc::SIGKILL,
+                                    status: ExecExitStatus::Cancelled,
+                                    duration_ms: 5,
+                                    error_message: String::new(),
+                                }
+                                .encode()
+                                .unwrap(),
+                            )
+                            .unwrap()
+                            .encode()
+                            .unwrap();
+                            let _ = tokio::io::AsyncWriteExt::write_all(
+                                &mut stream,
+                                &[eof_out, eof_err, exit].concat(),
+                            )
+                            .await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let n = tokio::io::AsyncReadExt::read(&mut stream, &mut tmp_buf)
+                .await
+                .unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp_buf[..n]);
+        }
+    });
+
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&console_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox(
+        "sb-named-pty".into(),
+        String::new(),
+        None,
+        Some(Arc::clone(&console)),
+    )
+    .unwrap();
+
+    // 1. Validation checks: unsafe session_id, overly long session_id, detach without session,
+    //    RunCommand with session_id, attach missing session.
+    for bad_id in ["../evil", "bad space", "a/b", &"x".repeat(65)] {
+        let err = client
+            .run_interactive(tokio_stream::once(RunInteractiveRequest {
+                input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                    sandbox_id: "sb-named-pty".into(),
+                    argv: vec!["/bin/sh".into()],
+                    pty: Some(PtyConfig {
+                        enabled: true,
+                        session_id: bad_id.into(),
+                        detach_on_disconnect: true,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }))
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), Code::InvalidArgument, "bad_id={bad_id}");
+    }
+
+    let err_no_sid = client
+        .run_interactive(tokio_stream::once(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: "sb-named-pty".into(),
+                argv: vec!["/bin/sh".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    detach_on_disconnect: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_no_sid.code(), Code::InvalidArgument);
+
+    let err_non_interactive = client
+        .run_command(RunCommandRequest {
+            sandbox_id: "sb-named-pty".into(),
+            argv: vec!["/bin/sh".into()],
+            pty: Some(PtyConfig {
+                enabled: true,
+                session_id: "dev".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_non_interactive.code(), Code::InvalidArgument);
+
+    let err_missing = client
+        .run_interactive(tokio_stream::once(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: "sb-named-pty".into(),
+                argv: Vec::new(),
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    session_id: "missing".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(err_missing.code(), Code::NotFound);
+
+    // 2. Start named persistent session, read BEFORE_DETACH, then drop stream to detach.
+    let (tx1, rx1) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx1.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: "sb-named-pty".into(),
+            argv: vec!["/bin/sh".into()],
+            pty: Some(PtyConfig {
+                enabled: true,
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+                session_id: "dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 0,
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut ev1 = client
+        .run_interactive(ReceiverStream::new(rx1))
+        .await
+        .unwrap()
+        .into_inner();
+    let first = ev1.next().await.unwrap().unwrap();
+    assert!(matches!(
+        first.event,
+        Some(run_command_event::Event::Stdout(b)) if b == b"BEFORE_DETACH\n"
+    ));
+
+    drop(ev1);
+    drop(tx1);
+
+    // Wait briefly until session settles into Detached and sandbox returns to Ready.
+    let mut detached_ok = false;
+    for _ in 0..40 {
+        let sess = client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: "sb-named-pty".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions;
+        if sess.len() == 1 && sess[0].state == PtySessionState::Detached as i32 {
+            detached_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(detached_ok, "session never transitioned to Detached");
+    assert_eq!(
+        client
+            .get_sandbox(GetSandboxRequest {
+                sandbox_id: "sb-named-pty".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sandbox
+            .unwrap()
+            .state,
+        SandboxState::Ready as i32
+    );
+
+    // 3. Reattach with replay_bytes and verify scrollback replay + live echo + close_pty_session.
+    let (tx2, rx2) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx2.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: "sb-named-pty".into(),
+            argv: Vec::new(),
+            pty: Some(PtyConfig {
+                enabled: true,
+                session_id: "dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 6, // "ETACH\n"
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut ev2 = client
+        .run_interactive(ReceiverStream::new(rx2))
+        .await
+        .unwrap()
+        .into_inner();
+    let replay_ev = ev2.next().await.unwrap().unwrap();
+    assert!(matches!(
+        replay_ev.event,
+        Some(run_command_event::Event::Stdout(b)) if b == b"ETACH\n"
+    ));
+
+    tx2.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Stdin(b"LIVE_OK\n".to_vec())),
+    })
+    .await
+    .unwrap();
+    assert_eq!(got_stdin_rx.recv().await.unwrap(), b"LIVE_OK\n");
+    let live_ev = ev2.next().await.unwrap().unwrap();
+    assert!(matches!(
+        live_ev.event,
+        Some(run_command_event::Event::Stdout(b)) if b == b"LIVE_OK\n"
+    ));
+
+    let close_resp = client
+        .close_pty_session(ClosePtySessionRequest {
+            sandbox_id: "sb-named-pty".into(),
+            session_id: "dev".into(),
+            signal: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(close_resp.closed);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), got_cancel_rx)
+            .await
+            .unwrap()
+            .unwrap(),
+        1
+    );
+    assert!(
+        client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: "sb-named-pty".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty()
+    );
+    let close_again = client
+        .close_pty_session(ClosePtySessionRequest {
+            sandbox_id: "sb-named-pty".into(),
+            session_id: "dev".into(),
+            signal: 0,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(close_again.code(), Code::NotFound);
+
+    drop(ev2);
+    drop(tx2);
+    mgr.remove_sandbox("sb-named-pty", true).await.unwrap();
+    drop(console);
+    mock_agent.await.unwrap();
+    let _ = spawned.shutdown_tx.send(());
+    let _ = spawned.task.await;
+}
+
+#[tokio::test]
+async fn live_kvm_e2e_named_persistent_pty_session() {
+    let Some((assets_dir, fc_bin)) =
+        require_kvm_prereqs("live_kvm_e2e_named_persistent_pty_session")
+    else {
+        return;
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state_dir = tmp.path().join("state");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--assets-dir",
+        assets_dir.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--firecracker-bin",
+        fc_bin.to_str().unwrap(),
+        "--spare-pool-size",
+        "1",
+        "--disable-prewarm",
+    ]);
+    let mgr = SandboxManager::new(DaemonConfig::from_cli(cli)).unwrap();
+    let spawned = DaemonServer::spawn_with_manager(mgr.config(), Arc::clone(&mgr)).unwrap();
+    let mut client = SandboxServiceClient::new(connect_channel(&sock).await);
+
+    let sb = client
+        .create_sandbox(CreateSandboxRequest {
+            name: "named-pty-e2e".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+
+    // 1. Spawn named `/bin/sh` session (`session_id="dev"`, `detach_on_disconnect=true`).
+    let (tx1, rx1) = mpsc::channel::<RunInteractiveRequest>(16);
+    tx1.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: sb.id.clone(),
+            argv: vec!["/bin/sh".into()],
+            pty: Some(PtyConfig {
+                enabled: true,
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+                session_id: "dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 0,
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+
+    let mut events1 = client
+        .run_interactive(ReceiverStream::new(rx1))
+        .await
+        .unwrap()
+        .into_inner();
+
+    tx1.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Stdin(
+            b"export MY_VAR=persisted42; echo BEFORE'_'DETACH\n".to_vec(),
+        )),
+    })
+    .await
+    .unwrap();
+
+    let mut out1 = String::new();
+    while !out1.contains("BEFORE_DETACH") {
+        let ev = tokio::time::timeout(Duration::from_secs(5), events1.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            out1.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+
+    // 2. Disconnect gRPC client -> verify ListPtySessions shows session alive (Detached) and
+    //    sandbox returns to Ready so RunCommand still works.
+    drop(events1);
+    drop(tx1);
+
+    let mut detached_session = None;
+    for _ in 0..50 {
+        let sessions = client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: sb.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions;
+        if sessions.len() == 1 && sessions[0].state == PtySessionState::Detached as i32 {
+            detached_session = Some(sessions[0].clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let detached = detached_session.expect("named PTY session did not transition to Detached");
+    assert_eq!(detached.session_id, "dev");
+    assert!(detached.buffered_bytes > 0);
+    assert!(detached.detach_on_disconnect);
+
+    let (ready_out, _, ready_code) = run_command_collect(
+        &mut client,
+        RunCommandRequest {
+            sandbox_id: sb.id.clone(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "echo STILL_READY".into()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(ready_code, 0);
+    assert!(ready_out.contains("STILL_READY"), "ready_out={ready_out}");
+
+    // 3. Reattach -> verify BEFORE_DETACH scrollback replay, persisted MY_VAR, resize, exit 0.
+    let (tx2, rx2) = mpsc::channel::<RunInteractiveRequest>(16);
+    tx2.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: sb.id.clone(),
+            argv: Vec::new(),
+            pty: Some(PtyConfig {
+                enabled: true,
+                session_id: "dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+
+    let mut events2 = client
+        .run_interactive(ReceiverStream::new(rx2))
+        .await
+        .unwrap()
+        .into_inner();
+
+    let mut replayed = String::new();
+    while !replayed.contains("BEFORE_DETACH") {
+        let ev = tokio::time::timeout(Duration::from_secs(5), events2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            replayed.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+
+    tx2.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Resize(PtyResizeRequest {
+            cols: 132,
+            rows: 43,
+        })),
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    tx2.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Stdin(
+            b"echo VAR=$MY_VAR; stty size; exit 0\n".to_vec(),
+        )),
+    })
+    .await
+    .unwrap();
+
+    let mut out2 = String::new();
+    let mut exit_code = None;
+    while let Some(ev) = tokio::time::timeout(Duration::from_secs(5), events2.next())
+        .await
+        .unwrap()
+    {
+        match ev.unwrap().event {
+            Some(run_command_event::Event::Stdout(b)) => {
+                out2.push_str(&String::from_utf8_lossy(&b));
+            }
+            Some(run_command_event::Event::Exit(ex)) => {
+                exit_code = Some(ex.exit_code);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(exit_code, Some(0), "out2={out2}");
+    assert!(out2.contains("VAR=persisted42"), "out2={out2}");
+    assert!(out2.contains("43 132"), "out2={out2}");
+
+    drop(events2);
+    drop(tx2);
+
+    // 4. ClosePtySession cleanup removes the exited session.
+    let close_resp = client
+        .close_pty_session(ClosePtySessionRequest {
+            sandbox_id: sb.id.clone(),
+            session_id: "dev".into(),
+            signal: 0,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(close_resp.closed);
+    assert!(
+        client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: sb.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty()
+    );
+
+    // 5. RollbackSandbox forcibly terminates/drops detached persistent PTY sessions.
+    let cp = client
+        .create_checkpoint(CreateCheckpointRequest {
+            sandbox_id: sb.id.clone(),
+            name: "cp-named-pty".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .unwrap();
+    let sb_fork = client
+        .fork_sandbox(ForkSandboxRequest {
+            checkpoint_id: cp.id.clone(),
+            name: "named-pty-fork".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+
+    let (tx_rb, rx_rb) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_rb
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: sb_fork.id.clone(),
+                argv: vec!["/bin/sh".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    session_id: "rb-dev".into(),
+                    detach_on_disconnect: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut ev_rb = client
+        .run_interactive(ReceiverStream::new(rx_rb))
+        .await
+        .unwrap()
+        .into_inner();
+    tx_rb
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Stdin(
+                b"echo RB_READY\n".to_vec(),
+            )),
+        })
+        .await
+        .unwrap();
+    let mut rb_buf = String::new();
+    while !rb_buf.contains("RB_READY") {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ev_rb.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            rb_buf.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    drop(ev_rb);
+    drop(tx_rb);
+
+    client
+        .rollback_sandbox(RollbackSandboxRequest {
+            sandbox_id: sb_fork.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: sb_fork.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty()
+    );
+
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: sb_fork.id,
+            force: false,
+        })
+        .await
+        .unwrap();
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: sb.id,
+            force: false,
+        })
+        .await
+        .unwrap();
+    client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: cp.id,
             force: false,
             recursive: false,
         })

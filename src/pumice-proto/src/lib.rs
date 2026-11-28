@@ -2,8 +2,8 @@
 //!
 //! - [`wire`]: zero-dependency binary frame & payload encoding used by `pumice-agent`,
 //!   Firecracker's `VirtioConsole`, and `pumice-daemon`.
-//! - [`v1`] (behind the `grpc` feature): generated `prost` / `tonic` gRPC types and
-//!   reflection descriptor set for `pumice.v1.SandboxService`.
+//! - [`v1`] (behind the `grpc` feature): generated `prost` / `tonic` gRPC types and reflection
+//!   descriptor set for `pumice.v1.SandboxService`.
 
 pub mod wire;
 
@@ -65,6 +65,7 @@ mod grpc_tests {
                 rows: 24,
                 cols: 80,
                 term: "xterm-256color".to_string(),
+                ..Default::default()
             }),
             ..Default::default()
         };

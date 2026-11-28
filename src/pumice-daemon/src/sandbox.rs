@@ -1,7 +1,7 @@
 //! Central sandbox registry, rollback coordination, and VMM crash supervision (`SandboxManager`).
 
 use std::collections::HashMap;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -15,7 +15,8 @@ use crate::config::DaemonConfig;
 use crate::console_client::ConsoleClient;
 use crate::disk_manager::{DiskLeaseGuard, DiskManager};
 use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status_with_fs};
-use crate::proxy_manager::ProxyManager;
+use crate::proxy_manager::{MITM_CA_ENV_KEYS, ProxyManager};
+use crate::pty_session::PtySession;
 use crate::sandbox_io::unmount_guest_disk;
 pub use crate::sandbox_state::{
     CopyFromOutcome, CreateSandboxParams, ForkSandboxParams, RollbackOutcome, RunCommandParams,
@@ -34,6 +35,8 @@ pub(crate) const AGENT_PING_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Debug)]
 pub(crate) struct ActiveRunHandle {
     pub(crate) req_id: u64,
+    pub(crate) run_token: u64,
+    pub(crate) session_id: Option<String>,
     pub(crate) abort_tx: oneshot::Sender<String>,
 }
 
@@ -61,6 +64,7 @@ pub(crate) struct SandboxEntry {
     pub(crate) vmm: Option<Arc<VmmProcess>>,
     pub(crate) console: Option<Arc<ConsoleClient>>,
     pub(crate) active_run: Option<ActiveRunHandle>,
+    pub(crate) pty_sessions: HashMap<String, Arc<PtySession>>,
     pub(crate) network_info: Option<SandboxNetworkInfo>,
     pub(crate) proxy_env_keys: Vec<String>,
     pub(crate) workspace_info: Option<SandboxWorkspaceInfo>,
@@ -109,12 +113,18 @@ impl SandboxEntry {
         }
     }
 
-    /// Return `default_env` with per-sandbox ephemeral proxy URLs and secret placeholder keys
-    /// stripped so checkpoints never persist parent-specific proxy addresses or tokens (ADR-0001).
+    /// Return `default_env` with per-sandbox ephemeral proxy URLs, secret placeholder keys, and
+    /// MITM CA bundle env vars (including `GIT_SSL_CAINFO`) stripped so checkpoints never persist
+    /// parent-specific proxy addresses, tokens, or ephemeral CA paths (ADR-0001).
     pub(crate) fn checkpoint_safe_env(&self) -> HashMap<String, String> {
         let mut env = self.default_env.clone();
         for key in &self.proxy_env_keys {
             env.remove(key);
+        }
+        if self.network_info.as_ref().is_some_and(|n| n.mitm_enabled) {
+            for key in MITM_CA_ENV_KEYS {
+                env.remove(key);
+            }
         }
         env
     }
@@ -132,6 +142,7 @@ pub struct SandboxManager {
     pub(crate) disks: Arc<DiskManager>,
     pub(crate) baseline_build_lock: AsyncMutex<()>,
     pub(crate) kvm_create_vm_verified: AtomicBool,
+    pub(crate) next_run_token: AtomicU64,
 }
 
 impl SandboxManager {
@@ -168,6 +179,7 @@ impl SandboxManager {
             disks,
             baseline_build_lock: AsyncMutex::new(()),
             kvm_create_vm_verified: AtomicBool::new(false),
+            next_run_token: AtomicU64::new(1),
         }))
     }
 
@@ -290,13 +302,17 @@ impl SandboxManager {
         out
     }
 
+    pub(crate) fn alloc_run_token(&self) -> u64 {
+        self.next_run_token.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Stop and remove a sandbox, reaping its VMM and decrementing its checkpoint refcount.
     pub async fn remove_sandbox(
         &self,
         sandbox_id: &str,
         force: bool,
     ) -> Result<String, SandboxError> {
-        let (vmm, console, active_run, parent_cp, disk_info, disk_lease) = {
+        let (vmm, console, active_run, pty_sessions, parent_cp, disk_info, disk_lease) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -323,13 +339,23 @@ impl SandboxManager {
                     .transition_to(SandboxPhase::Stopping, sandbox_id)?;
             }
             let active = entry.active_run.take();
+            let pty_sessions: Vec<Arc<PtySession>> =
+                entry.pty_sessions.drain().map(|(_, s)| s).collect();
             let vmm = entry.vmm.take();
             let console = entry.console.take();
             let parent_cp = entry.parent_checkpoint_id.clone();
             let disk_info = entry.disk_info.take();
             let disk_lease = entry.disk_lease.take();
             guard.remove(sandbox_id);
-            (vmm, console, active, parent_cp, disk_info, disk_lease)
+            (
+                vmm,
+                console,
+                active,
+                pty_sessions,
+                parent_cp,
+                disk_info,
+                disk_lease,
+            )
         };
 
         if let Some(active) = active_run {
@@ -341,6 +367,15 @@ impl SandboxManager {
                     .cancel_exec(active.req_id, libc::SIGKILL, CancelReason::UserCancelled)
                     .await;
             }
+        }
+        for session in pty_sessions {
+            session
+                .close_and_cancel(
+                    console.as_deref(),
+                    libc::SIGKILL,
+                    "sandbox was removed".to_string(),
+                )
+                .await;
         }
         if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
             && vmm.as_ref().is_some_and(|v| v.is_alive())
@@ -371,7 +406,7 @@ impl SandboxManager {
         sandbox_id: &str,
     ) -> Result<RollbackOutcome, SandboxError> {
         let started = Instant::now();
-        let (vmm, console, active_run, next_epoch) = {
+        let (vmm, console, active_run, pty_sessions, next_epoch) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -397,8 +432,16 @@ impl SandboxManager {
                 .phase
                 .transition_to(SandboxPhase::RollingBack, sandbox_id)?;
             let active = entry.active_run.take();
+            let pty_sessions: Vec<Arc<PtySession>> =
+                entry.pty_sessions.drain().map(|(_, s)| s).collect();
             let next_epoch = entry.epoch_id.saturating_add(1);
-            (entry.vmm.clone(), entry.console.clone(), active, next_epoch)
+            (
+                entry.vmm.clone(),
+                entry.console.clone(),
+                active,
+                pty_sessions,
+                next_epoch,
+            )
         };
 
         if let Some(active) = active_run {
@@ -410,6 +453,15 @@ impl SandboxManager {
                     .cancel_exec(active.req_id, libc::SIGKILL, CancelReason::UserCancelled)
                     .await;
             }
+        }
+        for session in pty_sessions {
+            session
+                .close_and_cancel(
+                    console.as_deref(),
+                    libc::SIGKILL,
+                    "PTY session terminated by in-place sandbox rollback".to_string(),
+                )
+                .await;
         }
 
         let rb_res = async {
@@ -518,6 +570,7 @@ impl SandboxManager {
             vmm: vmm.clone(),
             console,
             active_run: None,
+            pty_sessions: HashMap::new(),
             network_info: None,
             proxy_env_keys: Vec::new(),
             workspace_info: None,
@@ -579,6 +632,7 @@ impl SandboxManager {
                     vmm: None,
                     console: None,
                     active_run: None,
+                    pty_sessions: HashMap::new(),
                     network_info: None,
                     proxy_env_keys: Vec::new(),
                     workspace_info: None,
@@ -630,7 +684,7 @@ impl SandboxManager {
     }
 
     fn handle_unexpected_vmm_exit(&self, sandbox_id: &str, reason: String, serial_tail: String) {
-        let active = {
+        let (active, pty_sessions) = {
             let Ok(mut guard) = self.sandboxes.write() else {
                 return;
             };
@@ -645,11 +699,17 @@ impl SandboxManager {
             entry.exit_reason = reason.clone();
             entry.serial_log_tail = serial_tail;
             entry.disk_lease = None;
-            entry.active_run.take()
+            let active = entry.active_run.take();
+            let sessions: Vec<Arc<PtySession>> =
+                entry.pty_sessions.drain().map(|(_, s)| s).collect();
+            (active, sessions)
         };
         self.proxies.revoke_profile_sync(sandbox_id);
         if let Some(run) = active {
-            let _ = run.abort_tx.send(reason);
+            let _ = run.abort_tx.send(reason.clone());
+        }
+        for session in pty_sessions {
+            session.terminate_sync(reason.clone());
         }
     }
 
@@ -735,22 +795,28 @@ impl SandboxManager {
 
     pub(crate) fn mark_failed_with_reason(&self, sandbox_id: &str, reason: String) {
         self.proxies.revoke_profile_sync(sandbox_id);
-        if let Ok(mut guard) = self.sandboxes.write()
+        let pty_sessions = if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
         {
             if let Some(ref vmm) = entry.vmm {
                 entry.serial_log_tail = vmm.serial_log_tail();
             }
             entry.phase = SandboxPhase::Failed;
-            entry.exit_reason = reason;
+            entry.exit_reason = reason.clone();
             entry.disk_lease = None;
+            entry.pty_sessions.drain().map(|(_, s)| s).collect()
+        } else {
+            Vec::new()
+        };
+        for session in pty_sessions {
+            session.terminate_sync(reason.clone());
         }
     }
 
     pub(crate) async fn fail_sandbox_and_stop_vmm(&self, sandbox_id: &str, reason: String) {
         self.proxies.unregister(sandbox_id).await;
         self.workspaces.remove_sandbox(sandbox_id);
-        let (vmm, console, disk_lease) = {
+        let (vmm, console, disk_lease, pty_sessions) = {
             if let Ok(mut guard) = self.sandboxes.write()
                 && let Some(entry) = guard.get_mut(sandbox_id)
             {
@@ -758,16 +824,20 @@ impl SandboxManager {
                     entry.serial_log_tail = vmm.serial_log_tail();
                 }
                 entry.phase = SandboxPhase::Failed;
-                entry.exit_reason = reason;
+                entry.exit_reason = reason.clone();
                 (
                     entry.vmm.take(),
                     entry.console.take(),
                     entry.disk_lease.take(),
+                    entry.pty_sessions.drain().map(|(_, s)| s).collect(),
                 )
             } else {
-                (None, None, None)
+                (None, None, None, Vec::new())
             }
         };
+        for session in pty_sessions {
+            session.terminate_sync(reason.clone());
+        }
         drop(console);
         if let Some(vmm) = vmm {
             vmm.kill_and_reap().await;
@@ -785,13 +855,13 @@ impl SandboxManager {
         }
     }
 
-    pub(crate) fn finish_run_to_ready(&self, sandbox_id: &str, req_id: u64) {
+    pub(crate) fn finish_run_to_ready(&self, sandbox_id: &str, run_token: u64) {
         if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
             && entry
                 .active_run
                 .as_ref()
-                .is_some_and(|r| r.req_id == req_id)
+                .is_some_and(|r| r.run_token == run_token)
         {
             entry.active_run = None;
             if entry.phase == SandboxPhase::Running {
@@ -1083,6 +1153,47 @@ mod tests {
         assert!(!cp_env.contains_key("HTTP_PROXY"));
         assert!(!cp_env.contains_key("HTTPS_PROXY"));
         assert!(!cp_env.contains_key("OPENAI_API_KEY"));
+
+        // Mode 2 MITM registration injects GIT_SSL_CAINFO and checkpoint_safe_env() strips it.
+        mgr.register_managed_sandbox("sb-mitm-cp".into(), String::new(), None, None)
+            .unwrap();
+        let mitm_spec = mgr
+            .proxies()
+            .validate_config(
+                &NetworkConfig {
+                    enabled: true,
+                    allowed_hosts: vec!["github.com:443".to_string()],
+                    enable_mitm: true,
+                    mitm_hosts: vec!["github.com:443".to_string()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let mitm_reg = mgr
+            .proxies()
+            .register("sb-mitm-cp", mitm_spec)
+            .await
+            .unwrap();
+        mgr.attach_proxy_registration("sb-mitm-cp", mitm_reg)
+            .unwrap();
+        {
+            let guard = mgr.sandboxes.read().unwrap();
+            let entry = guard.get("sb-mitm-cp").unwrap();
+            assert_eq!(
+                entry.default_env.get("GIT_SSL_CAINFO").map(String::as_str),
+                Some("/etc/pumice/mitm-ca.pem")
+            );
+            let mitm_cp_env = entry.checkpoint_safe_env();
+            for key in MITM_CA_ENV_KEYS {
+                assert!(
+                    !mitm_cp_env.contains_key(key),
+                    "checkpoint_safe_env leaked {key}"
+                );
+            }
+        }
+        mgr.proxies().unregister("sb-mitm-cp").await;
 
         // Unexpected VMM exit synchronously revokes the proxy profile from SandboxRegistry.
         mgr.handle_unexpected_vmm_exit("sb-sec", "vmm exited unexpectedly".into(), String::new());

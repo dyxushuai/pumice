@@ -37,11 +37,12 @@ pub const DEFAULT_MITM_CA_GUEST_PATH: &str = "/etc/pumice/mitm-ca.pem";
 
 /// Environment variables injected when Mode 2 MITM is active so common TLS stacks trust the
 /// sandbox's ephemeral root CA certificate.
-pub const MITM_CA_ENV_KEYS: [&str; 4] = [
+pub const MITM_CA_ENV_KEYS: [&str; 5] = [
     "SSL_CERT_FILE",
     "REQUESTS_CA_BUNDLE",
     "NODE_EXTRA_CA_CERTS",
     "CURL_CA_BUNDLE",
+    "GIT_SSL_CAINFO",
 ];
 
 /// Default `NO_PROXY` list injected alongside proxy URLs.

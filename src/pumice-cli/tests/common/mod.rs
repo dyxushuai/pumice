@@ -11,26 +11,28 @@ use std::time::Duration;
 
 use pumice_proto::v1::sandbox_service_server::{SandboxService, SandboxServiceServer};
 use pumice_proto::v1::{
-    CapabilityFlags, CheckpointInfo, CloneDiskRequest, CloneDiskResponse, CommandExit,
-    CommandExitStatus, CopyFormat, CopyFromSandboxHeader, CopyFromSandboxRequest,
-    CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest, CopyToSandboxResponse,
-    CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest, CreateDiskResponse,
-    CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest, DeleteDiskResponse,
-    DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
-    DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest, ForkSandboxResponse,
-    ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse, GetCapabilitiesRequest,
-    GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse, GetSandboxRequest,
-    GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse, ListDisksRequest,
-    ListDisksResponse, ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
+    CapabilityFlags, CheckpointInfo, CloneDiskRequest, CloneDiskResponse, ClosePtySessionRequest,
+    ClosePtySessionResponse, CommandExit, CommandExitStatus, CopyFormat, CopyFromSandboxHeader,
+    CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest,
+    CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest,
+    CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest,
+    DeleteDiskResponse, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
+    DiffWorkspaceRequest, DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest,
+    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
+    GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
+    GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse,
+    ListDisksRequest, ListDisksResponse, ListPtySessionsRequest, ListPtySessionsResponse,
+    ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
     ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
-    NetworkConfig, PersistentDiskConfig, RemoveCheckpointRequest, RemoveCheckpointResponse,
-    RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse,
-    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
-    RunInteractiveRequest, SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxState,
-    SandboxWorkspaceInfo, SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest,
-    SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
-    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
-    copy_to_sandbox_request, run_command_event, run_interactive_request,
+    NetworkConfig, PersistentDiskConfig, PtySessionInfo, PtySessionState, RemoveCheckpointRequest,
+    RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest,
+    RollbackDiskResponse, RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent,
+    RunCommandRequest, RunInteractiveRequest, SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo,
+    SandboxState, SandboxWorkspaceInfo, SnapshotDiskRequest, SnapshotDiskResponse,
+    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
+    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
+    SyncWorkspaceToSandboxResponse, copy_from_sandbox_response, copy_to_sandbox_request,
+    run_command_event, run_interactive_request,
 };
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -58,11 +60,19 @@ struct CheckpointRecord {
     files: HashMap<String, StoredEntry>,
 }
 
+#[derive(Debug, Clone)]
+struct MockPtySession {
+    info: PtySessionInfo,
+    scrollback: Vec<u8>,
+    alive: bool,
+}
+
 #[derive(Debug, Default)]
 struct MockDb {
     sandboxes: HashMap<String, SandboxRecord>,
     checkpoints: HashMap<String, CheckpointRecord>,
     disks: HashMap<String, DiskInfo>,
+    pty_sessions: HashMap<(String, String), MockPtySession>,
     next_sandbox_id: u64,
     next_checkpoint_id: u64,
 }
@@ -1180,48 +1190,189 @@ impl SandboxService for MockSandboxService {
             .store(false, Ordering::SeqCst);
         self.state.last_interactive_resizes.lock().unwrap().clear();
 
+        let pty_cfg = start_req.pty.clone().unwrap_or_default();
+        let named_session = if !pty_cfg.session_id.is_empty() {
+            if !pty_cfg.enabled {
+                return Err(Status::invalid_argument(
+                    "pty.session_id requires pty.enabled = true",
+                ));
+            }
+            let sid = &pty_cfg.session_id;
+            if sid.len() > 64
+                || sid == "."
+                || sid == ".."
+                || !sid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return Err(Status::invalid_argument(format!(
+                    "invalid pty.session_id '{sid}'"
+                )));
+            }
+            Some(sid.clone())
+        } else {
+            if pty_cfg.detach_on_disconnect {
+                return Err(Status::invalid_argument(
+                    "pty.detach_on_disconnect requires pty.session_id",
+                ));
+            }
+            None
+        };
+
+        let mut replay_on_attach: Option<(Vec<u8>, bool, Option<CommandExit>)> = None;
+        let mut effective_detach = pty_cfg.detach_on_disconnect;
+        if let Some(ref sid) = named_session {
+            let mut db = self.state.db.lock().unwrap();
+            let key = (start_req.sandbox_id.clone(), sid.clone());
+            if let Some(existing) = db.pty_sessions.get_mut(&key)
+                && (existing.alive || start_req.argv.is_empty())
+            {
+                existing.info.state = if existing.alive {
+                    PtySessionState::Attached as i32
+                } else {
+                    PtySessionState::Exited as i32
+                };
+                existing.info.last_attached_unix_ms = 1_700_000_004_500;
+                if existing.alive && pty_cfg.cols > 0 && pty_cfg.rows > 0 {
+                    existing.info.cols = pty_cfg.cols;
+                    existing.info.rows = pty_cfg.rows;
+                    self.state
+                        .last_interactive_resizes
+                        .lock()
+                        .unwrap()
+                        .push((pty_cfg.cols, pty_cfg.rows));
+                }
+                effective_detach = existing.info.detach_on_disconnect;
+                let max_replay = if pty_cfg.replay_bytes == 0 {
+                    256 * 1024
+                } else {
+                    usize::try_from(pty_cfg.replay_bytes).unwrap_or(usize::MAX)
+                };
+                let start_idx = existing.scrollback.len().saturating_sub(max_replay);
+                replay_on_attach = Some((
+                    existing.scrollback[start_idx..].to_vec(),
+                    existing.alive,
+                    existing.info.exit.clone(),
+                ));
+            } else {
+                if start_req.argv.is_empty() {
+                    return Err(Status::not_found(format!(
+                        "PTY session '{sid}' not found in sandbox {}",
+                        start_req.sandbox_id
+                    )));
+                }
+                db.pty_sessions.insert(
+                    key,
+                    MockPtySession {
+                        info: PtySessionInfo {
+                            session_id: sid.clone(),
+                            sandbox_id: start_req.sandbox_id.clone(),
+                            state: PtySessionState::Attached as i32,
+                            argv: start_req.argv.clone(),
+                            cols: if pty_cfg.cols == 0 { 80 } else { pty_cfg.cols },
+                            rows: if pty_cfg.rows == 0 { 24 } else { pty_cfg.rows },
+                            term: pty_cfg.term.clone(),
+                            created_at_unix_ms: 1_700_000_004_000,
+                            last_attached_unix_ms: 1_700_000_004_000,
+                            buffered_bytes: 0,
+                            exit: None,
+                            detach_on_disconnect: pty_cfg.detach_on_disconnect,
+                        },
+                        scrollback: Vec::new(),
+                        alive: true,
+                    },
+                );
+            }
+        }
+
         let state = Arc::clone(&self.state);
         let (tx, rx) = mpsc::channel(32);
 
         tokio::spawn(async move {
             let mut seq = 1u64;
 
-            if start_req.argv.first().map(String::as_str) == Some("exit-code") {
-                let code: i32 = start_req
-                    .argv
-                    .get(1)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1);
-                let _ = tx
-                    .send(Ok(RunCommandEvent {
-                        seq,
-                        event: Some(run_command_event::Event::Exit(CommandExit {
-                            exit_code: code,
-                            signal: 0,
-                            status: CommandExitStatus::Exited as i32,
-                            duration_ms: 1,
-                            error_message: String::new(),
-                        })),
-                    }))
-                    .await;
-                return;
+            if let Some((replay_bytes, alive, maybe_exit)) = replay_on_attach {
+                if !replay_bytes.is_empty() {
+                    let _ = tx
+                        .send(Ok(RunCommandEvent {
+                            seq,
+                            event: Some(run_command_event::Event::Stdout(replay_bytes)),
+                        }))
+                        .await;
+                    seq += 1;
+                }
+                if !alive {
+                    if let Some(exit) = maybe_exit {
+                        let _ = tx
+                            .send(Ok(RunCommandEvent {
+                                seq,
+                                event: Some(run_command_event::Event::Exit(exit)),
+                            }))
+                            .await;
+                    }
+                    return;
+                }
+            } else {
+                if start_req.argv.first().map(String::as_str) == Some("exit-code") {
+                    let code: i32 = start_req
+                        .argv
+                        .get(1)
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or(1);
+                    let exit = CommandExit {
+                        exit_code: code,
+                        signal: 0,
+                        status: CommandExitStatus::Exited as i32,
+                        duration_ms: 1,
+                        error_message: String::new(),
+                    };
+                    if let Some(ref sid) = named_session {
+                        let mut db = state.db.lock().unwrap();
+                        if let Some(s) = db
+                            .pty_sessions
+                            .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                        {
+                            s.alive = false;
+                            s.info.state = PtySessionState::Exited as i32;
+                            s.info.exit = Some(exit.clone());
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok(RunCommandEvent {
+                            seq,
+                            event: Some(run_command_event::Event::Exit(exit)),
+                        }))
+                        .await;
+                    return;
+                }
+
+                if start_req.argv.first().map(String::as_str) == Some("echo-pty") {
+                    let pty = start_req.pty.clone().unwrap_or_default();
+                    let banner = format!(
+                        "pty={} cols={} rows={} term={}\n",
+                        pty.enabled, pty.cols, pty.rows, pty.term
+                    );
+                    if let Some(ref sid) = named_session {
+                        let mut db = state.db.lock().unwrap();
+                        if let Some(s) = db
+                            .pty_sessions
+                            .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                        {
+                            s.scrollback.extend_from_slice(banner.as_bytes());
+                            s.info.buffered_bytes = s.scrollback.len() as u64;
+                        }
+                    }
+                    let _ = tx
+                        .send(Ok(RunCommandEvent {
+                            seq,
+                            event: Some(run_command_event::Event::Stdout(banner.into_bytes())),
+                        }))
+                        .await;
+                    seq += 1;
+                }
             }
 
-            if start_req.argv.first().map(String::as_str) == Some("echo-pty") {
-                let pty = start_req.pty.clone().unwrap_or_default();
-                let banner = format!(
-                    "pty={} cols={} rows={} term={}\n",
-                    pty.enabled, pty.cols, pty.rows, pty.term
-                );
-                let _ = tx
-                    .send(Ok(RunCommandEvent {
-                        seq,
-                        event: Some(run_command_event::Event::Stdout(banner.into_bytes())),
-                    }))
-                    .await;
-                seq += 1;
-            }
-
+            let mut explicit_exit = false;
             while let Some(msg) = inbound.next().await {
                 let Ok(frame) = msg else {
                     break;
@@ -1233,8 +1384,19 @@ impl SandboxService for MockSandboxService {
                             .lock()
                             .unwrap()
                             .extend_from_slice(&bytes);
-                        let should_exit = start_req.argv.first().map(String::as_str)
+                        if let Some(ref sid) = named_session {
+                            let mut db = state.db.lock().unwrap();
+                            if let Some(s) = db
+                                .pty_sessions
+                                .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                            {
+                                s.scrollback.extend_from_slice(&bytes);
+                                s.info.buffered_bytes = s.scrollback.len() as u64;
+                            }
+                        }
+                        let should_exit = (start_req.argv.first().map(String::as_str)
                             == Some("echo-pty")
+                            || named_session.is_some())
                             && bytes.windows(8).any(|w| w == b"__EXIT__");
                         let _ = tx
                             .send(Ok(RunCommandEvent {
@@ -1244,11 +1406,13 @@ impl SandboxService for MockSandboxService {
                             .await;
                         seq += 1;
                         if should_exit {
+                            explicit_exit = true;
                             break;
                         }
                     }
                     Some(run_interactive_request::Input::StdinEof(true)) => {
                         state.last_interactive_eof.store(true, Ordering::SeqCst);
+                        explicit_exit = true;
                         break;
                     }
                     Some(run_interactive_request::Input::Resize(r)) => {
@@ -1257,6 +1421,16 @@ impl SandboxService for MockSandboxService {
                             .lock()
                             .unwrap()
                             .push((r.cols, r.rows));
+                        if let Some(ref sid) = named_session {
+                            let mut db = state.db.lock().unwrap();
+                            if let Some(s) = db
+                                .pty_sessions
+                                .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                            {
+                                s.info.cols = r.cols;
+                                s.info.rows = r.rows;
+                            }
+                        }
                         if start_req.argv.first().map(String::as_str) == Some("echo-pty") {
                             let msg = format!("[resize:{}x{}]\n", r.cols, r.rows);
                             let _ = tx
@@ -1274,7 +1448,22 @@ impl SandboxService for MockSandboxService {
                 }
             }
 
-            let exit_code = if start_req.argv.first().map(String::as_str) == Some("exit-after-eof")
+            if let Some(ref sid) = named_session
+                && effective_detach
+                && !explicit_exit
+            {
+                let mut db = state.db.lock().unwrap();
+                if let Some(s) = db
+                    .pty_sessions
+                    .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                {
+                    s.info.state = PtySessionState::Detached as i32;
+                }
+                return;
+            }
+
+            let exit_code = if start_req.argv.first().map(String::as_str) == Some("exit-code")
+                || start_req.argv.first().map(String::as_str) == Some("exit-after-eof")
             {
                 start_req
                     .argv
@@ -1285,21 +1474,94 @@ impl SandboxService for MockSandboxService {
                 0
             };
 
+            let exit = CommandExit {
+                exit_code,
+                signal: 0,
+                status: CommandExitStatus::Exited as i32,
+                duration_ms: 2,
+                error_message: String::new(),
+            };
+            if let Some(ref sid) = named_session {
+                let mut db = state.db.lock().unwrap();
+                if let Some(s) = db
+                    .pty_sessions
+                    .get_mut(&(start_req.sandbox_id.clone(), sid.clone()))
+                {
+                    s.alive = false;
+                    s.info.state = PtySessionState::Exited as i32;
+                    s.info.exit = Some(exit.clone());
+                }
+            }
             let _ = tx
                 .send(Ok(RunCommandEvent {
                     seq,
-                    event: Some(run_command_event::Event::Exit(CommandExit {
-                        exit_code,
-                        signal: 0,
-                        status: CommandExitStatus::Exited as i32,
-                        duration_ms: 2,
-                        error_message: String::new(),
-                    })),
+                    event: Some(run_command_event::Event::Exit(exit)),
                 }))
                 .await;
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
+    }
+
+    async fn list_pty_sessions(
+        &self,
+        request: Request<ListPtySessionsRequest>,
+    ) -> Result<Response<ListPtySessionsResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        let db = self.state.db.lock().unwrap();
+        if !db.sandboxes.contains_key(&req.sandbox_id) {
+            return Err(Status::not_found(format!(
+                "sandbox {} not found",
+                req.sandbox_id
+            )));
+        }
+        let mut sessions: Vec<PtySessionInfo> = db
+            .pty_sessions
+            .iter()
+            .filter(|((sb_id, _), _)| sb_id == &req.sandbox_id)
+            .map(|(_, s)| s.info.clone())
+            .collect();
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        Ok(Response::new(ListPtySessionsResponse { sessions }))
+    }
+
+    async fn close_pty_session(
+        &self,
+        request: Request<ClosePtySessionRequest>,
+    ) -> Result<Response<ClosePtySessionResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        if req.session_id.is_empty() {
+            return Err(Status::invalid_argument("session_id must not be empty"));
+        }
+        let mut db = self.state.db.lock().unwrap();
+        if !db.sandboxes.contains_key(&req.sandbox_id) {
+            return Err(Status::not_found(format!(
+                "sandbox {} not found",
+                req.sandbox_id
+            )));
+        }
+        let removed = db
+            .pty_sessions
+            .remove(&(req.sandbox_id.clone(), req.session_id.clone()));
+        if removed.is_none() {
+            return Err(Status::not_found(format!(
+                "PTY session '{}' not found in sandbox {}",
+                req.session_id, req.sandbox_id
+            )));
+        }
+        Ok(Response::new(ClosePtySessionResponse {
+            sandbox_id: req.sandbox_id,
+            session_id: req.session_id,
+            closed: true,
+        }))
     }
 
     async fn create_disk(

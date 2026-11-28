@@ -12,11 +12,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
 use pumice_proto::v1::{
-    CommandExit, CommandExitStatus, CreateSandboxRequest, ForkSandboxRequest, GetSandboxRequest,
-    ListSandboxesRequest, NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig,
-    PtyResizeRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
-    RunInteractiveRequest, SandboxState, SecretPlaceholderConfig, WorkspaceConfig,
-    run_command_event, run_interactive_request,
+    ClosePtySessionRequest, CommandExit, CommandExitStatus, CreateSandboxRequest,
+    ForkSandboxRequest, GetSandboxRequest, ListPtySessionsRequest, ListSandboxesRequest,
+    NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig, PtyResizeRequest,
+    RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest, RunInteractiveRequest,
+    SandboxState, SecretPlaceholderConfig, WorkspaceConfig, run_command_event,
+    run_interactive_request,
 };
 use serde::Serialize;
 use tokio::signal::unix::{SignalKind, signal};
@@ -33,9 +34,9 @@ use crate::commands::checkpoint::{self, CreateCheckpointArgs};
 use crate::commands::{CommandContext, parse_key_val, resolve_host_path_string};
 use crate::exit_code_from_i32;
 use crate::output::{
-    CopyView, CreateSandboxView, ForkSandboxView, RollbackSandboxView, RunStreamEventView,
-    SandboxView, print_json, print_ndjson, print_sandbox_attachments, print_sandbox_detail,
-    print_sandbox_table,
+    CopyView, CreateSandboxView, ForkSandboxView, PtySessionView, RollbackSandboxView,
+    RunStreamEventView, SandboxView, print_json, print_ndjson, print_pty_sessions_table,
+    print_sandbox_attachments, print_sandbox_detail, print_sandbox_table,
 };
 
 #[derive(Debug, Args)]
@@ -64,6 +65,12 @@ pub enum SandboxAction {
     Rollback(RollbackArgs),
     /// Capture a warm baseline checkpoint from a READY sandbox.
     Checkpoint(CreateCheckpointArgs),
+    /// Attach to an existing named persistent PTY session inside a sandbox.
+    Attach(AttachArgs),
+    /// List named persistent PTY sessions inside a sandbox.
+    Sessions(SessionsArgs),
+    /// Close (terminate and remove) a named persistent PTY session inside a sandbox.
+    CloseSession(CloseSessionArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -344,9 +351,62 @@ pub struct RunArgs {
     #[arg(long)]
     pub rows: Option<u32>,
 
+    /// Named persistent PTY session ID (requires `--tty`).
+    #[arg(long = "session")]
+    pub session: Option<String>,
+
+    /// Keep the named PTY session alive in the guest if the client disconnects (requires `--tty`
+    /// and `--session`).
+    #[arg(long = "detach-on-disconnect")]
+    pub detach_on_disconnect: bool,
+
     /// Command and arguments to execute (use `-- <cmd...>`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct AttachArgs {
+    /// Sandbox ID.
+    pub sandbox_id: String,
+
+    /// Named persistent PTY session ID.
+    pub session_id: String,
+
+    /// Maximum scrollback bytes to replay on attach (0 = daemon default).
+    #[arg(long)]
+    pub replay_bytes: Option<u32>,
+
+    /// Override PTY column count on attach.
+    #[arg(long)]
+    pub cols: Option<u32>,
+
+    /// Override PTY row count on attach.
+    #[arg(long)]
+    pub rows: Option<u32>,
+
+    /// Guest `TERM` override (optional).
+    #[arg(long)]
+    pub term: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SessionsArgs {
+    /// Sandbox ID.
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Args)]
+pub struct CloseSessionArgs {
+    /// Sandbox ID.
+    pub sandbox_id: String,
+
+    /// Named persistent PTY session ID.
+    pub session_id: String,
+
+    /// Optional POSIX signal number (defaults to SIGKILL on daemon).
+    #[arg(long)]
+    pub signal: Option<i32>,
 }
 
 #[derive(Debug, Args)]
@@ -409,6 +469,13 @@ struct RemoveSandboxView {
     removed: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct ClosePtySessionView {
+    sandbox_id: String,
+    session_id: String,
+    closed: bool,
+}
+
 pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode> {
     match args.action {
         SandboxAction::Create(a) => run_create(ctx, a).await,
@@ -420,6 +487,9 @@ pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode
         SandboxAction::Fork(a) => run_fork(ctx, a).await,
         SandboxAction::Rollback(a) => run_rollback(ctx, a).await,
         SandboxAction::Checkpoint(a) => checkpoint::run_create(ctx, a).await,
+        SandboxAction::Attach(a) => run_attach(ctx, a).await,
+        SandboxAction::Sessions(a) => run_sessions(ctx, a).await,
+        SandboxAction::CloseSession(a) => run_close_session(ctx, a).await,
     }
 }
 
@@ -520,6 +590,15 @@ pub async fn run_get(ctx: &CommandContext, args: GetArgs) -> Result<ExitCode> {
 }
 
 pub async fn run_exec(ctx: &CommandContext, args: RunArgs) -> Result<ExitCode> {
+    if (args.session.is_some() || args.detach_on_disconnect) && !args.tty {
+        bail!("--session and --detach-on-disconnect require -t/--tty");
+    }
+    if args.session.as_deref() == Some("") {
+        bail!("--session must not be empty");
+    }
+    if args.detach_on_disconnect && args.session.is_none() {
+        bail!("--detach-on-disconnect requires --session <NAME>");
+    }
     if args.interactive || args.tty {
         return run_interactive_exec(ctx, args).await;
     }
@@ -860,12 +939,147 @@ async fn run_interactive_exec(ctx: &CommandContext, args: RunArgs) -> Result<Exi
             rows,
             cols,
             term,
+            session_id: args.session.unwrap_or_default(),
+            detach_on_disconnect: args.detach_on_disconnect,
+            replay_bytes: 0,
         }),
     };
 
+    drive_interactive_stream(ctx, &mut client, start_req, args.tty, winsize_fd).await
+}
+
+pub async fn run_attach(ctx: &CommandContext, args: AttachArgs) -> Result<ExitCode> {
+    if args.session_id.is_empty() {
+        bail!("session_id must not be empty");
+    }
+    if args.cols == Some(0) {
+        bail!("--cols must be greater than 0");
+    }
+    if args.rows == Some(0) {
+        bail!("--rows must be greater than 0");
+    }
+
+    let stdin_is_tty = io::stdin().is_terminal();
+    let stdout_is_tty = io::stdout().is_terminal();
+    let winsize_fd = if stdin_is_tty {
+        Some(io::stdin().as_raw_fd())
+    } else if stdout_is_tty {
+        Some(io::stdout().as_raw_fd())
+    } else {
+        None
+    };
+
+    let detected_winsize = winsize_fd.and_then(query_terminal_winsize);
+    let (cols, rows) = if args.cols.is_some() || args.rows.is_some() || detected_winsize.is_some() {
+        (
+            args.cols
+                .or_else(|| detected_winsize.map(|(c, _)| c))
+                .unwrap_or(80),
+            args.rows
+                .or_else(|| detected_winsize.map(|(_, r)| r))
+                .unwrap_or(24),
+        )
+    } else {
+        (0, 0)
+    };
+
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let start_req = RunCommandRequest {
+        sandbox_id: args.sandbox_id,
+        argv: Vec::new(),
+        env: HashMap::new(),
+        cwd: String::new(),
+        timeout_ms: 0,
+        pty: Some(PtyConfig {
+            enabled: true,
+            rows,
+            cols,
+            term: args.term.unwrap_or_default(),
+            session_id: args.session_id,
+            detach_on_disconnect: true,
+            replay_bytes: args.replay_bytes.unwrap_or(0),
+        }),
+    };
+
+    drive_interactive_stream(ctx, &mut client, start_req, true, winsize_fd).await
+}
+
+pub async fn run_sessions(ctx: &CommandContext, args: SessionsArgs) -> Result<ExitCode> {
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let resp = client
+        .list_pty_sessions(ListPtySessionsRequest {
+            sandbox_id: args.sandbox_id.clone(),
+        })
+        .await
+        .context("ListPtySessions RPC failed")?
+        .into_inner();
+
+    if ctx.json {
+        let views: Vec<PtySessionView> = resp.sessions.iter().map(PtySessionView::from).collect();
+        print_json(&serde_json::json!({
+            "sandbox_id": args.sandbox_id,
+            "sessions": views,
+        }))?;
+    } else {
+        print_pty_sessions_table(&resp.sessions);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+pub async fn run_close_session(ctx: &CommandContext, args: CloseSessionArgs) -> Result<ExitCode> {
+    if args.session_id.is_empty() {
+        bail!("session_id must not be empty");
+    }
+    if let Some(sig) = args.signal
+        && sig < 0
+    {
+        bail!("--signal must be >= 0");
+    }
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let resp = client
+        .close_pty_session(ClosePtySessionRequest {
+            sandbox_id: args.sandbox_id,
+            session_id: args.session_id,
+            signal: args.signal.unwrap_or(0),
+        })
+        .await
+        .context("ClosePtySession RPC failed")?
+        .into_inner();
+
+    if ctx.json {
+        print_json(&ClosePtySessionView {
+            sandbox_id: resp.sandbox_id,
+            session_id: resp.session_id,
+            closed: resp.closed,
+        })?;
+    } else {
+        println!(
+            "Closed PTY session {} in sandbox {} (closed: {})",
+            resp.session_id, resp.sandbox_id, resp.closed
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn drive_interactive_stream(
+    ctx: &CommandContext,
+    client: &mut pumice_proto::v1::sandbox_service_client::SandboxServiceClient<
+        tonic::transport::Channel,
+    >,
+    start_req: RunCommandRequest,
+    tty: bool,
+    winsize_fd: Option<RawFd>,
+) -> Result<ExitCode> {
+    let stdin_is_tty = io::stdin().is_terminal();
+    let detach_session = start_req
+        .pty
+        .as_ref()
+        .filter(|p| p.detach_on_disconnect && !p.session_id.is_empty())
+        .map(|p| p.session_id.clone());
+
     // Declaration order guarantees Drop unwinds in reverse: `stream` -> `stdin_pump` ->
     // `raw_guard`.
-    let raw_guard = if args.tty && stdin_is_tty {
+    let raw_guard = if tty && stdin_is_tty {
         Some(
             RawTerminalGuard::enter(io::stdin().as_raw_fd())
                 .context("failed to enter raw terminal mode")?,
@@ -881,7 +1095,7 @@ async fn run_interactive_exec(ctx: &CommandContext, args: RunArgs) -> Result<Exi
     .await
     .map_err(|_| anyhow::anyhow!("failed to enqueue initial RunInteractive start request"))?;
 
-    let mut sigwinch = if args.tty && winsize_fd.is_some() {
+    let mut sigwinch = if tty && winsize_fd.is_some() {
         Some(signal(SignalKind::window_change()).context("failed to subscribe to SIGWINCH")?)
     } else {
         None
@@ -981,6 +1195,8 @@ async fn run_interactive_exec(ctx: &CommandContext, args: RunArgs) -> Result<Exi
     if cancelled {
         if ctx.json {
             print_ndjson(&RunStreamEventView::cancelled(last_seq.saturating_add(1)))?;
+        } else if let Some(session_id) = detach_session {
+            eprintln!("pumice: detached from PTY session '{session_id}' (SIGINT)");
         } else {
             eprintln!("pumice: cancelled (SIGINT)");
         }
