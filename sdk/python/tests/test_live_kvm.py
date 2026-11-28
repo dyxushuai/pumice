@@ -368,3 +368,84 @@ def test_live_kvm_interactive_pty_and_resize():
                 output = seen.decode("utf-8", errors="replace")
                 assert "24 80" in output
                 assert "35 100" in output
+
+
+def test_live_kvm_named_persistent_pty_session():
+    """Verify live KVM named persistent PTY detach, list, scrollback replay, reattach, and close."""
+    import time
+
+    import grpc
+
+    with PumiceClient(LIVE_SOCKET) as client:
+        caps = client.capabilities()
+
+        with client.fork(LIVE_CHECKPOINT, name="py-named-pty-live") as sb:
+            try:
+                initial_sessions = sb.list_pty_sessions()
+            except PumiceError as err:
+                if err.code == grpc.StatusCode.UNIMPLEMENTED:
+                    pytest.skip("live pumiced does not implement ListPtySessions")
+                raise
+            assert caps.capabilities.interactive_pty is True
+            assert initial_sessions == []
+
+            # 1. Open named persistent PTY session, mutate shell env, and detach without killing.
+            with sb.open_pty(
+                ["/bin/sh"],
+                cols=80,
+                rows=24,
+                session_id="py-dev",
+                detach_on_disconnect=True,
+            ) as pty:
+                pty.write("export PY_PERSIST=ok77; echo PY_BEFORE_DETACH\n")
+                seen = bytearray()
+                for ev in pty.events():
+                    if ev.stdout:
+                        seen.extend(ev.stdout)
+                        text = seen.decode("utf-8", errors="replace")
+                        if "\nPY_BEFORE_DETACH" in text or "\rPY_BEFORE_DETACH" in text:
+                            break
+
+            # 2. Verify ListPtySessions shows the detached alive session with buffered scrollback.
+            detached = None
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                sessions = sb.list_pty_sessions()
+                if len(sessions) == 1 and sessions[0].alive and not sessions[0].attached:
+                    detached = sessions[0]
+                    break
+                time.sleep(0.02)
+
+            assert detached is not None, (
+                f"named PTY session did not transition to Detached: {sb.list_pty_sessions()}"
+            )
+            assert detached.session_id == "py-dev"
+            assert detached.sandbox_id == sb.id
+            assert detached.cols == 80
+            assert detached.rows == 24
+            assert detached.buffered_bytes > 0
+            assert detached.exit_code is None
+
+            # 3. Reattach, verify scrollback replay & persisted shell state, then exit 0.
+            with sb.attach_pty("py-dev") as attached_pty:
+                replayed = bytearray()
+                checked_env = False
+                exit_code: int | None = None
+                for ev in attached_pty.events():
+                    if ev.stdout:
+                        replayed.extend(ev.stdout)
+                        text = replayed.decode("utf-8", errors="replace")
+                        if not checked_env and "PY_BEFORE_DETACH" in text:
+                            checked_env = True
+                            attached_pty.write('echo "$PY_PERSIST"; exit 0\n')
+                    if ev.exit is not None:
+                        exit_code = ev.exit.exit_code
+
+                assert exit_code == 0
+                full_output = replayed.decode("utf-8", errors="replace")
+                assert "PY_BEFORE_DETACH" in full_output
+                assert "ok77" in full_output
+
+            # 4. Clean up via close_pty_session and confirm empty session list.
+            assert sb.close_pty_session("py-dev") is True
+            assert sb.list_pty_sessions() == []

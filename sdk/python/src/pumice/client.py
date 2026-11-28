@@ -37,6 +37,7 @@ from pumice.types import (
     NetworkConfig,
     PersistentDiskConfig,
     PtyConfig,
+    PtySessionInfo,
     RollbackResult,
     RunEvent,
     RunResult,
@@ -90,10 +91,21 @@ class PtySession:
         cwd: str = "",
         timeout_ms: int = 0,
         rpc_timeout: float | None = 60.0,
+        session_id: str = "",
+        detach_on_disconnect: bool = False,
+        replay_bytes: int = 0,
     ) -> None:
-        if not argv:
+        if not argv and not session_id:
             raise ValueError("argv must not be empty")
-        pty_cfg = PtyConfig(enabled=True, rows=rows, cols=cols, term=term)
+        pty_cfg = PtyConfig(
+            enabled=True,
+            rows=rows,
+            cols=cols,
+            term=term,
+            session_id=session_id,
+            detach_on_disconnect=detach_on_disconnect,
+            replay_bytes=replay_bytes,
+        )
         self._send_queue: queue.Queue[pb.RunInteractiveRequest | None] = queue.Queue()
         self._recv_queue: queue.Queue[RunEvent | BaseException | object] = queue.Queue()
         self._state_lock = threading.Lock()
@@ -374,6 +386,9 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         cwd: str = "",
         timeout_ms: int = 0,
+        session_id: str = "",
+        detach_on_disconnect: bool = False,
+        replay_bytes: int = 0,
     ) -> PtySession:
         self._validate_run_env(env)
         return self._client.open_pty(
@@ -385,7 +400,36 @@ class Sandbox:
             env=env,
             cwd=cwd,
             timeout_ms=timeout_ms,
+            session_id=session_id,
+            detach_on_disconnect=detach_on_disconnect,
+            replay_bytes=replay_bytes,
         )
+
+    def attach_pty(
+        self,
+        session_id: str,
+        *,
+        cols: int = 0,
+        rows: int = 0,
+        replay_bytes: int = 0,
+        detach_on_disconnect: bool = True,
+        timeout_ms: int = 0,
+    ) -> PtySession:
+        return self._client.attach_pty(
+            self.id,
+            session_id,
+            cols=cols,
+            rows=rows,
+            replay_bytes=replay_bytes,
+            detach_on_disconnect=detach_on_disconnect,
+            timeout_ms=timeout_ms,
+        )
+
+    def list_pty_sessions(self) -> list[PtySessionInfo]:
+        return self._client.list_pty_sessions(self.id)
+
+    def close_pty_session(self, session_id: str, *, signal: int = 0) -> bool:
+        return self._client.close_pty_session(self.id, session_id, signal=signal)
 
     def rollback(self) -> RollbackResult:
         res = self._client.rollback(self.id)
@@ -1045,7 +1089,12 @@ class PumiceClient:
         env: Mapping[str, str] | None = None,
         cwd: str = "",
         timeout_ms: int = 0,
+        session_id: str = "",
+        detach_on_disconnect: bool = False,
+        replay_bytes: int = 0,
     ) -> PtySession:
+        if not argv:
+            raise ValueError("argv must not be empty")
         rpc_timeout = (
             max(self.timeout or 60.0, (timeout_ms / 1000.0) + 10.0)
             if timeout_ms > 0
@@ -1062,7 +1111,75 @@ class PumiceClient:
             cwd=cwd,
             timeout_ms=timeout_ms,
             rpc_timeout=rpc_timeout,
+            session_id=session_id,
+            detach_on_disconnect=detach_on_disconnect,
+            replay_bytes=replay_bytes,
         )
+
+    def attach_pty(
+        self,
+        sandbox_id: str,
+        session_id: str,
+        *,
+        cols: int = 0,
+        rows: int = 0,
+        replay_bytes: int = 0,
+        detach_on_disconnect: bool = True,
+        timeout_ms: int = 0,
+    ) -> PtySession:
+        if not session_id or not session_id.strip():
+            raise ValueError("session_id must not be empty")
+        rpc_timeout = (
+            max(self.timeout or 60.0, (timeout_ms / 1000.0) + 10.0)
+            if timeout_ms > 0
+            else self.timeout
+        )
+        return PtySession(
+            self._stub,
+            sandbox_id,
+            (),
+            cols=cols,
+            rows=rows,
+            session_id=session_id,
+            detach_on_disconnect=detach_on_disconnect,
+            replay_bytes=replay_bytes,
+            timeout_ms=timeout_ms,
+            rpc_timeout=rpc_timeout,
+        )
+
+    def list_pty_sessions(self, sandbox_id: str) -> list[PtySessionInfo]:
+        try:
+            resp = self._stub.ListPtySessions(
+                pb.ListPtySessionsRequest(sandbox_id=sandbox_id),
+                timeout=self.timeout,
+            )
+            return [PtySessionInfo.from_proto(s) for s in resp.sessions]
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def close_pty_session(
+        self,
+        sandbox_id: str,
+        session_id: str,
+        *,
+        signal: int = 0,
+    ) -> bool:
+        if not session_id or not session_id.strip():
+            raise ValueError("session_id must not be empty")
+        if isinstance(signal, bool) or signal < 0:
+            raise ValueError(f"signal must be >= 0, got {signal}")
+        try:
+            resp = self._stub.ClosePtySession(
+                pb.ClosePtySessionRequest(
+                    sandbox_id=sandbox_id,
+                    session_id=session_id,
+                    signal=signal,
+                ),
+                timeout=self.timeout,
+            )
+            return bool(resp.closed)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
 
     def copy_in(
         self,

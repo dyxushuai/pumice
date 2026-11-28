@@ -149,8 +149,8 @@ with PumiceClient() as client:
     client.rollback_disk(disk.id, "warm-deps")
 ```
 
-- **Interactive PTY Streaming (`open_pty`)**:
-  Open a bidirectional `PtySession` (`Sandbox.open_pty`) or `AsyncPtySession` (`AsyncSandbox.open_pty`) backed by `SandboxService.RunInteractive`:
+- **Interactive PTY Streaming (`open_pty`) & Named Persistent Sessions (`attach_pty`)**:
+  Open a bidirectional `PtySession` (`Sandbox.open_pty`) or `AsyncPtySession` (`AsyncSandbox.open_pty`) backed by `SandboxService.RunInteractive`. Pass `session_id` and `detach_on_disconnect=True` to keep the PTY alive across disconnects, inspect sessions with `list_pty_sessions()`, reattach with scrollback replay via `attach_pty(session_id, replay_bytes=...)`, and terminate via `close_pty_session(session_id)`:
 
 ```python
 with sb.open_pty(["/bin/sh"], cols=100, rows=32) as pty:
@@ -160,6 +160,18 @@ with sb.open_pty(["/bin/sh"], cols=100, rows=32) as pty:
     pty.send_eof()
     res = pty.read_until_exit()
     print(res.stdout)
+
+# Named persistent PTY session (detach -> list -> reattach -> close)
+with sb.open_pty(["/bin/sh"], session_id="dev", detach_on_disconnect=True) as pty:
+    pty.write("export MY_VAR=ok; echo BEFORE_DETACH\n")
+    for ev in pty.events():
+        if ev.stdout and b"\nBEFORE_DETACH" in ev.stdout:
+            break
+sessions = sb.list_pty_sessions()
+with sb.attach_pty("dev", replay_bytes=4096) as attached:
+    attached.write('echo "$MY_VAR"; exit 0\n')
+    print(attached.read_until_exit().stdout)
+sb.close_pty_session("dev")
 ```
 
 ### 4. Offline Assets & Live `/dev/kvm` Smoke Verification

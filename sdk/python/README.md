@@ -90,6 +90,22 @@ with PumiceClient() as client:
             res = pty.read_until_exit()
             print(res.stdout)
 
+        # 4. Named persistent PTY session: detach -> list -> reattach (scrollback replay) -> close
+        with sb.open_pty(
+            ["/bin/sh"],
+            session_id="dev",
+            detach_on_disconnect=True,
+        ) as pty:
+            pty.write("export MY_VAR=ok; echo BEFORE_DETACH\n")
+            for ev in pty.events():
+                if ev.stdout and b"\nBEFORE_DETACH" in ev.stdout:
+                    break
+        sessions = sb.list_pty_sessions()
+        with sb.attach_pty("dev", replay_bytes=4096) as attached:
+            attached.write('echo "$MY_VAR"; exit 0\n')
+            print(attached.read_until_exit().stdout)
+        sb.close_pty_session("dev")
+
     client.snapshot_disk(disk.id, "clean")
     client.rollback_disk(disk.id, "clean")
     client.delete_disk(disk.id)

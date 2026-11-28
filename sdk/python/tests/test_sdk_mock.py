@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import tarfile
 import threading
+import time
 from concurrent import futures
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from pumice import (
     PreconditionError,
     ProxyUpstreamTlsMode,
     PtyConfig,
+    PtySessionInfo,
     PumiceClient,
     PumiceError,
     SandboxNotFoundError,
@@ -36,6 +38,56 @@ from pumice import (
 from pumice._proto.pumice.v1 import sandbox_pb2 as pb
 from pumice._proto.pumice.v1 import sandbox_pb2_grpc as pb_grpc
 from pumice.archive import extract_tar_safely
+
+
+class _MockPtySession:
+    def __init__(
+        self,
+        *,
+        sandbox_id: str,
+        session_id: str,
+        argv: list[str],
+        cols: int,
+        rows: int,
+        term: str,
+        detach_on_disconnect: bool,
+        created_at_unix_ms: int,
+    ) -> None:
+        self.sandbox_id = sandbox_id
+        self.session_id = session_id
+        self.argv = argv
+        self.cols = cols
+        self.rows = rows
+        self.term = term
+        self.detach_on_disconnect = detach_on_disconnect
+        self.created_at_unix_ms = created_at_unix_ms
+        self.last_attached_unix_ms = created_at_unix_ms
+        self.alive = True
+        self.attached = True
+        self.scrollback = bytearray()
+        self.exit: pb.CommandExit | None = None
+
+    def to_proto(self) -> pb.PtySessionInfo:
+        if not self.alive:
+            state = pb.PTY_SESSION_STATE_EXITED
+        elif self.attached:
+            state = pb.PTY_SESSION_STATE_ATTACHED
+        else:
+            state = pb.PTY_SESSION_STATE_DETACHED
+        return pb.PtySessionInfo(
+            session_id=self.session_id,
+            sandbox_id=self.sandbox_id,
+            state=state,
+            argv=self.argv,
+            cols=self.cols,
+            rows=self.rows,
+            term=self.term,
+            created_at_unix_ms=self.created_at_unix_ms,
+            last_attached_unix_ms=self.last_attached_unix_ms,
+            buffered_bytes=len(self.scrollback),
+            exit=self.exit,
+            detach_on_disconnect=self.detach_on_disconnect,
+        )
 
 
 class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
@@ -65,6 +117,8 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         self.interactive_inputs: list[bytes] = []
         self.interactive_resizes: list[tuple[int, int]] = []
         self.interactive_eof: bool = False
+        self._next_pty_seq = 0
+        self.pty_sessions: dict[str, dict[str, _MockPtySession]] = {}
 
     @staticmethod
     def _build_network_info(net: pb.NetworkConfig, idx: int) -> pb.SandboxNetworkInfo | None:
@@ -209,6 +263,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             del self.sandboxes[request.sandbox_id]
             self.files.pop(request.sandbox_id, None)
+            self.pty_sessions.pop(request.sandbox_id, None)
             if sb.HasField("disk") and sb.disk.disk_id in self.disks:
                 disk = self.disks[sb.disk.disk_id]
                 if disk.attached_sandbox_id == request.sandbox_id:
@@ -393,6 +448,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             updated.last_rollback_us = 650
             self.sandboxes[request.sandbox_id] = updated
             self.files[request.sandbox_id] = {}
+            self.pty_sessions.pop(request.sandbox_id, None)
             self.rollback_calls[request.sandbox_id] = self.rollback_calls.get(request.sandbox_id, 0) + 1
             return pb.RollbackSandboxResponse(
                 sandbox=updated,
@@ -720,71 +776,244 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 git_commit_oid=("b" * 40) if (applied and is_new_branch) else "",
             )
 
+    @staticmethod
+    def _validate_pty_session_id(session_id: str, context) -> None:
+        if (
+            not session_id
+            or len(session_id) > 64
+            or session_id in (".", "..")
+            or not all(c.isalnum() or c in "-_." for c in session_id)
+        ):
+            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid session_id {session_id!r}")
+
+    def ListPtySessions(self, request, context):
+        with self._lock:
+            if not request.sandbox_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            sessions = list(self.pty_sessions.get(request.sandbox_id, {}).values())
+            sessions.sort(key=lambda s: (s.created_at_unix_ms, s.session_id))
+            return pb.ListPtySessionsResponse(sessions=[s.to_proto() for s in sessions])
+
+    def ClosePtySession(self, request, context):
+        with self._lock:
+            if not request.sandbox_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+            if not request.session_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "session_id must not be empty")
+            if request.signal < 0:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "signal must be >= 0")
+            if request.sandbox_id not in self.sandboxes:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            sb_sessions = self.pty_sessions.get(request.sandbox_id, {})
+            session = sb_sessions.pop(request.session_id, None)
+            if session is None:
+                context.abort(
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown PTY session {request.session_id}",
+                )
+            session.alive = False
+            session.attached = False
+            return pb.ClosePtySessionResponse(
+                sandbox_id=request.sandbox_id,
+                session_id=request.session_id,
+                closed=True,
+            )
+
     def RunInteractive(self, request_iterator, context):
         first = next(request_iterator, None)
         if first is None or first.WhichOneof("input") != "start":
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first message must be start")
         start = first.start
+        session: _MockPtySession | None = None
+        is_reattach = False
+        replay = b""
         with self._lock:
             if start.sandbox_id not in self.sandboxes:
                 context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {start.sandbox_id}")
-            if not start.argv:
+            pty = start.pty
+            if not pty.enabled and (
+                pty.session_id or pty.detach_on_disconnect or pty.replay_bytes > 0
+            ):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "named PTY options require pty.enabled = true",
+                )
+            if not pty.session_id and (pty.detach_on_disconnect or pty.replay_bytes > 0):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    "detach_on_disconnect and replay_bytes require session_id",
+                )
+            if pty.session_id:
+                self._validate_pty_session_id(pty.session_id, context)
+                sb_sessions = self.pty_sessions.setdefault(start.sandbox_id, {})
+                existing = sb_sessions.get(pty.session_id)
+                if existing is not None and (existing.alive or not start.argv):
+                    session = existing
+                    is_reattach = True
+                    if pty.cols > 0:
+                        existing.cols = pty.cols
+                    if pty.rows > 0:
+                        existing.rows = pty.rows
+                    self._next_pty_seq += 1
+                    existing.last_attached_unix_ms = 1_700_000_040_000 + self._next_pty_seq
+                    if existing.alive:
+                        existing.attached = True
+                    replay = (
+                        bytes(existing.scrollback[-pty.replay_bytes:])
+                        if pty.replay_bytes > 0
+                        else bytes(existing.scrollback)
+                    )
+                else:
+                    if not start.argv:
+                        context.abort(
+                            grpc.StatusCode.NOT_FOUND,
+                            f"unknown PTY session {pty.session_id}",
+                        )
+                    self._next_pty_seq += 1
+                    session = _MockPtySession(
+                        sandbox_id=start.sandbox_id,
+                        session_id=pty.session_id,
+                        argv=list(start.argv),
+                        cols=pty.cols or 80,
+                        rows=pty.rows or 24,
+                        term=pty.term or "xterm-256color",
+                        detach_on_disconnect=pty.detach_on_disconnect,
+                        created_at_unix_ms=1_700_000_040_000 + self._next_pty_seq,
+                    )
+                    sb_sessions[pty.session_id] = session
+            elif not start.argv:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
+
             self.last_interactive_start = start
             self.interactive_inputs = []
             self.interactive_resizes = []
             self.interactive_eof = False
 
-        seq = 1
-        banner = (
-            f"pty:{start.pty.cols}x{start.pty.rows}:{start.pty.term}:"
-            f"cwd={start.cwd}:cmd={' '.join(start.argv)}\n"
-        ).encode("utf-8")
-        yield pb.RunCommandEvent(seq=seq, stdout=banner)
-        if start.env.get("MOCK_PTY_STDERR") == "1":
-            seq += 1
-            yield pb.RunCommandEvent(seq=seq, stderr=b"pty-err\n")
-        if start.env.get("MOCK_PTY_NO_EXIT") == "1":
-            return
+        seq = 0
+        try:
+            if is_reattach:
+                assert session is not None
+                if replay:
+                    seq += 1
+                    yield pb.RunCommandEvent(seq=seq, stdout=replay)
+                if not session.alive:
+                    seq += 1
+                    assert session.exit is not None
+                    yield pb.RunCommandEvent(seq=seq, exit=session.exit)
+                    return
+            else:
+                cols = session.cols if session is not None else start.pty.cols
+                rows = session.rows if session is not None else start.pty.rows
+                term = session.term if session is not None else start.pty.term
+                banner = (
+                    f"pty:{cols}x{rows}:{term}:"
+                    f"cwd={start.cwd}:cmd={' '.join(start.argv)}\n"
+                ).encode("utf-8")
+                if session is not None:
+                    with self._lock:
+                        session.scrollback.extend(banner)
+                seq += 1
+                yield pb.RunCommandEvent(seq=seq, stdout=banner)
+                if start.env.get("MOCK_PTY_STDERR") == "1":
+                    seq += 1
+                    yield pb.RunCommandEvent(seq=seq, stderr=b"pty-err\n")
+                if start.env.get("MOCK_PTY_NO_EXIT") == "1":
+                    return
 
-        for req in request_iterator:
-            which = req.WhichOneof("input")
-            if which == "stdin":
-                seq += 1
-                with self._lock:
-                    self.interactive_inputs.append(bytes(req.stdin))
-                yield pb.RunCommandEvent(seq=seq, stdout=b"echo:" + bytes(req.stdin))
-            elif which == "resize":
-                seq += 1
-                with self._lock:
-                    self.interactive_resizes.append((req.resize.cols, req.resize.rows))
-                yield pb.RunCommandEvent(
-                    seq=seq,
-                    stdout=f"resize:{req.resize.cols}x{req.resize.rows}\n".encode("utf-8"),
-                )
-            elif which == "stdin_eof":
-                seq += 1
-                with self._lock:
-                    self.interactive_eof = True
-                yield pb.RunCommandEvent(
-                    seq=seq,
-                    exit=pb.CommandExit(
+            for req in request_iterator:
+                which = req.WhichOneof("input")
+                if which == "stdin":
+                    seq += 1
+                    data = bytes(req.stdin)
+                    out = b"echo:" + data
+                    with self._lock:
+                        self.interactive_inputs.append(data)
+                        if session is not None:
+                            session.scrollback.extend(out)
+                    yield pb.RunCommandEvent(seq=seq, stdout=out)
+                    if session is not None and data.strip() in (b"exit", b"exit 0"):
+                        seq += 1
+                        exit_msg = pb.CommandExit(
+                            exit_code=0,
+                            status=pb.COMMAND_EXIT_STATUS_EXITED,
+                            duration_ms=2,
+                        )
+                        with self._lock:
+                            session.alive = False
+                            session.attached = False
+                            session.exit = exit_msg
+                        yield pb.RunCommandEvent(seq=seq, exit=exit_msg)
+                        return
+                elif which == "resize":
+                    seq += 1
+                    out = f"resize:{req.resize.cols}x{req.resize.rows}\n".encode("utf-8")
+                    with self._lock:
+                        self.interactive_resizes.append((req.resize.cols, req.resize.rows))
+                        if session is not None:
+                            session.cols = req.resize.cols
+                            session.rows = req.resize.rows
+                            session.scrollback.extend(out)
+                    yield pb.RunCommandEvent(seq=seq, stdout=out)
+                elif which == "stdin_eof":
+                    seq += 1
+                    exit_msg = pb.CommandExit(
                         exit_code=0,
                         status=pb.COMMAND_EXIT_STATUS_EXITED,
                         duration_ms=3,
-                    ),
-                )
-                return
+                    )
+                    with self._lock:
+                        self.interactive_eof = True
+                        if session is not None:
+                            session.alive = False
+                            session.attached = False
+                            session.exit = exit_msg
+                    yield pb.RunCommandEvent(seq=seq, exit=exit_msg)
+                    return
 
-        seq += 1
-        yield pb.RunCommandEvent(
-            seq=seq,
-            exit=pb.CommandExit(
+            if session is not None:
+                disconnected = threading.Event()
+                if session.detach_on_disconnect:
+                    if context.add_callback(disconnected.set):
+                        deadline = time.monotonic() + 5.0
+                        while context.is_active() and time.monotonic() < deadline:
+                            with self._lock:
+                                if not session.alive:
+                                    break
+                            disconnected.wait(0.05)
+                    return
+                if context.add_callback(disconnected.set):
+                    disconnected.wait(0.05)
+                if not context.is_active():
+                    return
+
+            seq += 1
+            exit_msg = pb.CommandExit(
                 exit_code=0,
                 status=pb.COMMAND_EXIT_STATUS_EXITED,
                 duration_ms=1,
-            ),
-        )
+            )
+            if session is not None:
+                with self._lock:
+                    session.alive = False
+                    session.attached = False
+                    session.exit = exit_msg
+            yield pb.RunCommandEvent(seq=seq, exit=exit_msg)
+        except grpc.RpcError:
+            pass
+        finally:
+            if session is not None:
+                with self._lock:
+                    if session.alive:
+                        if session.detach_on_disconnect:
+                            session.attached = False
+                        else:
+                            session.alive = False
+                            session.attached = False
+                            self.pty_sessions.get(start.sandbox_id, {}).pop(
+                                session.session_id, None
+                            )
 
     def CreateDisk(self, request, context):
         with self._lock:
@@ -1778,8 +2007,90 @@ def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
         PersistentDiskConfig(disk_id="d1", mount_path="  ")
     with pytest.raises(ValueError, match="rows and cols"):
         PtyConfig(enabled=True, cols=0, rows=24)
+    with pytest.raises(ValueError, match="non-negative"):
+        PtyConfig(enabled=True, cols=-1, rows=24)
+    with pytest.raises(ValueError, match="non-negative"):
+        PtyConfig(enabled=True, cols=80, rows=-1)
     with pytest.raises(ValueError, match="not bool"):
         PtyConfig(enabled=True, cols=True, rows=24)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="replay_bytes"):
+        PtyConfig(session_id="dev", replay_bytes=-1)
+    with pytest.raises(ValueError, match="not bool"):
+        PtyConfig(session_id="dev", replay_bytes=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="not bool"):
+        PtyConfig(session_id="dev", replay_bytes=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="non-empty session_id"):
+        PtyConfig(detach_on_disconnect=True)
+    with pytest.raises(ValueError, match="non-empty session_id"):
+        PtyConfig(replay_bytes=64)
+    with pytest.raises(ValueError, match="enabled=True"):
+        PtyConfig(enabled=False, session_id="dev")
+    with pytest.raises(ValueError, match="whitespace"):
+        PtyConfig(session_id="   ")
+    attach_cfg = PtyConfig(
+        session_id="dev",
+        cols=0,
+        rows=0,
+        detach_on_disconnect=True,
+        replay_bytes=4096,
+    )
+    assert attach_cfg.to_proto().session_id == "dev"
+    assert attach_cfg.to_proto().detach_on_disconnect is True
+    assert attach_cfg.to_proto().replay_bytes == 4096
+
+    proto_sess = pb.PtySessionInfo(
+        session_id="dev",
+        sandbox_id="sb-1",
+        state=pb.PTY_SESSION_STATE_DETACHED,
+        cols=100,
+        rows=32,
+        buffered_bytes=256,
+        created_at_unix_ms=1_700_000_000_000,
+    )
+    info = PtySessionInfo.from_proto(proto_sess)
+    assert info.session_id == "dev"
+    assert info.sandbox_id == "sb-1"
+    assert info.alive is True
+    assert info.attached is False
+    assert info.cols == 100
+    assert info.rows == 32
+    assert info.buffered_bytes == 256
+    assert info.exit_code is None
+    assert info.created_at_unix_ms == 1_700_000_000_000
+
+    attached_info = PtySessionInfo.from_proto(
+        pb.PtySessionInfo(
+            session_id="dev",
+            sandbox_id="sb-1",
+            state=pb.PTY_SESSION_STATE_ATTACHED,
+        )
+    )
+    assert attached_info.alive is True
+    assert attached_info.attached is True
+    assert attached_info.exit_code is None
+
+    exited_info = PtySessionInfo.from_proto(
+        pb.PtySessionInfo(
+            session_id="dev",
+            sandbox_id="sb-1",
+            state=pb.PTY_SESSION_STATE_EXITED,
+            exit=pb.CommandExit(exit_code=7, status=pb.COMMAND_EXIT_STATUS_EXITED),
+        )
+    )
+    assert exited_info.alive is False
+    assert exited_info.attached is False
+    assert exited_info.exit_code == 7
+
+    unspec_info = PtySessionInfo.from_proto(
+        pb.PtySessionInfo(
+            session_id="dev",
+            sandbox_id="sb-1",
+            state=pb.PTY_SESSION_STATE_UNSPECIFIED,
+        )
+    )
+    assert unspec_info.alive is False
+    assert unspec_info.attached is False
+    assert unspec_info.exit_code is None
     with pytest.raises(ValueError):
         NetworkConfig(upstream_tls_mode=999)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="ProxyUpstreamTlsMode"):
@@ -2081,6 +2392,276 @@ async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_u
                 await missing_pty.send_eof()
             with pytest.raises(SandboxNotFoundError):
                 await missing_pty.read_until_exit()
+
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert pending == []
+
+
+def test_sync_named_persistent_pty_session_lifecycle(mock_uds_server):
+    sock_path, servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        with client.create(name="named-pty-sb") as sb:
+            with pytest.raises(ValueError, match="session_id"):
+                sb.attach_pty("")
+            with pytest.raises(ValueError, match="session_id"):
+                sb.attach_pty("   ")
+            with pytest.raises(ValueError, match="session_id"):
+                sb.close_pty_session("")
+            with pytest.raises(ValueError, match="signal"):
+                sb.close_pty_session("py-dev", signal=-1)
+            with pytest.raises(ValueError, match="replay_bytes"):
+                sb.open_pty(["/bin/sh"], session_id="py-dev", replay_bytes=-5)
+            with pytest.raises(ValueError, match="not bool"):
+                sb.open_pty(["/bin/sh"], session_id="py-dev", replay_bytes=True)  # type: ignore[arg-type]
+            with pytest.raises(ValueError, match="non-empty session_id"):
+                sb.open_pty(["/bin/sh"], detach_on_disconnect=True)
+
+            # 1. Create named persistent PTY session and detach without killing.
+            with sb.open_pty(
+                ["/bin/sh"],
+                cols=90,
+                rows=30,
+                session_id="py-dev",
+                detach_on_disconnect=True,
+            ) as pty:
+                pty.write("PERSIST_MARKER_123\n")
+                seen = bytearray()
+                for ev in pty.events():
+                    if ev.stdout:
+                        seen.extend(ev.stdout)
+                        if b"echo:PERSIST_MARKER_123\n" in seen:
+                            break
+
+            assert servicer.last_interactive_start is not None
+            assert servicer.last_interactive_start.pty.session_id == "py-dev"
+            assert servicer.last_interactive_start.pty.detach_on_disconnect is True
+
+            # Wait briefly for server handler to record Detached state on stream cancel.
+            detached = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                sessions = sb.list_pty_sessions()
+                if len(sessions) == 1 and sessions[0].alive and not sessions[0].attached:
+                    detached = sessions[0]
+                    break
+                time.sleep(0.01)
+
+            assert detached is not None
+            assert detached.session_id == "py-dev"
+            assert detached.sandbox_id == sb.id
+            assert detached.cols == 90
+            assert detached.rows == 30
+            assert detached.buffered_bytes > 0
+            assert detached.exit_code is None
+            assert detached.created_at_unix_ms > 0
+            assert client.list_pty_sessions(sb.id) == [detached]
+
+            # 2. Bounded replay_bytes reattach with single-axis resize (cols=120, rows=0).
+            tail_expect = b"echo:PERSIST_MARKER_123\n"
+            with sb.attach_pty(
+                "py-dev",
+                cols=120,
+                rows=0,
+                replay_bytes=len(tail_expect),
+            ) as pty_tail:
+                ev = next(pty_tail.events())
+                assert ev.stdout == tail_expect
+
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                sessions = sb.list_pty_sessions()
+                if len(sessions) == 1 and not sessions[0].attached:
+                    break
+                time.sleep(0.01)
+            assert sb.list_pty_sessions()[0].cols == 120
+            assert sb.list_pty_sessions()[0].rows == 30
+
+            # 3. Full replay reattach, exit 0, and close_pty_session cleanup.
+            with sb.attach_pty("py-dev") as pty2:
+                pty2.write("exit 0\n")
+                res = pty2.read_until_exit()
+                assert res.ok
+                assert res.exit_code == 0
+                assert "PERSIST_MARKER_123" in res.stdout
+
+            exited_list = sb.list_pty_sessions()
+            assert len(exited_list) == 1
+            assert exited_list[0].alive is False
+            assert exited_list[0].attached is False
+            assert exited_list[0].exit_code == 0
+
+            # Reattaching to an already-exited session replays scrollback and delivers CommandExit.
+            with sb.attach_pty("py-dev") as pty_exited:
+                exited_res = pty_exited.read_until_exit()
+                assert exited_res.ok
+                assert exited_res.exit_code == 0
+                assert "PERSIST_MARKER_123" in exited_res.stdout
+
+            assert sb.close_pty_session("py-dev") is True
+            assert sb.list_pty_sessions() == []
+
+            # Half-closing request stream before cancel must NOT terminate a detachable session.
+            pty_half = sb.open_pty(
+                ["/bin/sh"],
+                session_id="half-close-persist",
+                detach_on_disconnect=True,
+            )
+            try:
+                next(pty_half.events())
+                pty_half._send_queue.put(None)
+                time.sleep(0.05)
+            finally:
+                pty_half.close()
+            hc_detached = None
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                sessions = sb.list_pty_sessions()
+                if len(sessions) == 1 and sessions[0].alive and not sessions[0].attached:
+                    hc_detached = sessions[0]
+                    break
+                time.sleep(0.01)
+            assert hc_detached is not None
+            assert hc_detached.session_id == "half-close-persist"
+            assert hc_detached.exit_code is None
+            assert sb.close_pty_session("half-close-persist") is True
+
+            with pytest.raises(SandboxNotFoundError):
+                sb.close_pty_session("py-dev")
+            with pytest.raises(SandboxNotFoundError):
+                with sb.attach_pty("py-missing") as missing_attach:
+                    missing_attach.read_until_exit()
+
+            # 4. Verify detach_on_disconnect=False cleans up on client disconnect.
+            with sb.open_pty(
+                ["/bin/sh"],
+                session_id="ephemeral-named",
+                detach_on_disconnect=False,
+            ) as pty_eph:
+                ev = next(pty_eph.events())
+                assert ev.stdout is not None
+
+            cleaned = False
+            deadline = time.monotonic() + 1.0
+            while time.monotonic() < deadline:
+                if sb.list_pty_sessions() == []:
+                    cleaned = True
+                    break
+                time.sleep(0.01)
+            assert cleaned is True
+
+            # Verify client-level close_pty_session works directly too.
+            with client.open_pty(
+                sb.id,
+                ["/bin/sh"],
+                session_id="client-close-sess",
+                detach_on_disconnect=True,
+            ) as pty_c:
+                next(pty_c.events())
+            assert client.close_pty_session(sb.id, "client-close-sess") is True
+            assert client.list_pty_sessions(sb.id) == []
+
+
+@pytest.mark.asyncio
+async def test_async_named_persistent_pty_session_lifecycle(mock_uds_server):
+    import asyncio
+
+    sock_path, _servicer = mock_uds_server
+    async with AsyncPumiceClient(sock_path) as client:
+        async with await client.create(name="async-named-pty-sb") as sb:
+            with pytest.raises(ValueError, match="session_id"):
+                sb.attach_pty("")
+            with pytest.raises(ValueError, match="session_id"):
+                await sb.close_pty_session("  ")
+            with pytest.raises(ValueError, match="signal"):
+                await sb.close_pty_session("py-async", signal=-2)
+            with pytest.raises(ValueError, match="replay_bytes"):
+                sb.open_pty(["/bin/sh"], session_id="py-async", replay_bytes=-1)
+
+            async with sb.open_pty(
+                ["/bin/sh"],
+                cols=100,
+                rows=35,
+                session_id="py-async",
+                detach_on_disconnect=True,
+            ) as pty:
+                await pty.write("ASYNC_PERSIST_OK\n")
+                seen = bytearray()
+                async for ev in pty.events():
+                    if ev.stdout:
+                        seen.extend(ev.stdout)
+                        if b"echo:ASYNC_PERSIST_OK\n" in seen:
+                            break
+
+            detached = None
+            for _ in range(50):
+                sessions = await sb.list_pty_sessions()
+                if len(sessions) == 1 and sessions[0].alive and not sessions[0].attached:
+                    detached = sessions[0]
+                    break
+                await asyncio.sleep(0.01)
+
+            assert detached is not None
+            assert detached.session_id == "py-async"
+            assert detached.cols == 100
+            assert detached.rows == 35
+            assert detached.buffered_bytes > 0
+            assert detached.exit_code is None
+            assert await client.list_pty_sessions(sb.id) == [detached]
+
+            tail_expect = b"echo:ASYNC_PERSIST_OK\n"
+            async with sb.attach_pty(
+                "py-async",
+                cols=120,
+                rows=0,
+                replay_bytes=len(tail_expect),
+            ) as pty_tail:
+                ev = await pty_tail.events().__anext__()
+                assert ev.stdout == tail_expect
+
+            for _ in range(50):
+                sessions = await sb.list_pty_sessions()
+                if len(sessions) == 1 and not sessions[0].attached:
+                    break
+                await asyncio.sleep(0.01)
+            assert (await sb.list_pty_sessions())[0].cols == 120
+            assert (await sb.list_pty_sessions())[0].rows == 35
+
+            async with sb.attach_pty("py-async", replay_bytes=0) as pty2:
+                await pty2.write("exit 0\n")
+                res = await pty2.read_until_exit()
+                assert res.ok
+                assert res.exit_code == 0
+                assert "ASYNC_PERSIST_OK" in res.stdout
+
+            after_exit = await sb.list_pty_sessions()
+            assert len(after_exit) == 1
+            assert after_exit[0].alive is False
+            assert after_exit[0].exit_code == 0
+
+            assert await client.close_pty_session(sb.id, "py-async") is True
+            assert await sb.list_pty_sessions() == []
+
+            with pytest.raises(SandboxNotFoundError):
+                await sb.close_pty_session("py-async")
+            with pytest.raises(SandboxNotFoundError):
+                async with sb.attach_pty("py-missing") as missing_attach:
+                    await missing_attach.read_until_exit()
+
+            async with sb.open_pty(
+                ["/bin/sh"],
+                session_id="async-ephemeral",
+                detach_on_disconnect=False,
+            ) as pty_eph:
+                ev = await pty_eph.events().__anext__()
+                assert ev.stdout is not None
+
+            cleaned = False
+            for _ in range(50):
+                if await sb.list_pty_sessions() == []:
+                    cleaned = True
+                    break
+                await asyncio.sleep(0.01)
+            assert cleaned is True
 
     pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert pending == []

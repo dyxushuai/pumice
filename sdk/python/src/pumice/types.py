@@ -253,13 +253,32 @@ class PtyConfig:
     rows: int = 24
     cols: int = 80
     term: str = "xterm-256color"
+    session_id: str = ""
+    detach_on_disconnect: bool = False
+    replay_bytes: int = 0
 
     def __post_init__(self) -> None:
         if isinstance(self.rows, bool) or isinstance(self.cols, bool):
             raise ValueError("PtyConfig rows and cols must be integers, not bool")
         if self.rows < 0 or self.cols < 0:
             raise ValueError("PtyConfig rows and cols must be non-negative")
-        if self.enabled and (self.rows == 0 or self.cols == 0):
+        if isinstance(self.replay_bytes, bool):
+            raise ValueError("PtyConfig replay_bytes must be an integer, not bool")
+        if self.replay_bytes < 0:
+            raise ValueError("PtyConfig replay_bytes must be non-negative")
+        if self.session_id and not self.session_id.strip():
+            raise ValueError("PtyConfig session_id must not be whitespace")
+        if not self.enabled and (
+            self.session_id or self.detach_on_disconnect or self.replay_bytes > 0
+        ):
+            raise ValueError(
+                "PtyConfig session_id, detach_on_disconnect, and replay_bytes require enabled=True"
+            )
+        if not self.session_id and (self.detach_on_disconnect or self.replay_bytes > 0):
+            raise ValueError(
+                "PtyConfig detach_on_disconnect and replay_bytes require a non-empty session_id"
+            )
+        if self.enabled and not self.session_id and (self.rows == 0 or self.cols == 0):
             raise ValueError("PtyConfig rows and cols must be > 0 when enabled")
 
     def to_proto(self) -> pb.PtyConfig:
@@ -268,6 +287,38 @@ class PtyConfig:
             rows=self.rows,
             cols=self.cols,
             term=self.term,
+            session_id=self.session_id,
+            detach_on_disconnect=self.detach_on_disconnect,
+            replay_bytes=self.replay_bytes,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PtySessionInfo:
+    """Metadata for a named persistent PTY session returned by `ListPtySessions`."""
+
+    session_id: str
+    sandbox_id: str
+    alive: bool
+    attached: bool
+    cols: int = 0
+    rows: int = 0
+    buffered_bytes: int = 0
+    exit_code: int | None = None
+    created_at_unix_ms: int = 0
+
+    @classmethod
+    def from_proto(cls, msg: pb.PtySessionInfo) -> PtySessionInfo:
+        return cls(
+            session_id=msg.session_id,
+            sandbox_id=msg.sandbox_id,
+            alive=msg.state in (pb.PTY_SESSION_STATE_ATTACHED, pb.PTY_SESSION_STATE_DETACHED),
+            attached=msg.state == pb.PTY_SESSION_STATE_ATTACHED,
+            cols=msg.cols,
+            rows=msg.rows,
+            buffered_bytes=msg.buffered_bytes,
+            exit_code=msg.exit.exit_code if msg.HasField("exit") else None,
+            created_at_unix_ms=msg.created_at_unix_ms,
         )
 
 
