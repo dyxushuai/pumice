@@ -11,7 +11,9 @@ use tracing::info;
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
-use crate::doctor::{VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets};
+use crate::doctor::{
+    RootfsFsMode, VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets_with_fs,
+};
 use crate::proxy_manager::{GUEST_LOOPBACK_PROXY_URL, ValidatedNetworkSpec};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
 use crate::sandbox_state::{
@@ -58,7 +60,7 @@ impl SandboxManager {
         mem_size_mib: u32,
     ) -> Result<CheckpointRecord, SandboxError> {
         self.require_vmm_prereqs()?;
-        let verified = verify_assets(&self.config.assets_dir)
+        let verified = verify_assets_with_fs(&self.config.assets_dir, self.config.rootfs_fs)
             .map_err(|e| SandboxError::FailedPrecondition(format!("assets not ready: {e}")))?;
         let key = BaselineKey {
             manifest_digest: verified.manifest_digest.clone(),
@@ -230,11 +232,11 @@ impl SandboxManager {
         }
 
         let started = Instant::now();
-        let assets_dir = params
-            .assets_dir
-            .as_deref()
-            .unwrap_or(&self.config.assets_dir);
-        let verified = verify_assets(assets_dir)
+        let (assets_dir, fs_mode) = match params.assets_dir.as_deref() {
+            Some(dir) => (dir, RootfsFsMode::Auto),
+            None => (self.config.assets_dir.as_path(), self.config.rootfs_fs),
+        };
+        let verified = verify_assets_with_fs(assets_dir, fs_mode)
             .map_err(|e| SandboxError::FailedPrecondition(format!("assets invalid: {e}")))?;
 
         let sandbox_id = format!("sb-{}", short_uuid());

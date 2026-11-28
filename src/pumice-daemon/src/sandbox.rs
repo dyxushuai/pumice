@@ -13,7 +13,7 @@ use tracing::{debug, warn};
 use crate::baseline::{CheckpointStore, now_unix_ms};
 use crate::config::DaemonConfig;
 use crate::console_client::ConsoleClient;
-use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status};
+use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status_with_fs};
 use crate::proxy_manager::ProxyManager;
 pub use crate::sandbox_state::{
     CopyFromOutcome, CreateSandboxParams, ForkSandboxParams, RollbackOutcome, RunCommandParams,
@@ -196,10 +196,11 @@ impl SandboxManager {
     /// Probe current host KVM & asset readiness.
     #[must_use]
     pub fn host_status(&self) -> HostStatus {
-        probe_host_status(
+        probe_host_status_with_fs(
             &self.config.kvm_path,
             &self.config.assets_dir,
             self.config.firecracker_bin.clone(),
+            self.config.rootfs_fs,
         )
     }
 
