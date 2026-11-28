@@ -1,0 +1,282 @@
+name: Pumice CI
+
+on:
+  push:
+    branches:
+      - main
+      - feat/pumice-mvp1
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pumice-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      python: ${{ steps.filter.outputs.python }}
+      proto: ${{ steps.filter.outputs.proto }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            rust:
+              - 'src/pumice-*/**'
+              - 'tools/pumice-bench/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - 'rust-toolchain.toml'
+              - 'rustfmt.toml'
+              - '.github/workflows/pumice.yml'
+            python:
+              - 'sdk/python/**'
+              - '.github/workflows/pumice.yml'
+            proto:
+              - 'proto/**'
+
+  rust:
+    name: Rust (fmt, clippy, deny, nextest)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: |
+          cargo fmt \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            -- --check
+
+      - name: Run clippy
+        run: |
+          cargo clippy \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            --all-targets -- -D warnings
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check advisories, bans, and licenses
+        run: cargo deny check advisories bans licenses
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run tests with cargo-nextest
+        run: |
+          cargo nextest run --no-fail-fast -j num-cpus \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench
+
+  python:
+    name: Python SDK (ruff, mypy, pytest, proto drift)
+    needs: changes
+    if: ${{ needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Install Python SDK dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Type-check with mypy
+        run: uv run mypy src tests
+
+      - name: Run pytest
+        run: uv run pytest
+
+      - name: Check Python proto stub drift
+        run: |
+          PYTHON_BIN=.venv/bin/python bash scripts/gen_proto.sh
+          git diff --exit-code src/pumice/_proto
+
+  kvm-e2e:
+    name: Live KVM E2E
+    needs: changes
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (vars.PUMICE_ENABLE_KVM_CI == 'true' &&
+       (needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.proto == 'true'))
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Smoke-boot offline assets (ext4 and EROFS)
+        run: bash tools/pumice-assets/smoke-boot.sh --rootfs-fs both
+
+      - name: Build pumiced and pumice binaries
+        run: cargo build -p pumice-daemon -p pumice-cli
+
+      - name: Run live KVM Rust E2E tests
+        run: |
+          cargo nextest run --no-fail-fast -j num-cpus \
+            -p pumice-daemon \
+            -p pumice-cli
+
+      - name: Run live KVM Python SDK E2E tests
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          TMP_DIR="$(mktemp -d)"
+          DAEMON_PID=""
+          CP_ID=""
+
+          cleanup() {
+            set +e
+            if [[ -n "${CP_ID}" && -S "${TMP_DIR}/pumiced.sock" ]]; then
+              (cd "${REPO_ROOT}/sdk/python" && PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
+                uv run python -c "import os; from pumice import PumiceClient; \
+                c = PumiceClient(os.environ['PUMICE_LIVE_SOCKET']); \
+                c.remove_checkpoint('${CP_ID}', force=True, recursive=True); c.close()") || true
+            fi
+            if [[ -n "${DAEMON_PID}" ]]; then
+              kill "${DAEMON_PID}" 2>/dev/null || true
+              wait "${DAEMON_PID}" 2>/dev/null || true
+            fi
+            rm -rf "${TMP_DIR}"
+          }
+          trap cleanup EXIT
+
+          "${REPO_ROOT}/target/debug/pumiced" \
+            --socket "${TMP_DIR}/pumiced.sock" \
+            --state-dir "${TMP_DIR}/state" \
+            >"${TMP_DIR}/pumiced.log" 2>&1 &
+          DAEMON_PID=$!
+
+          cd "${REPO_ROOT}/sdk/python"
+          uv sync --frozen --extra dev
+
+          CP_ID="$(PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" uv run python - <<'PY'
+          import os
+          import time
+          from pumice import PumiceClient
+
+          sock = os.environ["PUMICE_LIVE_SOCKET"]
+          deadline = time.monotonic() + 30.0
+          while True:
+              try:
+                  with PumiceClient(sock) as client:
+                      caps = client.capabilities()
+                      if not caps.kvm_available:
+                          raise RuntimeError("KVM unavailable in pumiced capabilities")
+                      with client.create(name="ci-live-base") as sb:
+                          cp = sb.checkpoint(name="ci-live-c0")
+                          print(cp.id)
+                      break
+              except Exception:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.25)
+          PY
+          )"
+
+          PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
+          PUMICE_LIVE_CHECKPOINT="${CP_ID}" \
+            uv run pytest tests/test_live_kvm.py -v
+
+  alls-green:
+    name: CI Status
+    needs: [changes, rust, python]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all required jobs succeeded
+        uses: re-actors/alls-green@release/v1
+        with:
+          allowed-skips: rust,python
+          jobs: ${{ toJSON(needs) }}
