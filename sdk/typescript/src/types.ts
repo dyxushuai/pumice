@@ -92,18 +92,47 @@ export interface CapabilityFlags {
   workspace_cow: boolean;
 }
 
-export interface Capabilities {
-  daemon_version: string;
-  wire_protocol_version: number;
-  api_version: string;
+export interface CgroupDiagnostics {
+  state: "writable" | "degraded_read_only_or_restricted" | "unavailable";
+  cgroup_mount: string;
+  self_cgroup_path: string | null;
+  delegation_root: string | null;
+  available_controllers: string[];
+  delegated_controllers: string[];
+  cpu_enforced: boolean;
+  memory_enforced: boolean;
+  io_enforced: boolean;
+  in_lxc_container: boolean;
+  reason: string | null;
+}
+
+export interface HostDiagnostics {
   host_arch: string;
-  kvm_available: boolean;
+  wire_protocol_version: number;
   asset_version: string;
   assets_ready: boolean;
+  kvm_error: string | null;
+  assets_error: string | null;
   default_vcpu_count: number;
   default_mem_size_mib: number;
   default_command_timeout_ms: number;
-  capabilities: CapabilityFlags;
+  cgroup: CgroupDiagnostics;
+}
+
+export interface Capabilities {
+  kvm_available: boolean;
+  kvm_device_path: string;
+  firecracker_bin: string | null;
+  assets_dir: string;
+  assets_valid: boolean;
+  daemon_version: string;
+  api_version: string;
+  capability_flags: CapabilityFlags;
+  active_sandboxes: number;
+  stored_checkpoints: number;
+  spare_pool_warm: number;
+  rootfs_fs_mode: string;
+  host: HostDiagnostics;
 }
 
 export interface SecretPlaceholderConfig {

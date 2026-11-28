@@ -33,6 +33,8 @@ describe("live KVM HTTP SDK", () => {
 
     const caps = await client.capabilities();
     assert.equal(caps.kvm_available, true);
+    assert.ok(caps.host.host_arch.length > 0);
+    assert.equal(caps.capability_flags.file_copy, true);
 
     const checkpoints = await client.listCheckpoints();
     assert.ok(checkpoints.some((cp) => cp.id === liveCheckpoint));

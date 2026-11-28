@@ -225,17 +225,14 @@ class MockPumiceHttpServer {
     }
     if (method === "GET" && path === "/v1/capabilities") {
       this.sendJson(res, 200, {
-        daemon_version: "0.4.0",
-        wire_protocol_version: 1,
-        api_version: "v1",
-        host_arch: "x86_64",
         kvm_available: true,
-        asset_version: "v1",
-        assets_ready: true,
-        default_vcpu_count: 2,
-        default_mem_size_mib: 512,
-        default_command_timeout_ms: 60000,
-        capabilities: {
+        kvm_device_path: "/dev/kvm",
+        firecracker_bin: "/usr/local/bin/firecracker",
+        assets_dir: "/var/lib/pumice/assets",
+        assets_valid: true,
+        daemon_version: "0.4.0",
+        api_version: "v1",
+        capability_flags: {
           warm_base_fork: true,
           in_place_rollback: true,
           virtio_console_shm: true,
@@ -245,6 +242,34 @@ class MockPumiceHttpServer {
           user_space_network: true,
           interactive_pty: true,
           workspace_cow: true,
+        },
+        active_sandboxes: 0,
+        stored_checkpoints: 0,
+        spare_pool_warm: 2,
+        rootfs_fs_mode: "auto",
+        host: {
+          host_arch: "x86_64",
+          wire_protocol_version: 1,
+          asset_version: "v1",
+          assets_ready: true,
+          kvm_error: null,
+          assets_error: null,
+          default_vcpu_count: 2,
+          default_mem_size_mib: 512,
+          default_command_timeout_ms: 60000,
+          cgroup: {
+            state: "degraded_read_only_or_restricted",
+            cgroup_mount: "/sys/fs/cgroup",
+            self_cgroup_path: "/user.slice",
+            delegation_root: null,
+            available_controllers: ["cpu", "memory"],
+            delegated_controllers: [],
+            cpu_enforced: false,
+            memory_enforced: false,
+            io_enforced: false,
+            in_lxc_container: true,
+            reason: "mock",
+          },
         },
       });
       return;
@@ -949,7 +974,8 @@ describe("@pumice/sdk PumiceClient", () => {
 
       const caps = await client.capabilities();
       assert.equal(caps.kvm_available, true);
-      assert.equal(caps.capabilities.in_place_rollback, true);
+      assert.equal(caps.host.host_arch, "x86_64");
+      assert.equal(caps.capability_flags.in_place_rollback, true);
 
       const lastReq = srv.requests.at(-1);
       assert.equal(lastReq?.headers.authorization, "Bearer secret-bearer-123");
