@@ -61,8 +61,10 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
 # Check host KVM, assets, and daemon health
 pumice doctor
 
-# Start local daemon and import an OCI image + warm C0 baseline
+# Start local daemon (or install systemd --user service) and import an OCI image + warm C0 baseline
 pumice daemon start
+pumice daemon install
+pumice daemon uninstall
 pumice image import alpine:3.21 --warm
 
 # Fork, run, roll back in place (<1 ms), and inspect multi-level checkpoints
@@ -79,6 +81,8 @@ pumice sandbox fork <checkpoint-id> \
   --allow-host api.openai.com:443 \
   --secret OPENAI_API_KEY=env:HOST_OPENAI_KEY@api.openai.com \
   --workspace-branch agent-fix --workspace-mount /workspace
+pumice sandbox update-network <sandbox-id> --allow-host api.anthropic.com:443
+pumice sandbox reload-secrets <sandbox-id> --secret ANTHROPIC_API_KEY=env:HOST_ANTHROPIC_KEY@api.anthropic.com
 pumice workspace pull <sandbox-id> --branch agent-fix --message "agent edits"
 pumice workspace diff main agent-fix --patch
 pumice workspace merge-back --base main --target agent-fix --host-dir ./my-repo \
@@ -101,7 +105,7 @@ pumice sandbox close-session <sandbox-id> dev
 `pumice mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` with strict stdout hygiene (zero non-JSON bytes on stdout; diagnostics go to `stderr`) and 64 KiB output bounding (`DEFAULT_MAX_OUTPUT_BYTES`) on command streams and workspace patches.
 
 Exposed tools:
-- **Sandboxes**: `sandbox_capabilities`, `sandbox_create`, `sandbox_list`, `sandbox_get`, `sandbox_run`, `sandbox_copy_to`, `sandbox_copy_from`, `sandbox_remove`, `sandbox_fork`, `sandbox_rollback` (`sandbox_create` and `sandbox_fork` accept optional `network`, `workspace`, and `disk` objects).
+- **Sandboxes**: `sandbox_capabilities`, `sandbox_create`, `sandbox_list`, `sandbox_get`, `sandbox_run`, `sandbox_copy_to`, `sandbox_copy_from`, `sandbox_remove`, `sandbox_fork`, `sandbox_rollback`, `sandbox_update_network`, `sandbox_reload_secrets` (`sandbox_create` and `sandbox_fork` accept optional `network`, `workspace`, and `disk` objects).
 - **Checkpoints**: `checkpoint_create`, `checkpoint_list` (filters: `sandbox_id`, `parent_checkpoint_id`, `ancestor_checkpoint_id`, `labels`, plus `tree: true`), `checkpoint_remove` (`force`, `recursive`).
 - **Workspaces**: `workspace_snapshot`, `workspace_branches`, `workspace_fork`, `workspace_remove`, `workspace_diff`, `workspace_push`, `workspace_pull`, `workspace_merge_back`.
 - **Persistent Disks (`pumice-disk`)**: `pumice_disk_create`, `pumice_disk_get`, `pumice_disk_list`, `pumice_disk_delete`, `pumice_disk_snapshot`, `pumice_disk_clone`, `pumice_disk_rollback`.
@@ -206,3 +210,25 @@ Build or verify `x86_64` (default) or `aarch64` (`tools/pumice-assets/kernel-aar
 # ARM64 asset scaffolding (cross-build or native aarch64)
 ./tools/pumice-assets/build-assets.sh --arch aarch64 --rootfs-fs both --output-dir /tmp/pumice-arm64-assets
 ```
+
+### 5. Release Packaging, Zero-Root Installer & CI
+
+Build and verify a self-contained release archive (`pumice-<version>-linux-<arch>.tar.gz`) containing static musl `firecracker` and `pumice-agent`, release `pumiced`, `pumice`, and `pumice-bench`, `pumice-py` wheel/sdist (`uv build`), `systemd/pumiced.service.template` (`Delegate=yes`, `PUMICE_STRICT_DISK_CHECKPOINT=1`), optional guest `assets/`, `install.sh`, `LICENSE`, `PUMICE.md`, and deterministic `SHA256SUMS`:
+
+```bash
+# Build, package, and run end-to-end verification (SHA256SUMS + binary smoke + install.sh --no-systemd)
+./tools/pumice-release/package-release.sh \
+  --version 0.3.0 \
+  --assets-dir ~/.local/share/pumice/assets/default \
+  --output-dir /tmp/pumice-release \
+  --verify
+
+# Zero-root user-local installation from the extracted tarball
+tar -xzf /tmp/pumice-release/pumice-0.3.0-linux-x86_64.tar.gz
+cd pumice-0.3.0-linux-x86_64
+./install.sh --prefix ~/.local --dry-run
+./install.sh --prefix ~/.local --install-systemd
+pumice doctor
+```
+
+See [`tools/pumice-release/README.md`](tools/pumice-release/README.md) for all packaging/installer flags (`--skip-build`, `--skip-python`, `--assets-dir`, `--no-systemd`, `--install-systemd`, `--dry-run`) and `.github/workflows/pumice.yml` for the automated CI & release verification workflow.

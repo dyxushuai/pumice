@@ -1,0 +1,34 @@
+[Unit]
+Description=Pumice Local MicroVM Sandbox Daemon (pumiced)
+Documentation=https://github.com/dyxushuai/pumice
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=__BIN_DIR__/pumiced --assets-dir __ASSETS_DIR__ --firecracker-bin __BIN_DIR__/firecracker
+Restart=on-failure
+RestartSec=2s
+
+# Required for zero-root per-sandbox cgroup v2 resource governance (cpu.max, memory.max, io.max)
+Delegate=yes
+
+# Environment & security policy defaults
+Environment="RUST_LOG=info"
+Environment="PUMICE_ASSETS_DIR=__ASSETS_DIR__"
+Environment="PUMICE_FIRECRACKER_BIN=__BIN_DIR__/firecracker"
+Environment="PUMICE_STRICT_DISK_CHECKPOINT=1"
+# Optional overrides (uncomment as needed):
+# Environment="PUMICE_ROOTFS_FS=auto"
+# Environment="PUMICE_METRICS_ADDR=127.0.0.1:9090"
+
+# Hardening compatible with unprivileged systemd --user units
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target
