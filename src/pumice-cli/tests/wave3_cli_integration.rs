@@ -1229,4 +1229,96 @@ mod tests {
         let empty_json: Value = serde_json::from_slice(&empty_out.stdout).unwrap();
         assert_eq!(empty_json["sessions"].as_array().unwrap().len(), 0);
     }
+
+    #[tokio::test]
+    async fn cli_sandbox_get_prints_deny_connect_parity() {
+        let server = MockServer::start().await;
+
+        let created_deny_out = run_pumice(
+            &server.socket_path,
+            &[
+                "--json",
+                "sandbox",
+                "create",
+                "--name",
+                "deny-connect-on",
+                "--allow-host",
+                "api.openai.com:443",
+                "--deny-connect",
+            ],
+        )
+        .await;
+        assert!(
+            created_deny_out.status.success(),
+            "create failed: {}",
+            String::from_utf8_lossy(&created_deny_out.stderr)
+        );
+        let created_deny: Value = serde_json::from_slice(&created_deny_out.stdout).unwrap();
+        let sb_deny_id = created_deny["sandbox"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_deny["sandbox"]["network"]["deny_connect"], true);
+
+        let get_deny = run_pumice(&server.socket_path, &["sandbox", "get", &sb_deny_id]).await;
+        assert!(get_deny.status.success());
+        let get_deny_text = String::from_utf8_lossy(&get_deny.stdout);
+        assert!(
+            get_deny_text.contains(
+                "Allowlist:     api.openai.com:443\nDeny CONNECT:  enabled\nUpstream TLS:"
+            ),
+            "get_deny_text={get_deny_text}"
+        );
+
+        let created_allow_out = run_pumice(
+            &server.socket_path,
+            &[
+                "--json",
+                "sandbox",
+                "create",
+                "--name",
+                "deny-connect-off",
+                "--allow-host",
+                "api.openai.com:443",
+            ],
+        )
+        .await;
+        assert!(created_allow_out.status.success());
+        let created_allow: Value = serde_json::from_slice(&created_allow_out.stdout).unwrap();
+        let sb_allow_id = created_allow["sandbox"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created_allow["sandbox"]["network"]["deny_connect"], false);
+
+        let get_allow = run_pumice(&server.socket_path, &["sandbox", "get", &sb_allow_id]).await;
+        assert!(get_allow.status.success());
+        let get_allow_text = String::from_utf8_lossy(&get_allow.stdout);
+        assert!(
+            !get_allow_text.contains("Deny CONNECT:"),
+            "unexpected Deny CONNECT in get_allow_text={get_allow_text}"
+        );
+
+        let upd_human = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "update-network",
+                &sb_allow_id,
+                "--allow-host",
+                "api.openai.com:443",
+                "--deny-connect",
+            ],
+        )
+        .await;
+        assert!(upd_human.status.success());
+        let upd_text = String::from_utf8_lossy(&upd_human.stdout);
+        assert!(
+            upd_text.contains("Deny CONNECT:  enabled"),
+            "upd_text={upd_text}"
+        );
+
+        let get_after_upd =
+            run_pumice(&server.socket_path, &["sandbox", "get", &sb_allow_id]).await;
+        assert!(get_after_upd.status.success());
+        let get_after_upd_text = String::from_utf8_lossy(&get_after_upd.stdout);
+        assert!(
+            get_after_upd_text.contains("Deny CONNECT:  enabled"),
+            "get_after_upd_text={get_after_upd_text}"
+        );
+    }
 }
