@@ -838,6 +838,53 @@ async fn cli_sandbox_update_network_and_reload_secrets_against_mock() {
             "--disable",
             "--enable-mitm",
         ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--upstream-tls-host",
+            "api.openai.com",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--mitm-host",
+            "api.openai.com:443",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--disable",
+            "--mitm-ca-guest-path",
+            "/etc/ssl/mitm.pem",
+        ],
+        vec![
+            "sandbox",
+            "update-network",
+            &sb_id,
+            "--upstream-tls",
+            "matched",
+        ],
+        vec![
+            "sandbox",
+            "reload-secrets",
+            &sb_id,
+            "--secret",
+            "DUP=env:A@api.openai.com",
+            "--secret",
+            "DUP=env:B@api.openai.com",
+        ],
+        vec![
+            "sandbox",
+            "reload-secrets",
+            &sb_id,
+            "--secret",
+            "HTTP_PROXY=env:A@api.openai.com",
+        ],
     ] {
         let bad_out = run_pumice(&server.socket_path, &bad_args).await;
         assert!(
@@ -990,7 +1037,8 @@ async fn cli_sandbox_update_network_and_reload_secrets_against_mock() {
     assert!(
         update_text.contains("Updated network")
             && update_text.contains("api.anthropic.com:443")
-            && update_text.contains("ALL_ALLOWLISTED"),
+            && update_text.contains("ALL_ALLOWLISTED")
+            && update_text.contains("Deny CONNECT:  enabled"),
         "update_text: {update_text}"
     );
 

@@ -1346,6 +1346,11 @@ fn parse_network_config_object(
     if !upstream_tls_hosts.is_empty() && upstream_tls_mode != ProxyUpstreamTlsMode::MatchedHosts {
         bail!("`network.upstream_tls_hosts` requires `network.upstream_tls_mode` = \"matched\"");
     }
+    if upstream_tls_mode == ProxyUpstreamTlsMode::MatchedHosts && upstream_tls_hosts.is_empty() {
+        bail!(
+            "`network.upstream_tls_mode` = \"matched\" requires non-empty `network.upstream_tls_hosts`"
+        );
+    }
 
     let enable_mitm = opt_bool(obj, "enable_mitm", false)?;
     let mitm_hosts = match obj.get("mitm_hosts") {
@@ -2904,6 +2909,8 @@ mod tests {
             }),
             json!({ "sandbox_id": "sb-1", "network": { "enabled": false, "allowed_hosts": ["a.com"] } }),
             json!({ "sandbox_id": "sb-1", "network": { "enabled": "yes" } }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": true, "upstream_tls_mode": "matched" } }),
+            json!({ "sandbox_id": "sb-1", "network": { "enabled": true, "upstream_tls_mode": "matched", "upstream_tls_hosts": [] } }),
         ] {
             let _ = parse_update_sandbox_network_request(&bad).unwrap_err();
         }
@@ -2917,7 +2924,7 @@ mod tests {
             "secrets": [{
                 "name": "NEW_KEY",
                 "allowed_hosts": ["api.anthropic.com"],
-                "host_env_var": "HOST_ANTHROPIC_KEY",
+                "host_file_path": "relative/anthropic.key",
                 "inject_body": true
             }]
         }))
@@ -2925,6 +2932,7 @@ mod tests {
         assert_eq!(replace.secrets.len(), 1);
         assert_eq!(replace.secrets[0].name, "NEW_KEY");
         assert!(replace.secrets[0].inject_body);
+        assert!(Path::new(&replace.secrets[0].host_file_path).is_absolute());
 
         for bad in [
             json!({}),

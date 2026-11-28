@@ -592,6 +592,9 @@ fn build_network_config_inner(
     if !upstream_tls_hosts.is_empty() && upstream_tls_mode != Some(UpstreamTlsModeArg::Matched) {
         bail!("--upstream-tls-host requires --upstream-tls-mode matched");
     }
+    if upstream_tls_mode == Some(UpstreamTlsModeArg::Matched) && upstream_tls_hosts.is_empty() {
+        bail!("--upstream-tls-mode matched requires at least one --upstream-tls-host");
+    }
     if mitm_hosts.iter().any(|h| h.trim().is_empty()) {
         bail!("--mitm-host must not be empty");
     }
@@ -1639,6 +1642,9 @@ fn print_network_summary(net: &SandboxNetworkInfo) {
     if !net.secret_names.is_empty() {
         println!("Secrets:       {}", net.secret_names.join(", "));
     }
+    if net.deny_connect {
+        println!("Deny CONNECT:  enabled");
+    }
     println!(
         "Upstream TLS:  {}",
         upstream_tls_mode_name(net.upstream_tls_mode)
@@ -2108,5 +2114,41 @@ mod tests {
         for case in conflict_cases {
             let _ = case.to_network_config().unwrap_err();
         }
+
+        // `--upstream-tls-mode matched` without `--upstream-tls-host` must fail cleanly.
+        let missing_matched_hosts = UpdateNetworkArgs {
+            sandbox_id: "sb-1".to_string(),
+            upstream_tls_mode: Some(UpstreamTlsModeArg::Matched),
+            ..Default::default()
+        }
+        .to_network_config()
+        .unwrap_err();
+        assert!(
+            missing_matched_hosts
+                .to_string()
+                .contains("--upstream-tls-host")
+        );
+
+        // `resolve_and_validate_secrets` rejects reserved/duplicate names and resolves relative files.
+        let dup_err = resolve_and_validate_secrets(&[
+            parse_secret_placeholder_spec("K=env:A@api.openai.com").unwrap(),
+            parse_secret_placeholder_spec("K=env:B@api.openai.com").unwrap(),
+        ])
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate"));
+
+        for reserved in ["HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "NO_PROXY"] {
+            let spec =
+                parse_secret_placeholder_spec(&format!("{reserved}=env:V@api.openai.com")).unwrap();
+            let err = resolve_and_validate_secrets(&[spec]).unwrap_err();
+            assert!(err.to_string().contains("reserved proxy env var"));
+        }
+
+        let resolved = resolve_and_validate_secrets(&[parse_secret_placeholder_spec(
+            "F=file:relative/secret.txt@api.openai.com",
+        )
+        .unwrap()])
+        .unwrap();
+        assert!(Path::new(&resolved[0].host_file_path).is_absolute());
     }
 }

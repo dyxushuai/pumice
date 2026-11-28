@@ -1674,7 +1674,11 @@ async fn mcp_v03_hot_reload_network_and_reload_secrets_end_to_end() {
             .starts_with("pumice_secret_")
     );
 
-    // 6. Unknown-key & invalid-argument rejections return `isError: true` cleanly.
+    // 6. Unknown-key & invalid-argument rejections return `isError: true` cleanly before RPC.
+    let rpcs_before_bad = server
+        .state
+        .total_rpcs
+        .load(std::sync::atomic::Ordering::Relaxed);
     let bad_calls = [
         (
             "sandbox_update_network",
@@ -1714,6 +1718,13 @@ async fn mcp_v03_hot_reload_network_and_reload_secrets_end_to_end() {
             }),
         ),
         (
+            "sandbox_update_network",
+            json!({
+                "sandbox_id": sb_id,
+                "network": { "enabled": true, "upstream_tls_mode": "matched" }
+            }),
+        ),
+        (
             "sandbox_reload_secrets",
             json!({
                 "sandbox_id": sb_id,
@@ -1730,6 +1741,27 @@ async fn mcp_v03_hot_reload_network_and_reload_secrets_end_to_end() {
                     "host_env_var": "V",
                     "unexpected_secret_key": true
                 }]
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [{
+                    "name": "HTTP_PROXY",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_env_var": "V"
+                }]
+            }),
+        ),
+        (
+            "sandbox_reload_secrets",
+            json!({
+                "sandbox_id": sb_id,
+                "secrets": [
+                    { "name": "DUP", "allowed_hosts": ["a.example.com"], "host_env_var": "V1" },
+                    { "name": "DUP", "allowed_hosts": ["b.example.com"], "host_env_var": "V2" }
+                ]
             }),
         ),
     ];
@@ -1750,6 +1782,14 @@ async fn mcp_v03_hot_reload_network_and_reload_secrets_end_to_end() {
             "expected isError=true for {tool_name} case {idx}: {err_resp}"
         );
     }
+    assert_eq!(
+        server
+            .state
+            .total_rpcs
+            .load(std::sync::atomic::Ordering::Relaxed),
+        rpcs_before_bad,
+        "client-side MCP validation failures must not issue RPCs"
+    );
 
     // 7. Disable networking via `sandbox_update_network` and confirm `reload_secrets` fails.
     let disabled = mcp
