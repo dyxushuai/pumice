@@ -2031,5 +2031,87 @@ describe("@pumice/sdk PumiceClient", () => {
         err instanceof PumiceError && err.code === "PAYLOAD_TOO_LARGE" && err.httpStatus === 413,
     );
     srv.forceRawErrorResponse = null;
+
+    // 5. Empty files, Uint8Array subarrays, mode=0, and header parsing edge cases (octal/invalid).
+    const emptyPut = await sb.copyInBytes("", "/tmp/empty.txt", { mode: 0 });
+    assert.equal(emptyPut.bytes_written, 0);
+    const emptyMeta = await client.copyFromSandbox(sb.id, "/tmp/empty.txt");
+    assert.deepEqual(emptyMeta.data, new Uint8Array(0));
+    assert.equal(emptyMeta.mode, 0);
+    assert.equal(emptyMeta.total_bytes, 0);
+
+    const backing = new Uint8Array([9, 10, 20, 30, 99]);
+    const slice = backing.subarray(1, 4);
+    const slicePut = await sb.copyInBytes(slice, "/tmp/slice.bin");
+    assert.equal(slicePut.bytes_written, 3);
+    assert.deepEqual(await sb.copyOutBytes("/tmp/slice.bin"), new Uint8Array([10, 20, 30]));
+  });
+
+  it("handles data_b64-only NDJSON events, derived exit flags, real-TCP early break, and header parsing edge cases", async () => {
+    const srv = await startServer();
+    const client = new PumiceClient({ baseUrl: srv.baseUrl });
+    await using sb = await client.createSandbox({ name: "edge-vm" });
+
+    // 1. data_b64-only stdout/stderr & exit without explicit timed_out/cancelled fields.
+    srv.runStreamChunks = [
+      `${JSON.stringify({ type: "stdout", data_b64: Buffer.from("b64-only", "utf8").toString("base64") })}\n`,
+      `${JSON.stringify({ type: "exit", exit_code: -1, signal: 9, status: CommandExitStatus.TIMED_OUT, duration_ms: 50 })}\n`,
+    ];
+    const events: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream(["/bin/true"])) {
+      events.push(ev);
+    }
+    assert.deepEqual(events, [
+      {
+        type: "stdout",
+        data_b64: Buffer.from("b64-only", "utf8").toString("base64"),
+        data: "b64-only",
+      },
+      {
+        type: "exit",
+        exit_code: -1,
+        signal: 9,
+        status: CommandExitStatus.TIMED_OUT,
+        timed_out: true,
+        cancelled: false,
+        error_message: "",
+        duration_ms: 50,
+      },
+    ]);
+
+    // 2. Real TCP HTTP stream early break via sb.runStream aborts server stream cleanly.
+    srv.runStreamChunks = [
+      `${JSON.stringify({ type: "stdout", data_b64: "MQ==" })}\n`,
+      `${JSON.stringify({ type: "stdout", data_b64: "Mg==" })}\n`,
+      `${JSON.stringify({ type: "stdout", data_b64: "Mw==" })}\n`,
+    ];
+    srv.runStreamChunkDelayMs = 40;
+    const partial: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream(["/bin/sh", "-c", "seq 1 3"])) {
+      partial.push(ev);
+      break;
+    }
+    assert.equal(partial.length, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(srv.streamAbortedCount >= 1);
+    srv.runStreamChunks = null;
+    srv.runStreamChunkDelayMs = 0;
+
+    // 3. Octal & malformed mode/total-bytes headers via custom fetch.
+    const headerClient = new PumiceClient({
+      baseUrl: srv.baseUrl,
+      fetch: async () =>
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: {
+            "X-Pumice-Copy-Format": "single_file",
+            "X-Pumice-File-Mode": "0644",
+            "X-Pumice-Total-Bytes": "123abc",
+          },
+        }),
+    });
+    const parsed = await headerClient.copyFromSandbox(sb.id, "/tmp/x");
+    assert.equal(parsed.mode, 0o644);
+    assert.equal(parsed.total_bytes, 3);
   });
 });

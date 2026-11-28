@@ -117,8 +117,10 @@ export function matchesLabels(
   return entries.every(([key, value]) => Object.hasOwn(actual, key) && actual[key] === value);
 }
 
+const utf8Decoder = new TextDecoder();
+
 export function parseRunStreamEvent(raw: unknown): RunStreamEvent {
-  if (!raw || typeof raw !== "object") {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw new PumiceError("Invalid NDJSON stream event: expected JSON object", {
       code: "INTERNAL",
       httpStatus: 200,
@@ -129,7 +131,7 @@ export function parseRunStreamEvent(raw: unknown): RunStreamEvent {
     let dataB64 = typeof obj.data_b64 === "string" ? obj.data_b64 : undefined;
     let data = typeof obj.data === "string" ? obj.data : undefined;
     if (data === undefined && dataB64 !== undefined) {
-      data = new TextDecoder().decode(decodeOutputBase64(dataB64));
+      data = utf8Decoder.decode(decodeOutputBase64(dataB64));
     } else if (dataB64 === undefined && data !== undefined) {
       dataB64 = Buffer.from(data, "utf8").toString("base64");
     }
@@ -140,13 +142,19 @@ export function parseRunStreamEvent(raw: unknown): RunStreamEvent {
     };
   }
   if (obj.type === "exit") {
+    const status =
+      typeof obj.status === "string"
+        ? (obj.status as CommandExitStatus)
+        : CommandExitStatus.UNSPECIFIED;
     return {
       type: "exit",
       exit_code: typeof obj.exit_code === "number" ? obj.exit_code : 0,
       signal: typeof obj.signal === "number" ? obj.signal : 0,
-      status: obj.status as CommandExitStatus,
-      timed_out: Boolean(obj.timed_out),
-      cancelled: Boolean(obj.cancelled),
+      status,
+      timed_out:
+        typeof obj.timed_out === "boolean" ? obj.timed_out : status === CommandExitStatus.TIMED_OUT,
+      cancelled:
+        typeof obj.cancelled === "boolean" ? obj.cancelled : status === CommandExitStatus.CANCELLED,
       error_message: typeof obj.error_message === "string" ? obj.error_message : "",
       duration_ms: typeof obj.duration_ms === "number" ? obj.duration_ms : 0,
     };
@@ -190,17 +198,20 @@ export function parseFileModeHeader(headers: Headers): number {
   if (raw.length === 0) {
     return 0;
   }
-  if (raw.startsWith("0o") || raw.startsWith("0O")) {
-    const parsed = Number.parseInt(raw.slice(2), 8);
-    return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  let parsed = Number.NaN;
+  if (/^0[oO][0-7]+$/.test(raw)) {
+    parsed = Number.parseInt(raw.slice(2), 8);
+  } else if (/^0[0-7]+$/.test(raw)) {
+    parsed = Number.parseInt(raw, 8);
+  } else if (/^\d+$/.test(raw)) {
+    parsed = Number.parseInt(raw, 10);
   }
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+  return Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 0xffff_ffff ? parsed : 0;
 }
 
 export function parseTotalBytesHeader(headers: Headers, actualLength: number): number {
   const raw = (headers.get("x-pumice-total-bytes") ?? headers.get("content-length") ?? "").trim();
-  if (raw.length === 0) {
+  if (!/^\d+$/.test(raw)) {
     return actualLength;
   }
   const parsed = Number.parseInt(raw, 10);

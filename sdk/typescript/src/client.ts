@@ -161,7 +161,7 @@ export class PumiceClient implements AsyncDisposable {
     payload: Record<string, unknown>;
     minTimeoutMs: number;
   } {
-    if (!Array.isArray(request.argv) || request.argv.length === 0) {
+    if (!request || !Array.isArray(request.argv) || request.argv.length === 0) {
       throw new InvalidArgumentError("argv must not be empty", {
         code: "INVALID_ARGUMENT",
         httpStatus: 0,
@@ -233,15 +233,21 @@ export class PumiceClient implements AsyncDisposable {
       });
     }
 
-    return await this.http.requestBinaryUploadJson<CopyToSandboxResult>(
-      "PUT",
-      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`,
-      bytes,
-      {
-        query: { path: validPath, format, ...(mode !== undefined ? { mode } : {}) },
-        requestOptions: options,
-      },
-    );
+    const res = await this.http.requestBinaryUploadJson<
+      CopyToSandboxResult & { bytes_transferred?: number }
+    >("PUT", `/v1/sandboxes/${encodeURIComponent(sandboxId)}/files`, bytes, {
+      query: { path: validPath, format, ...(mode !== undefined ? { mode } : {}) },
+      requestOptions: options,
+    });
+    if (typeof res.bytes_written !== "number" && typeof res.bytes_transferred === "number") {
+      return {
+        bytes_written: res.bytes_transferred,
+        ...(res.files_transferred !== undefined
+          ? { files_transferred: res.files_transferred }
+          : {}),
+      };
+    }
+    return res;
   }
 
   async copyFromSandbox(
