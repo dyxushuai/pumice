@@ -36,6 +36,7 @@ from pumice.types import (
     PersistentDiskConfig,
     PtyConfig,
     PtySessionInfo,
+    ReloadSecretsResult,
     RollbackResult,
     RunEvent,
     RunResult,
@@ -436,6 +437,27 @@ class AsyncSandbox:
 
     async def close_pty_session(self, session_id: str, *, signal: int = 0) -> bool:
         return await self._client.close_pty_session(self.id, session_id, signal=signal)
+
+    async def update_sandbox_network(
+        self,
+        network: NetworkConfig | None = None,
+        *,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+    ) -> SandboxInfo:
+        updated = await self._client.update_sandbox_network(
+            self.id, network, secret_placeholders=secret_placeholders
+        )
+        self.info = updated
+        return updated
+
+    async def reload_secrets(
+        self,
+        *,
+        secrets: Sequence[SecretPlaceholderConfig] | None = None,
+    ) -> ReloadSecretsResult:
+        res = await self._client.reload_secrets(self.id, secrets=secrets)
+        self.info = res.sandbox
+        return res
 
     async def rollback(self) -> RollbackResult:
         res = await self._client.rollback(self.id)
@@ -1601,5 +1623,56 @@ class AsyncPumiceClient:
                 timeout=self.timeout,
             )
             return DiskRollbackResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    async def update_sandbox_network(
+        self,
+        sandbox_id: str,
+        network: NetworkConfig | None = None,
+        *,
+        secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
+    ) -> SandboxInfo:
+        if not sandbox_id or not sandbox_id.strip():
+            raise ValueError("sandbox_id must not be empty")
+        network_pb = resolve_network_config(network, secret_placeholders)
+        if network_pb is None:
+            raise ValueError("network or secret_placeholders must be provided")
+        try:
+            resp = await self._stub.UpdateSandboxNetwork(
+                pb.UpdateSandboxNetworkRequest(
+                    sandbox_id=sandbox_id,
+                    network=network_pb,
+                ),
+                timeout=self.timeout,
+            )
+            return SandboxInfo.from_proto(resp.sandbox)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    async def reload_secrets(
+        self,
+        sandbox_id: str,
+        *,
+        secrets: Sequence[SecretPlaceholderConfig] | None = None,
+    ) -> ReloadSecretsResult:
+        if not sandbox_id or not sandbox_id.strip():
+            raise ValueError("sandbox_id must not be empty")
+        seen: set[str] = set()
+        secret_pbs: list[pb.SecretPlaceholderConfig] = []
+        for secret in secrets or ():
+            if secret.name in seen:
+                raise ValueError(f"duplicate secret placeholder name {secret.name!r}")
+            seen.add(secret.name)
+            secret_pbs.append(secret.to_proto())
+        try:
+            resp = await self._stub.ReloadSecrets(
+                pb.ReloadSecretsRequest(
+                    sandbox_id=sandbox_id,
+                    secrets=secret_pbs,
+                ),
+                timeout=self.timeout,
+            )
+            return ReloadSecretsResult.from_proto(resp)
         except grpc.RpcError as err:
             raise_for_rpc_error(err)

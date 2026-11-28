@@ -192,6 +192,16 @@ class SandboxServiceStub:
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
                 response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
                 _registered_method=True)
+        self.UpdateSandboxNetwork = channel.unary_unary(
+                '/pumice.v1.SandboxService/UpdateSandboxNetwork',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkResponse.FromString,
+                _registered_method=True)
+        self.ReloadSecrets = channel.unary_unary(
+                '/pumice.v1.SandboxService/ReloadSecrets',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsResponse.FromString,
+                _registered_method=True)
 
 
 class SandboxServiceServicer:
@@ -417,6 +427,22 @@ class SandboxServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def UpdateSandboxNetwork(self, request, context):
+        """Hot-update network allowlist, TLS/MITM policy, and/or secret configuration for a running
+        sandbox without restarting its microVM or dropping active PTY sessions.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ReloadSecrets(self, request, context):
+        """Hot-reload host-side secret values (or replace secret placeholder bindings) for a running
+        networked sandbox without restarting its microVM or dropping active PTY sessions.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_SandboxServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -574,6 +600,16 @@ def add_SandboxServiceServicer_to_server(servicer, server):
                     servicer.RollbackDisk,
                     request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.FromString,
                     response_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.SerializeToString,
+            ),
+            'UpdateSandboxNetwork': grpc.unary_unary_rpc_method_handler(
+                    servicer.UpdateSandboxNetwork,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkResponse.SerializeToString,
+            ),
+            'ReloadSecrets': grpc.unary_unary_rpc_method_handler(
+                    servicer.ReloadSecrets,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1416,6 +1452,60 @@ class SandboxService:
             '/pumice.v1.SandboxService/RollbackDisk',
             pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
             pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def UpdateSandboxNetwork(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/UpdateSandboxNetwork',
+            pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ReloadSecrets(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ReloadSecrets',
+            pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ReloadSecretsResponse.FromString,
             options,
             channel_credentials,
             insecure,

@@ -1034,3 +1034,22 @@ class DiskRollbackResult:
             disk=DiskInfo.from_proto(msg.disk),
             clone_method=DiskCloneMethod(msg.clone_method),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ReloadSecretsResult:
+    sandbox: SandboxInfo
+    network: SandboxNetworkInfo | None
+    reloaded_secret_names: tuple[str, ...] = ()
+
+    @classmethod
+    def from_proto(cls, msg: pb.ReloadSecretsResponse) -> ReloadSecretsResult:
+        return cls(
+            sandbox=SandboxInfo.from_proto(msg.sandbox),
+            network=(
+                SandboxNetworkInfo.from_proto(msg.network)
+                if msg.HasField("network")
+                else None
+            ),
+            reloaded_secret_names=tuple(msg.reloaded_secret_names),
+        )

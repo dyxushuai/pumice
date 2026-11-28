@@ -449,3 +449,82 @@ def test_live_kvm_named_persistent_pty_session():
             # 4. Clean up via close_pty_session and confirm empty session list.
             assert sb.close_pty_session("py-dev") is True
             assert sb.list_pty_sessions() == []
+
+
+def test_live_kvm_update_network_and_reload_secrets_with_active_pty(tmp_path: Path):
+    """Verify live KVM runtime network policy & secret hot-reload without dropping active PTY."""
+    import grpc
+
+    secret_file = tmp_path / "live_hot_secret.txt"
+    secret_file.write_text("sk-live-hot-v1-never-in-guest\n", encoding="utf-8")
+    secret_file.chmod(0o600)
+
+    with PumiceClient(LIVE_SOCKET) as client:
+        with client.fork(
+            LIVE_CHECKPOINT,
+            name="py-hot-net-live",
+            network=NetworkConfig(enabled=True, allowed_hosts=["example.com:443"]),
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="HOT_API_KEY",
+                    allowed_hosts=["example.com"],
+                    host_file_path=str(secret_file),
+                )
+            ],
+        ) as sb:
+            orig_ph = sb.secret_placeholders["HOT_API_KEY"]
+            assert orig_ph != "sk-live-hot-v1-never-in-guest"
+
+            with sb.open_pty(
+                ["/bin/sh"],
+                cols=80,
+                rows=24,
+                session_id="live-hot-pty",
+                detach_on_disconnect=True,
+            ) as pty:
+                pty.write("export LIVE_PTY_MARKER=alive_before; echo READY_PTY\n")
+                seen = bytearray()
+                for ev in pty.events():
+                    if ev.stdout:
+                        seen.extend(ev.stdout)
+                        if b"READY_PTY" in seen:
+                            break
+
+                try:
+                    updated = sb.update_sandbox_network(
+                        NetworkConfig(
+                            enabled=True,
+                            allowed_hosts=["example.com:443", "api.openai.com:443"],
+                        ),
+                        secret_placeholders=[
+                            SecretPlaceholderConfig(
+                                name="HOT_API_KEY",
+                                allowed_hosts=["example.com", "api.openai.com"],
+                                host_file_path=str(secret_file),
+                            )
+                        ],
+                    )
+                except PumiceError as err:
+                    if err.code == grpc.StatusCode.UNIMPLEMENTED:
+                        pytest.skip("live pumiced does not implement UpdateSandboxNetwork")
+                    raise
+
+                assert updated.network is not None
+                assert updated.network.allowed_hosts == (
+                    "example.com:443",
+                    "api.openai.com:443",
+                )
+                assert sb.secret_placeholders["HOT_API_KEY"] == orig_ph
+
+                secret_file.write_text("sk-live-hot-v2-rotated\n", encoding="utf-8")
+                rel = sb.reload_secrets()
+                assert rel.reloaded_secret_names == ("HOT_API_KEY",)
+                assert sb.secret_placeholders["HOT_API_KEY"] == orig_ph
+
+                # Confirm the same PTY session is still alive and kept its shell state.
+                pty.write('echo "$LIVE_PTY_MARKER:$HOT_API_KEY"; exit 0\n')
+                res = pty.read_until_exit()
+                assert res.ok, res.stderr
+                assert f"alive_before:{orig_ph}" in res.stdout
+                assert "sk-live-hot-v1" not in res.stdout
+                assert "sk-live-hot-v2" not in res.stdout

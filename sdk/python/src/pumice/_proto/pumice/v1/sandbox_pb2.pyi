@@ -1235,3 +1235,37 @@ class ClosePtySessionResponse(_message.Message):
     session_id: str
     closed: bool
     def __init__(self, sandbox_id: _Optional[str] = ..., session_id: _Optional[str] = ..., closed: _Optional[bool] = ...) -> None: ...
+
+class UpdateSandboxNetworkRequest(_message.Message):
+    __slots__ = ("sandbox_id", "network")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    network: NetworkConfig
+    def __init__(self, sandbox_id: _Optional[str] = ..., network: _Optional[_Union[NetworkConfig, _Mapping]] = ...) -> None: ...
+
+class UpdateSandboxNetworkResponse(_message.Message):
+    __slots__ = ("sandbox", "network")
+    SANDBOX_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
+    sandbox: SandboxInfo
+    network: SandboxNetworkInfo
+    def __init__(self, sandbox: _Optional[_Union[SandboxInfo, _Mapping]] = ..., network: _Optional[_Union[SandboxNetworkInfo, _Mapping]] = ...) -> None: ...
+
+class ReloadSecretsRequest(_message.Message):
+    __slots__ = ("sandbox_id", "secrets")
+    SANDBOX_ID_FIELD_NUMBER: _ClassVar[int]
+    SECRETS_FIELD_NUMBER: _ClassVar[int]
+    sandbox_id: str
+    secrets: _containers.RepeatedCompositeFieldContainer[SecretPlaceholderConfig]
+    def __init__(self, sandbox_id: _Optional[str] = ..., secrets: _Optional[_Iterable[_Union[SecretPlaceholderConfig, _Mapping]]] = ...) -> None: ...
+
+class ReloadSecretsResponse(_message.Message):
+    __slots__ = ("sandbox", "network", "reloaded_secret_names")
+    SANDBOX_FIELD_NUMBER: _ClassVar[int]
+    NETWORK_FIELD_NUMBER: _ClassVar[int]
+    RELOADED_SECRET_NAMES_FIELD_NUMBER: _ClassVar[int]
+    sandbox: SandboxInfo
+    network: SandboxNetworkInfo
+    reloaded_secret_names: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, sandbox: _Optional[_Union[SandboxInfo, _Mapping]] = ..., network: _Optional[_Union[SandboxNetworkInfo, _Mapping]] = ..., reloaded_secret_names: _Optional[_Iterable[str]] = ...) -> None: ...

@@ -25,6 +25,7 @@ from pumice import (
     PtySessionInfo,
     PumiceClient,
     PumiceError,
+    ReloadSecretsResult,
     SandboxNotFoundError,
     SandboxState,
     SecretPlaceholderConfig,
@@ -1135,6 +1136,83 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             return pb.RollbackDiskResponse(
                 disk=disk,
                 clone_method=pb.DISK_CLONE_METHOD_SPARSE_COPY,
+            )
+
+    def UpdateSandboxNetwork(self, request, context):
+        with self._lock:
+            if not request.sandbox_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+            if not request.HasField("network"):
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "network must be provided")
+            info = self.sandboxes.get(request.sandbox_id)
+            if info is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            net = request.network
+            for host in net.allowed_hosts:
+                if host in ("*", "0.0.0.0/0"):
+                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"disallowed host {host}")
+            updated = pb.SandboxInfo()
+            updated.CopyFrom(info)
+            if not net.enabled:
+                updated.ClearField("network")
+                self.sandboxes[request.sandbox_id] = updated
+                return pb.UpdateSandboxNetworkResponse(sandbox=updated)
+            existing_ph = (
+                dict(info.network.secret_placeholders) if info.HasField("network") else {}
+            )
+            net_info = self._build_network_info(net, self._next_sb)
+            assert net_info is not None
+            if info.HasField("network") and info.network.proxy_url:
+                net_info.proxy_url = info.network.proxy_url
+            for sec in net.secrets:
+                if not sec.placeholder and sec.name in existing_ph:
+                    net_info.secret_placeholders[sec.name] = existing_ph[sec.name]
+            updated.network.CopyFrom(net_info)
+            self.sandboxes[request.sandbox_id] = updated
+            return pb.UpdateSandboxNetworkResponse(sandbox=updated, network=net_info)
+
+    def ReloadSecrets(self, request, context):
+        with self._lock:
+            if not request.sandbox_id:
+                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+            info = self.sandboxes.get(request.sandbox_id)
+            if info is None:
+                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+            if not info.HasField("network") or not info.network.enabled:
+                context.abort(
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"sandbox {request.sandbox_id} does not have networking enabled",
+                )
+            updated = pb.SandboxInfo()
+            updated.CopyFrom(info)
+            if request.secrets:
+                existing_ph = dict(info.network.secret_placeholders)
+                new_names: list[str] = []
+                new_ph: dict[str, str] = {}
+                for sec in request.secrets:
+                    if sec.host_file_path and not Path(sec.host_file_path).exists():
+                        context.abort(
+                            grpc.StatusCode.INVALID_ARGUMENT,
+                            f"missing secret file {sec.host_file_path}",
+                        )
+                    new_names.append(sec.name)
+                    new_ph[sec.name] = (
+                        sec.placeholder
+                        or existing_ph.get(sec.name)
+                        or f"pumice_secret_mock_{sec.name}"
+                    )
+                del updated.network.secret_names[:]
+                updated.network.secret_names.extend(new_names)
+                updated.network.secret_placeholders.clear()
+                updated.network.secret_placeholders.update(new_ph)
+                reloaded = new_names
+            else:
+                reloaded = list(info.network.secret_names)
+            self.sandboxes[request.sandbox_id] = updated
+            return pb.ReloadSecretsResponse(
+                sandbox=updated,
+                network=updated.network,
+                reloaded_secret_names=reloaded,
             )
 
 
@@ -2662,6 +2740,206 @@ async def test_async_named_persistent_pty_session_lifecycle(mock_uds_server):
                     break
                 await asyncio.sleep(0.01)
             assert cleaned is True
+
+    pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
+    assert pending == []
+
+
+def test_sync_update_sandbox_network_and_reload_secrets_preserve_pty(mock_uds_server, tmp_path: Path):
+    sock_path, _servicer = mock_uds_server
+    secret_v1 = tmp_path / "api_key.txt"
+    secret_v1.write_text("sk-host-v1", encoding="utf-8")
+
+    with PumiceClient(sock_path) as client:
+        with pytest.raises(ValueError, match="sandbox_id"):
+            client.update_sandbox_network(" ", NetworkConfig(enabled=True))
+        with pytest.raises(ValueError, match="network or secret_placeholders"):
+            client.update_sandbox_network("sb-1")
+        with pytest.raises(ValueError, match="sandbox_id"):
+            client.reload_secrets("")
+        with pytest.raises(ValueError, match="duplicate"):
+            client.reload_secrets(
+                "sb-1",
+                secrets=[
+                    SecretPlaceholderConfig(
+                        name="K", allowed_hosts=["example.com"], host_env_var="A"
+                    ),
+                    SecretPlaceholderConfig(
+                        name="K", allowed_hosts=["example.com"], host_env_var="B"
+                    ),
+                ],
+            )
+
+        with client.create(
+            name="hot-net-sync",
+            network=NetworkConfig(enabled=True, allowed_hosts=["api.openai.com:443"]),
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="OPENAI_API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_file_path=str(secret_v1),
+                )
+            ],
+        ) as sb:
+            orig_proxy = sb.network.proxy_url if sb.network else ""
+            orig_ph = sb.secret_placeholders["OPENAI_API_KEY"]
+
+            # Keep an active named PTY open across both hot-reload calls.
+            with sb.open_pty(
+                ["/bin/sh"],
+                session_id="hot-pty",
+                detach_on_disconnect=True,
+            ) as pty:
+                first_ev = next(pty.events())
+                assert first_ev.stdout is not None
+
+                # 1. Hot-update allowlist while preserving existing placeholder and proxy URL.
+                updated = sb.update_sandbox_network(
+                    NetworkConfig(
+                        enabled=True,
+                        allowed_hosts=["api.openai.com:443", "api.anthropic.com:443"],
+                    ),
+                    secret_placeholders=[
+                        SecretPlaceholderConfig(
+                            name="OPENAI_API_KEY",
+                            allowed_hosts=["api.openai.com"],
+                            host_file_path=str(secret_v1),
+                        )
+                    ],
+                )
+                assert updated.network is not None
+                assert updated.network.proxy_url == orig_proxy
+                assert updated.network.allowed_hosts == (
+                    "api.openai.com:443",
+                    "api.anthropic.com:443",
+                )
+                assert sb.secret_placeholders["OPENAI_API_KEY"] == orig_ph
+
+                # 2. Reload secrets in place preserving placeholder.
+                secret_v1.write_text("sk-host-v2", encoding="utf-8")
+                rel = sb.reload_secrets()
+                assert isinstance(rel, ReloadSecretsResult)
+                assert rel.reloaded_secret_names == ("OPENAI_API_KEY",)
+                assert rel.network is not None
+                assert rel.network.secret_placeholders["OPENAI_API_KEY"] == orig_ph
+
+                # 3. Replace secrets via reload_secrets(secrets=[...]).
+                secret_extra = tmp_path / "anthropic.txt"
+                secret_extra.write_text("sk-ant-1", encoding="utf-8")
+                rel2 = sb.reload_secrets(
+                    secrets=[
+                        SecretPlaceholderConfig(
+                            name="ANTHROPIC_API_KEY",
+                            allowed_hosts=["api.anthropic.com"],
+                            host_file_path=str(secret_extra),
+                        )
+                    ]
+                )
+                assert rel2.reloaded_secret_names == ("ANTHROPIC_API_KEY",)
+                assert "ANTHROPIC_API_KEY" in sb.secret_placeholders
+                assert "OPENAI_API_KEY" not in sb.secret_placeholders
+
+                # Invalid network update maps to InvalidArgumentError.
+                with pytest.raises(InvalidArgumentError):
+                    sb.update_sandbox_network(
+                        NetworkConfig(enabled=True, allowed_hosts=["*"])
+                    )
+
+                # Active PTY still works uninterrupted!
+                pty.write("STILL_ALIVE\n")
+                pty.write("exit 0\n")
+                res = pty.read_until_exit()
+                assert res.ok
+                assert "echo:STILL_ALIVE\n" in res.stdout
+
+            # Disable networking and confirm reload_secrets fails with PreconditionError.
+            disabled = sb.update_sandbox_network(NetworkConfig(enabled=False))
+            assert disabled.network is None
+            assert sb.secret_placeholders == {}
+            with pytest.raises(PreconditionError):
+                sb.reload_secrets()
+
+        with pytest.raises(SandboxNotFoundError):
+            client.update_sandbox_network("sb-missing", NetworkConfig(enabled=True))
+        with pytest.raises(SandboxNotFoundError):
+            client.reload_secrets("sb-missing")
+
+
+@pytest.mark.asyncio
+async def test_async_update_sandbox_network_and_reload_secrets_preserve_pty(
+    mock_uds_server, tmp_path: Path
+):
+    import asyncio
+
+    sock_path, _servicer = mock_uds_server
+    secret_file = tmp_path / "async_key.txt"
+    secret_file.write_text("sk-async-v1", encoding="utf-8")
+
+    async with AsyncPumiceClient(sock_path) as client:
+        with pytest.raises(ValueError, match="sandbox_id"):
+            await client.update_sandbox_network("", NetworkConfig(enabled=True))
+        with pytest.raises(ValueError, match="network or secret_placeholders"):
+            await client.update_sandbox_network("sb-1")
+        with pytest.raises(ValueError, match="sandbox_id"):
+            await client.reload_secrets("  ")
+
+        async with await client.create(
+            name="hot-net-async",
+            network=NetworkConfig(enabled=True, allowed_hosts=["api.openai.com:443"]),
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="OPENAI_API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_file_path=str(secret_file),
+                )
+            ],
+        ) as sb:
+            orig_ph = sb.secret_placeholders["OPENAI_API_KEY"]
+
+            async with sb.open_pty(
+                ["/bin/sh"],
+                session_id="async-hot-pty",
+                detach_on_disconnect=True,
+            ) as pty:
+                first_ev = await pty.events().__anext__()
+                assert first_ev.stdout is not None
+
+                updated = await sb.update_sandbox_network(
+                    NetworkConfig(
+                        enabled=True,
+                        allowed_hosts=["api.openai.com:443", "github.com:443"],
+                    ),
+                    secret_placeholders=[
+                        SecretPlaceholderConfig(
+                            name="OPENAI_API_KEY",
+                            allowed_hosts=["api.openai.com"],
+                            host_file_path=str(secret_file),
+                        )
+                    ],
+                )
+                assert updated.network is not None
+                assert updated.network.allowed_hosts == (
+                    "api.openai.com:443",
+                    "github.com:443",
+                )
+                assert sb.secret_placeholders["OPENAI_API_KEY"] == orig_ph
+
+                secret_file.write_text("sk-async-v2", encoding="utf-8")
+                rel = await sb.reload_secrets()
+                assert rel.reloaded_secret_names == ("OPENAI_API_KEY",)
+                assert rel.network is not None
+                assert rel.network.secret_placeholders["OPENAI_API_KEY"] == orig_ph
+
+                await pty.write("ASYNC_HOT_OK\n")
+                await pty.write("exit 0\n")
+                res = await pty.read_until_exit()
+                assert res.ok
+                assert "echo:ASYNC_HOT_OK\n" in res.stdout
+
+            disabled = await sb.update_sandbox_network(NetworkConfig(enabled=False))
+            assert disabled.network is None
+            with pytest.raises(PreconditionError):
+                await sb.reload_secrets()
 
     pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert pending == []
