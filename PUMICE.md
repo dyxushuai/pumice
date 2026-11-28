@@ -12,27 +12,28 @@ Pumice separates runtime execution (**Layer A**) from agent-platform extensions 
   - Read-only DAX rootfs + in-guest `tmpfs` (`huge=always`) writable overlay (`ADR-0003`): native in-guest filesystem speed with zero guest FUSE.
   - Warm `C0` (`MAP_PRIVATE`) shared-memory baseline checkpoints, `SpareVmmPool` pre-warmed VMMs, `KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2` + coalesced `process_madvise(MADV_DONTNEED)` in-place rollback (`PUT /vm/rollback`), and reconnect-free `VirtioConsole` (`epoch_id` isolation).
 - **Layer B — Host-Side Platform Extensions (`ADR-0001`, `ADR-0003`, `ADR-0004`)**:
-  - **`pumiced` control plane**: Local Unix domain socket gRPC API (`pumice.v1.SandboxService`) managing sandbox lifecycles, multi-level checkpoint trees (`C0 -> C1 -> C2`), runtime policy/secret hot-reload (`UpdateSandboxNetwork`, `ReloadSecrets`), cgroup v2 resource governance (`src/pumice-daemon/src/cgroup.rs`), opt-in loopback Prometheus `/metrics` (`--metrics-addr`), and `pumice-proxy` / `pumice-cas` coordination.
+  - **`pumiced` control plane**: Local Unix domain socket gRPC API (`pumice.v1.SandboxService`) plus an opt-in loopback HTTP/OpenAPI 3.1 gateway (`--http-addr`, `--http-auth-token`, `/openapi.json`, `/v1/healthz`, `/v1/*`) managing sandbox lifecycles, multi-level checkpoint trees (`C0 -> C1 -> C2`), runtime policy/secret hot-reload (`UpdateSandboxNetwork`, `ReloadSecrets`), cgroup v2 resource governance (`src/pumice-daemon/src/cgroup.rs`), opt-in loopback Prometheus `/metrics` (`--metrics-addr`), and `pumice-proxy` / `pumice-cas` coordination.
   - **Zero-root proxy tunnel & zero-trust secret injection (`ADR-0004`)**: Guest outbound proxy traffic (`127.0.0.1:3128`) multiplexes over `VirtioConsole` Port 1 (`NetOpen`/`NetOpenAck`/`NetData`/`NetClose`) to host-side `pumice-proxy`. Requires zero `root`/`CAP_NET_ADMIN` or TAP/`virtio-net` devices. Real credentials stay on the host (`host_env_var` / `host_file_path`) and only opaque placeholders enter the guest. Supports HTTPS upstream TLS (`ProxyUpstreamTlsMode`: `ALL_ALLOWLISTED` / `MATCHED_HOSTS`), opt-in TLS MITM inspection (`enable_mitm` + ephemeral guest CA cert), fail-closed rejection of compressed responses on secret-bound requests, and live allowlist/secret hot-reload without restarting running sandboxes.
   - **Host-side workspace CAS (`pumice-cas`, `ADR-0003`)**: Content-addressed snapshots, `O(1)` branch forks, structured diffs / unified patches, incremental delta sync to/from sandboxes, and drift-checked Git merge-back.
   - **Persistent CoW workspace disks (`pumice-disk`)**: Optional sparse `ext4` `virtio-blk` disk tier for multi-GB caches (`target/`, `node_modules/`) with host-side `FICLONE` reflink (or sparse-copy fallback) snapshots, clones, and rollback — without degrading Path A's `<1 ms` pure-RAM rollback tier.
   - **Interactive PTY streaming (`RunInteractive`) & Named Persistent Sessions**: Bidirectional gRPC PTY sessions (`open_pty`) supporting streaming `stdin`/`stdout`, `stdin_eof`, live `TIOCSWINSZ` terminal resize (`resize(cols, rows)`), and named persistent sessions (`session_id`, `detach_on_disconnect`, scrollback `replay_bytes`, `ListPtySessions`, `ClosePtySession`).
   - **Multi-image CAS & offline OCI image management (`pumice-cas`)**: `ImageCasStore` deduplicates imported `ext4`/`erofs` rootfs trees into 4 KiB zstd chunks across images (`pumice image import|ls|inspect|rm|gc`).
-  - **Developer surfaces**: `pumice` CLI, `pumice mcp` stdio JSON-RPC 2.0 server, and `pumice-py` sync/async Python SDK ([`sdk/python/README.md`](sdk/python/README.md)). See [`docs/plans/2026-11-28-pumice-v02-roadmap.md`](docs/plans/2026-11-28-pumice-v02-roadmap.md) for wave status and roadmap tracking.
+  - **Developer surfaces**: `pumice` CLI, `pumice mcp` stdio JSON-RPC 2.0 server, `pumice-py` sync/async Python SDK ([`sdk/python/README.md`](sdk/python/README.md)), and `@pumice/sdk` zero-runtime-dependency TypeScript ESM SDK (`sdk/typescript/`). See [`docs/plans/2026-11-28-pumice-v02-roadmap.md`](docs/plans/2026-11-28-pumice-v02-roadmap.md) for wave status and roadmap tracking.
 
 ```text
   Host Control Plane (Layer B)                    MicroVM Guest (Layer A, default seccomp)
-  +-----------------------------------+           +--------------------------------------+
-  | pumice CLI / pumice mcp / pumice-py           |                                      |
-  |              | UDS gRPC           |           |  pumice-agent (PID 1, static musl)   |
-  |              v                    |           |   - Port 0: exec / PTY / copy / rb   |
-  |           pumiced ----------------+-VirtioCon-+-> - Port 1: 127.0.0.1:3128 proxy mux |
-  |      /       |       \            |           |   - RO DAX rootfs (ext4 / EROFS)     |
-  | pumice-   pumice-  pumice-        |           |   - tmpfs (huge=always) overlay      |
-  | proxy     cas      disk           |           |   - optional virtio-blk (pumice-disk)|
-  | (TLS/MITM,(branches,(CoW sparse   |           +--------------------------------------+
-  |  secrets)  diff,git) snapshots)   |
-  +-----------------------------------+
+  +-----------------------------------------+     +--------------------------------------+
+  | pumice CLI / mcp / pumice-py / @pumice/sdk    |                                      |
+  |         | UDS gRPC        | HTTP /v1/*  |     |  pumice-agent (PID 1, static musl)   |
+  |         +--------+--------+             |     |   - Port 0: exec / PTY / copy / rb   |
+  |                  v                      |     |   - Port 1: 127.0.0.1:3128 proxy mux |
+  |               pumiced ------------------+-VC--+-> - RO DAX rootfs (ext4 / EROFS)     |
+  |      /           |           \          |     |   - tmpfs (huge=always) overlay      |
+  | pumice-      pumice-      pumice-       |     |   - optional virtio-blk (pumice-disk)|
+  | proxy        cas          disk          |     +--------------------------------------+
+  | (TLS/MITM,  (branches,   (CoW sparse    |
+  |  secrets)    diff, git)   snapshots)    |
+  +-----------------------------------------+
 ```
 
 ## Quiet-Host `/dev/kvm` Baseline (`46bf82964`)
@@ -79,10 +80,12 @@ pumice workspace snapshot ./my-repo --branch main --git
 pumice workspace fork main agent-fix
 pumice sandbox fork <checkpoint-id> \
   --allow-host api.openai.com:443 \
+  --deny-connect \
   --secret OPENAI_API_KEY=env:HOST_OPENAI_KEY@api.openai.com \
   --workspace-branch agent-fix --workspace-mount /workspace
 pumice sandbox update-network <sandbox-id> --allow-host api.anthropic.com:443
 pumice sandbox reload-secrets <sandbox-id> --secret ANTHROPIC_API_KEY=env:HOST_ANTHROPIC_KEY@api.anthropic.com
+# Human and JSON sandbox output (`src/pumice-cli/src/output.rs`) surfaces `Deny CONNECT` parity alongside proxy/TLS/MITM settings.
 pumice workspace pull <sandbox-id> --branch agent-fix --message "agent edits"
 pumice workspace diff main agent-fix --patch
 pumice workspace merge-back --base main --target agent-fix --host-dir ./my-repo \
@@ -120,9 +123,11 @@ Install editable into a virtualenv:
 cd sdk/python && uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
-See runnable end-to-end scripts under `examples/`:
+See runnable end-to-end scripts under [`examples/README.md`](examples/README.md):
 - [`examples/rl_rollout_pool.py`](examples/rl_rollout_pool.py) — parallel sibling `RolloutPool` with `<1 ms` in-place rollbacks and multi-level `C0 -> C1` checkpoint trees.
 - [`examples/coding_agent_workspace.py`](examples/coding_agent_workspace.py) — host-side CAS workspace branching, zero-trust secret placeholders, egress allowlisting (with optional Wave 3 HTTPS TLS / MITM & persistent disk flags), diffing, and drift-checked Git merge-back.
+- [`examples/swe_bench_eval_loop.py`](examples/swe_bench_eval_loop.py) — parallel SWE-bench-style candidate patch evaluation with `RolloutPool`, per-candidate CAS branches (`workspace_snapshot`/`branch`/`push`/`pull`/`diff`), `<1 ms` rollback, and optional `--metrics-addr` `/metrics` Prometheus delta summary.
+- [`examples/http_gateway_agent.ts`](examples/http_gateway_agent.ts) — TypeScript coding-agent lifecycle, live `updateNetwork`/`reloadSecrets`/`rollback`, and `RolloutPool` over the opt-in loopback HTTP/OpenAPI 3.1 gateway (`@pumice/sdk`).
 
 #### Wave 3 Python SDK Highlights (`pumice-py`)
 
@@ -193,7 +198,42 @@ with sb.attach_pty("dev", replay_bytes=4096) as attached:
 sb.close_pty_session("dev")
 ```
 
-### 4. Offline Assets & Live `/dev/kvm` Smoke Verification
+### 4. Loopback HTTP/OpenAPI 3.1 Gateway & TypeScript SDK (`@pumice/sdk`)
+
+`pumiced` exposes an opt-in loopback-only REST + OpenAPI 3.1 gateway (`--http-addr <LOOPBACK_ADDR>`, optional `--http-auth-token <TOKEN>` bearer authentication; disabled by default) alongside the UDS gRPC server:
+
+- **Discovery & Health**: `GET /v1/healthz`, `GET /openapi.json` (OpenAPI 3.1 schema), `GET /v1/capabilities`.
+- **Sandboxes & Checkpoints**: `/v1/sandboxes` (create, list, get, remove), `/v1/sandboxes/{id}/run`, `/v1/sandboxes/{id}/rollback`, `/v1/sandboxes/{id}/network`, `/v1/sandboxes/{id}/secrets/reload`, `/v1/sandboxes/{id}/checkpoints`, `/v1/checkpoints`, `/v1/checkpoints/{id}/fork`, plus workspace and persistent disk `/v1/*` routes.
+
+```bash
+# Start pumiced with the loopback HTTP/OpenAPI 3.1 gateway enabled
+pumiced --http-addr 127.0.0.1:8080 --http-auth-token dev-secret-token
+
+# Inspect OpenAPI 3.1 schema and daemon health
+curl -fsS http://127.0.0.1:8080/v1/healthz
+curl -fsS http://127.0.0.1:8080/openapi.json | head -n 20
+```
+
+The zero-runtime-dependency TypeScript ESM SDK (`sdk/typescript/`, `@pumice/sdk`, Node `>= 22.0.0`) provides `PumiceClient`, `SandboxHandle`, `RolloutPool`, and `PumiceError` over this HTTP gateway:
+
+```ts
+import { PumiceClient, RolloutPool } from "@pumice/sdk";
+
+const client = new PumiceClient({
+  baseUrl: "http://127.0.0.1:8080",
+  authToken: process.env.PUMICE_HTTP_AUTH_TOKEN,
+});
+
+const sb = await client.fork("<C0_ID>", { name: "ts-worker" });
+await sb.updateNetwork({ enabled: true, allowed_hosts: ["api.openai.com:443"], deny_connect: true });
+await sb.reloadSecrets([{ name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], host_env_var: "HOST_OPENAI_KEY" }]);
+await sb.rollback();
+await sb.remove({ force: true });
+```
+
+See [`examples/http_gateway_agent.ts`](examples/http_gateway_agent.ts) and [`examples/README.md`](examples/README.md) for a full runnable example.
+
+### 5. Offline Assets & Live `/dev/kvm` Smoke Verification
 
 Build or verify `x86_64` (default) or `aarch64` (`tools/pumice-assets/kernel-aarch64.fragment`) offline assets with `tools/pumice-assets/build-assets.sh`, and smoke-boot Firecracker over read-only `virtio-pmem` + DAX with `tools/pumice-assets/smoke-boot.sh`:
 
@@ -211,7 +251,7 @@ Build or verify `x86_64` (default) or `aarch64` (`tools/pumice-assets/kernel-aar
 ./tools/pumice-assets/build-assets.sh --arch aarch64 --rootfs-fs both --output-dir /tmp/pumice-arm64-assets
 ```
 
-### 5. Release Packaging, Zero-Root Installer & CI
+### 6. Release Packaging, Zero-Root Installer & CI
 
 Build and verify a self-contained release archive (`pumice-<version>-linux-<arch>.tar.gz`) containing static musl `firecracker` and `pumice-agent`, release `pumiced`, `pumice`, and `pumice-bench`, `pumice-py` wheel/sdist (`uv build`), `systemd/pumiced.service.template` (`Delegate=yes`, `PUMICE_STRICT_DISK_CHECKPOINT=1`), optional guest `assets/`, `install.sh`, `LICENSE`, `PUMICE.md`, and deterministic `SHA256SUMS`:
 
@@ -231,4 +271,4 @@ cd pumice-0.3.0-linux-x86_64
 pumice doctor
 ```
 
-See [`tools/pumice-release/README.md`](tools/pumice-release/README.md) for all packaging/installer flags (`--skip-build`, `--skip-python`, `--assets-dir`, `--no-systemd`, `--install-systemd`, `--dry-run`) and `.github/workflows/pumice.yml` for the automated CI & release verification workflow.
+See [`tools/pumice-release/README.md`](tools/pumice-release/README.md) for all packaging/installer flags (`--skip-build`, `--skip-python`, `--assets-dir`, `--no-systemd`, `--install-systemd`, `--dry-run`) and [`.github/workflows/pumice.yml`](.github/workflows/pumice.yml) for the automated Rust, Python (`pumice-py`), TypeScript (`@pumice/sdk` build/typecheck/lint/test), live CLI/MCP hot-reload `/dev/kvm` E2E, and release verification CI gates.
