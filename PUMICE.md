@@ -16,8 +16,9 @@ Pumice separates runtime execution (**Layer A**) from agent-platform extensions 
   - **Zero-root proxy tunnel & zero-trust secret injection (`ADR-0004`)**: Guest outbound proxy traffic (`127.0.0.1:3128`) multiplexes over `VirtioConsole` Port 1 (`NetOpen`/`NetOpenAck`/`NetData`/`NetClose`) to host-side `pumice-proxy`. Requires zero `root`/`CAP_NET_ADMIN` or TAP/`virtio-net` devices. Real credentials stay on the host (`host_env_var` / `host_file_path`) and only opaque placeholders enter the guest. Supports HTTPS upstream TLS (`ProxyUpstreamTlsMode`: `ALL_ALLOWLISTED` / `MATCHED_HOSTS`) and opt-in TLS MITM inspection (`enable_mitm` + ephemeral guest CA cert) for host-side secret replacement over HTTPS.
   - **Host-side workspace CAS (`pumice-cas`, `ADR-0003`)**: Content-addressed snapshots, `O(1)` branch forks, structured diffs / unified patches, incremental delta sync to/from sandboxes, and drift-checked Git merge-back.
   - **Persistent CoW workspace disks (`pumice-disk`)**: Optional sparse `ext4` `virtio-blk` disk tier for multi-GB caches (`target/`, `node_modules/`) with host-side `FICLONE` reflink (or sparse-copy fallback) snapshots, clones, and rollback — without degrading Path A's `<1 ms` pure-RAM rollback tier.
-  - **Interactive PTY streaming (`RunInteractive`)**: Bidirectional gRPC PTY sessions (`open_pty`) supporting streaming `stdin`/`stdout`, `stdin_eof`, and live `TIOCSWINSZ` terminal resize (`resize(cols, rows)`).
-  - **Developer surfaces**: `pumice` CLI, `pumice mcp` stdio JSON-RPC 2.0 server, and `pumice-py` sync/async Python SDK.
+  - **Interactive PTY streaming (`RunInteractive`) & Named Persistent Sessions**: Bidirectional gRPC PTY sessions (`open_pty`) supporting streaming `stdin`/`stdout`, `stdin_eof`, live `TIOCSWINSZ` terminal resize (`resize(cols, rows)`), and named persistent sessions (`session_id`, `detach_on_disconnect`, scrollback `replay_bytes`, `ListPtySessions`, `ClosePtySession`).
+  - **Multi-image CAS & offline OCI image management (`pumice-cas`)**: `ImageCasStore` deduplicates imported `ext4`/`erofs` rootfs trees into 4 KiB zstd chunks across images (`pumice image import|ls|inspect|rm|gc`).
+  - **Developer surfaces**: `pumice` CLI, `pumice mcp` stdio JSON-RPC 2.0 server, and `pumice-py` sync/async Python SDK ([`sdk/python/README.md`](sdk/python/README.md)). See [`docs/plans/2026-11-28-pumice-v02-roadmap.md`](docs/plans/2026-11-28-pumice-v02-roadmap.md) for wave status and roadmap tracking.
 
 ```text
   Host Control Plane (Layer B)                    MicroVM Guest (Layer A, default seccomp)
@@ -82,6 +83,17 @@ pumice workspace pull <sandbox-id> --branch agent-fix --message "agent edits"
 pumice workspace diff main agent-fix --patch
 pumice workspace merge-back --base main --target agent-fix --host-dir ./my-repo \
   --git-mode new-branch --git-branch pumice/agent-fix
+
+# Multi-image CAS inspection and blob GC
+pumice image ls
+pumice image inspect <image-name>
+pumice image gc
+
+# Named persistent PTY sessions (detach -> list -> reattach -> close)
+pumice sandbox run -it --session dev --detach-on-disconnect <sandbox-id> -- /bin/sh
+pumice sandbox sessions <sandbox-id>
+pumice sandbox attach <sandbox-id> dev --replay-bytes 4096 --cols 120 --rows 40
+pumice sandbox close-session <sandbox-id> dev
 ```
 
 ### 2. MCP Server (`pumice mcp`)
@@ -89,9 +101,12 @@ pumice workspace merge-back --base main --target agent-fix --host-dir ./my-repo 
 `pumice mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` with strict stdout hygiene (zero non-JSON bytes on stdout; diagnostics go to `stderr`) and 64 KiB output bounding (`DEFAULT_MAX_OUTPUT_BYTES`) on command streams and workspace patches.
 
 Exposed tools:
-- **Sandboxes**: `sandbox_capabilities`, `sandbox_create`, `sandbox_list`, `sandbox_get`, `sandbox_run`, `sandbox_copy_to`, `sandbox_copy_from`, `sandbox_remove`, `sandbox_fork`, `sandbox_rollback` (`sandbox_create` and `sandbox_fork` accept optional `network` and `workspace` objects).
+- **Sandboxes**: `sandbox_capabilities`, `sandbox_create`, `sandbox_list`, `sandbox_get`, `sandbox_run`, `sandbox_copy_to`, `sandbox_copy_from`, `sandbox_remove`, `sandbox_fork`, `sandbox_rollback` (`sandbox_create` and `sandbox_fork` accept optional `network`, `workspace`, and `disk` objects).
 - **Checkpoints**: `checkpoint_create`, `checkpoint_list` (filters: `sandbox_id`, `parent_checkpoint_id`, `ancestor_checkpoint_id`, `labels`, plus `tree: true`), `checkpoint_remove` (`force`, `recursive`).
 - **Workspaces**: `workspace_snapshot`, `workspace_branches`, `workspace_fork`, `workspace_remove`, `workspace_diff`, `workspace_push`, `workspace_pull`, `workspace_merge_back`.
+- **Persistent Disks (`pumice-disk`)**: `pumice_disk_create`, `pumice_disk_get`, `pumice_disk_list`, `pumice_disk_delete`, `pumice_disk_snapshot`, `pumice_disk_clone`, `pumice_disk_rollback`.
+- **Images & CAS (`pumice-cas`)**: `pumice_image_list`, `pumice_image_inspect`, `pumice_image_rm`, `pumice_image_gc` (operate directly on the host images directory / `ImageCasStore`, without requiring `pumiced` to be running).
+- **Named PTY Sessions**: `pumice_pty_session_list`, `pumice_pty_session_close`.
 
 ### 3. Python SDK (`pumice-py`)
 

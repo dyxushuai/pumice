@@ -58,13 +58,21 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
 
 ---
 
-## 4. v0.3 Wave 1 & Next Steps
+## 4. v0.3 Wave 1 & Wave 2 (Completed) & Next Steps
 
-1. **Production Hygiene, Proxy Compression Hardening & ARM64 Asset Prep (v0.3 Wave 1)**:
+1. **Production Hygiene, Proxy Compression Hardening & ARM64 Asset Prep (v0.3 Wave 1, `23f3229e4`)**:
    - CI license hygiene in `deny.toml` (`CDLA-Permissive-2.0` for `webpki-roots`, `Zlib` for `foldhash`) so `cargo deny check advisories bans licenses` passes cleanly.
    - `pumice-proxy` response compression-scrubbing hardening across both plain HTTP/Mode 1 TLS upgrade and Mode 2 MITM: overrides `Accept-Encoding` to `identity` on secret-scrubbing hosts/requests so upstream `gzip`/`br` responses cannot bypass Aho-Corasick secret scrubbing, while preserving `Accept-Encoding` on non-secret pass-through requests.
    - Dual-FS `tools/pumice-assets/smoke-boot.sh` (`--rootfs-fs auto|ext4|erofs|both`) verified live on `/dev/kvm` for both `ext4` and `erofs`, plus `tools/pumice-assets/kernel-aarch64.fragment` and `--arch x86_64|aarch64` scaffolding in `tools/pumice-assets/build-assets.sh`.
-2. **Upcoming v0.3 Priorities**:
+2. **Multi-Image Deduplicated CAS Store & Image GC (v0.3 Wave 1, `5982371a6`, `3ba69880a`)**:
+   - Shipped `ImageCasStore` in `src/pumice-cas/src/image_store.rs` providing 4 KiB content-addressed zstd chunk deduplication across imported `ext4` and `erofs` OCI images, per-image CAS manifests, atomic `--force` replacement, and orphan-pruning blob garbage collection.
+   - Integrated CAS indexing and `pumice image ls|inspect|rm|gc` in `src/pumice-cli/src/image_build.rs` and `src/pumice-cli/src/commands/image.rs`.
+3. **Named Persistent PTY Sessions & MITM `GIT_SSL_CAINFO` Hardening (v0.3 Wave 1/2, `e721e5fc4`, `f3e83c42b`, `ce3d2b9b8`, `7a0b077fd`)**:
+   - Added named persistent PTY sessions (`session_id`, `detach_on_disconnect`, `replay_bytes`, bounded scrollback ring buffer, single-axis attach resize, `ListPtySessions`, `ClosePtySession`) across `pumice-proto`, `pumice-daemon` (`src/pumice-daemon/src/pty_session.rs`), `pumice-cli` (`sandbox run --session`, `attach`, `sessions`, `close-session`), and `pumice-py` (`attach_pty`, `list_pty_sessions`, `close_pty_session`).
+   - Added `GIT_SSL_CAINFO` alongside standard TLS CA environment variables in `pumice-daemon` when Mode 2 MITM is enabled (`e721e5fc4`).
+4. **v0.3 Wave 2 MCP Tools, Live Subprocess CLI E2E & Docs Sync**:
+   - Exposed `pumice_image_list`, `pumice_image_inspect`, `pumice_image_rm`, `pumice_image_gc`, `pumice_pty_session_list`, and `pumice_pty_session_close` in `src/pumice-cli/src/mcp_tools.rs` with stdio JSON-RPC integration coverage in `src/pumice-cli/tests/mcp_integration.rs`.
+   - Added live `/dev/kvm` subprocess CLI E2E tests in `src/pumice-cli/tests/live_cli_e2e.rs` spawning real `pumiced` to exercise `sandbox run --session` / `sessions` / `attach` / `close-session` and `image import --warm` / `ls` / `inspect` / `rm` / `gc`.
+5. **Upcoming v0.3 Priorities**:
    - Native `aarch64` KVM CI validation and reproducible ARM64 guest asset publishing.
-   - Multi-image deduplicated CAS EROFS store for rapid image layering without guest FUSE.
    - End-to-end soak benchmarks and policy/vault hot-reload stress testing under concurrent sandboxes.
