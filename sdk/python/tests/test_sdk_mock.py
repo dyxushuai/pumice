@@ -801,3 +801,38 @@ async def test_async_multilevel_checkpoint_tree_and_recursive_gc(mock_uds_server
             removed = await client.remove_checkpoint(c0.id, recursive=True)
             assert removed == [c2.id, c1.id, c0.id]
             assert await client.list_checkpoints() == []
+
+
+def test_build_checkpoint_tree_preserves_cycles_and_self_parent():
+    from pumice import CheckpointInfo, build_checkpoint_tree
+
+    def _cp(cp_id: str, parent: str, ts: int) -> CheckpointInfo:
+        return CheckpointInfo(
+            id=cp_id,
+            name=cp_id,
+            source_sandbox_id="sb-1",
+            vcpu_count=1,
+            mem_size_mib=256,
+            memory_file_bytes=1,
+            created_at_unix_ms=ts,
+            ref_count=0,
+            parent_checkpoint_id=parent,
+        )
+
+    forest = build_checkpoint_tree(
+        [
+            _cp("cp-self", "cp-self", 10),
+            _cp("cp-a", "cp-b", 20),
+            _cp("cp-b", "cp-a", 30),
+        ]
+    )
+
+    seen: list[str] = []
+
+    def _collect(nodes):
+        for n in nodes:
+            seen.append(n.id)
+            _collect(n.children)
+
+    _collect(forest)
+    assert sorted(seen) == ["cp-a", "cp-b", "cp-self"]

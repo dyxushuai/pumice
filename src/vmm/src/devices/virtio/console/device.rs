@@ -922,11 +922,18 @@ impl Console {
     ///
     /// Returns `Ok(true)` if any queue has newly published descriptors that must be processed
     /// before parking.
+    #[cfg(test)]
     pub(crate) fn enable_guest_notifications_and_recheck(
         &mut self,
     ) -> Result<bool, InvalidAvailIdx> {
+        Ok(self.enable_guest_notifications_and_recheck_mask()? != 0)
+    }
+
+    pub(crate) fn enable_guest_notifications_and_recheck_mask(
+        &mut self,
+    ) -> Result<u8, InvalidAvailIdx> {
         let Some(active) = self.device_state.active_state() else {
-            return Ok(false);
+            return Ok(0);
         };
         let mem = active.mem.clone();
 
@@ -950,7 +957,7 @@ impl Console {
         // Pair with the guest driver's barrier before reading avail.idx.
         fence(Ordering::SeqCst);
 
-        let mut has_pending = false;
+        let mut pending_mask: u8 = 0;
         for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
             if !self.queues[q_idx].config.ready {
                 continue;
@@ -968,11 +975,22 @@ impl Console {
                     _ => true,
                 };
                 if actionable {
-                    has_pending = true;
+                    pending_mask |= 1u8 << q_idx;
                 }
             }
         }
-        Ok(has_pending)
+        Ok(pending_mask)
+    }
+
+    fn signal_pending_queues(&self, pending_mask: u8) {
+        if pending_mask == 0 {
+            return;
+        }
+        for q_idx in [PORT0_RXQ, PORT0_TXQ, PORT1_RXQ, PORT1_TXQ] {
+            if (pending_mask & (1u8 << q_idx)) != 0 {
+                let _ = self.queue_events[q_idx].write(1);
+            }
+        }
     }
 
     /// Adaptive spin-then-park loop:
@@ -1022,25 +1040,23 @@ impl Console {
 
         // Park transition: clear suppression, SeqCst fence, re-check avail.idx.
         for _ in 0..4 {
-            let pending = self.enable_guest_notifications_and_recheck()?;
+            let pending_mask = self.enable_guest_notifications_and_recheck_mask()?;
             if has_pending_api_request() {
-                if pending {
-                    let _ = self.queue_events[PORT0_TXQ].write(1);
-                }
+                self.signal_pending_queues(pending_mask);
                 return Ok(());
             }
             let ipc_work = self.poll_ipc();
-            if !pending && !ipc_work {
+            if pending_mask == 0 && !ipc_work {
                 return Ok(());
             }
             self.process_all_queues()?;
         }
 
         // Re-arm notifications at the updated `next_avail` before yielding to Firecracker's epoll.
-        // If descriptors remain pending, self-signal an eventfd so epoll re-enters immediately.
-        if self.enable_guest_notifications_and_recheck()? {
-            let _ = self.queue_events[PORT0_TXQ].write(1);
-        }
+        // If descriptors remain pending, self-signal each pending queue's eventfd so epoll
+        // re-enters immediately without losing Port 0 or Port 1 wakeups.
+        let pending_mask = self.enable_guest_notifications_and_recheck_mask()?;
+        self.signal_pending_queues(pending_mask);
 
         Ok(())
     }
@@ -1990,5 +2006,58 @@ pub(crate) mod tests {
         assert_eq!(h.console.stats().host_tx_frames, 1);
         assert_eq!(h.console.ports[0].rx_queue.len(), 1);
         assert_eq!(h.console.ports[0].rx_queue.front().unwrap(), &fresh);
+    }
+
+    #[test]
+    fn test_spin_then_park_api_preemption_signals_exact_pending_port1_queue() {
+        struct PendingGuard;
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                clear_api_request_pending();
+            }
+        }
+
+        let mem = single_region_mem_dirty_tracking(0x10_0000);
+        let mut h = TestConsoleHarness::new(&mem, true);
+        h.console.spin_window_us = 50_000;
+        h.console.set_device_ready(true);
+        h.console.set_port_states([
+            ConsolePortState {
+                guest_ready: true,
+                guest_open: true,
+                host_open: true,
+            },
+            ConsolePortState {
+                guest_ready: true,
+                guest_open: true,
+                host_open: true,
+            },
+        ]);
+
+        // Publish a pending descriptor ONLY on PORT1_TXQ (leave PORT0_TXQ empty).
+        let frame = make_wire_frame(0x22, 0, 1, b"port1-payload");
+        h.push_tx_buf(PORT1_TXQ, 0, 0x61000, &frame);
+
+        let mask = h
+            .console
+            .enable_guest_notifications_and_recheck_mask()
+            .unwrap();
+        assert_eq!(mask, 1u8 << PORT1_TXQ);
+
+        // Signaling pending queues must kick PORT1_TXQ's eventfd (not PORT0_TXQ).
+        h.console.signal_pending_queues(mask);
+        assert_eq!(h.console.queue_events[PORT1_TXQ].read().unwrap(), 1);
+        assert!(h.console.queue_events[PORT0_TXQ].read().is_err());
+
+        // When an API request is pending, `spin_then_park` must return immediately without
+        // waiting out the 50 ms spin window.
+        notify_api_request_pending();
+        let _guard = PendingGuard;
+        let start = Instant::now();
+        h.console.spin_then_park().unwrap();
+        assert!(
+            start.elapsed() < Duration::from_millis(10),
+            "spin_then_park should preempt immediately when API_REQUEST_PENDING is set"
+        );
     }
 }

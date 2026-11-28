@@ -14,6 +14,7 @@ const INITIAL_WRITE_BUF_CAP: usize = 512;
 const INITIAL_READ_BUF_CAP: usize = 1024;
 const MAX_RETAINED_BUF_CAP: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug)]
 struct KeepAliveConn {
@@ -52,6 +53,7 @@ enum RoundTripError {
 struct ParsedHeaders {
     status_code: u16,
     content_length: Option<usize>,
+    is_chunked: bool,
     connection_close: bool,
 }
 
@@ -70,17 +72,28 @@ fn parse_response_headers(header_bytes: &[u8]) -> Result<ParsedHeaders> {
         .with_context(|| format!("invalid HTTP status code in '{status_line}'"))?;
 
     let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
     let mut connection_close = false;
     for line in header_lines {
         if let Some((name, value)) = line.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("content-length") {
-                content_length = Some(
-                    value
-                        .trim()
-                        .parse::<usize>()
-                        .with_context(|| format!("invalid Content-Length header '{value}'"))?,
-                );
+                let len = value
+                    .trim()
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid Content-Length header '{value}'"))?;
+                if len > MAX_BODY_BYTES {
+                    return Err(anyhow!(
+                        "Firecracker HTTP Content-Length {len} exceeded {MAX_BODY_BYTES} bytes"
+                    ));
+                }
+                content_length = Some(len);
+            } else if trimmed_name.eq_ignore_ascii_case("transfer-encoding")
+                && value
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+            {
+                is_chunked = true;
             } else if trimmed_name.eq_ignore_ascii_case("connection")
                 && value
                     .split(',')
@@ -94,8 +107,134 @@ fn parse_response_headers(header_bytes: &[u8]) -> Result<ParsedHeaders> {
     Ok(ParsedHeaders {
         status_code,
         content_length,
+        is_chunked,
         connection_close,
     })
+}
+
+async fn read_chunked_body(
+    conn: &mut KeepAliveConn,
+    body_start: usize,
+) -> std::result::Result<(usize, bool), RoundTripError> {
+    let mut cursor = body_start;
+    let mut decoded = Vec::new();
+
+    loop {
+        // Read chunk-size line terminated by CRLF.
+        let line_end = loop {
+            if let Some(rel) = conn.read_buf[cursor..]
+                .windows(2)
+                .position(|w| w == b"\r\n")
+            {
+                break cursor + rel;
+            }
+            if conn.read_buf.len().saturating_sub(cursor) > MAX_HEADER_BYTES {
+                return Err(RoundTripError::Fatal(anyhow!(
+                    "Firecracker chunked header line exceeded {MAX_HEADER_BYTES} bytes"
+                )));
+            }
+            if conn.read_buf.len() == conn.read_buf.capacity() {
+                conn.read_buf.reserve(4096);
+            }
+            let n = conn
+                .stream
+                .read_buf(&mut conn.read_buf)
+                .await
+                .map_err(|e| RoundTripError::Fatal(anyhow::Error::from(e)))?;
+            if n == 0 {
+                return Err(RoundTripError::Fatal(anyhow!(
+                    "truncated chunked HTTP response from Firecracker (EOF before chunk size)"
+                )));
+            }
+        };
+
+        let size_line = std::str::from_utf8(&conn.read_buf[cursor..line_end])
+            .context("non-UTF-8 chunk size line from Firecracker")
+            .map_err(RoundTripError::Fatal)?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("invalid HTTP chunk size '{size_hex}'"))
+            .map_err(RoundTripError::Fatal)?;
+        cursor = line_end + 2;
+
+        if chunk_size == 0 {
+            // Consume optional trailer headers followed by terminating CRLF.
+            loop {
+                let tail = &conn.read_buf[cursor..];
+                if tail.len() >= 2 && &tail[..2] == b"\r\n" {
+                    cursor += 2;
+                    break;
+                }
+                if let Some(rel) = tail.windows(4).position(|w| w == b"\r\n\r\n") {
+                    cursor += rel + 4;
+                    break;
+                }
+                if tail.len() > MAX_HEADER_BYTES {
+                    return Err(RoundTripError::Fatal(anyhow!(
+                        "Firecracker chunked trailer exceeded {MAX_HEADER_BYTES} bytes"
+                    )));
+                }
+                if conn.read_buf.len() == conn.read_buf.capacity() {
+                    conn.read_buf.reserve(4096);
+                }
+                let n = conn
+                    .stream
+                    .read_buf(&mut conn.read_buf)
+                    .await
+                    .map_err(|e| RoundTripError::Fatal(anyhow::Error::from(e)))?;
+                if n == 0 {
+                    return Err(RoundTripError::Fatal(anyhow!(
+                        "truncated chunked HTTP response from Firecracker (EOF in trailer)"
+                    )));
+                }
+            }
+            break;
+        }
+
+        let new_len = decoded
+            .len()
+            .checked_add(chunk_size)
+            .filter(|&n| n <= MAX_BODY_BYTES)
+            .ok_or_else(|| {
+                RoundTripError::Fatal(anyhow!(
+                    "Firecracker chunked HTTP body exceeded {MAX_BODY_BYTES} bytes"
+                ))
+            })?;
+        let chunk_end = cursor
+            .checked_add(chunk_size)
+            .and_then(|v| v.checked_add(2))
+            .ok_or_else(|| RoundTripError::Fatal(anyhow!("chunked HTTP length overflow")))?;
+
+        while conn.read_buf.len() < chunk_end {
+            let remaining = chunk_end - conn.read_buf.len();
+            if conn.read_buf.capacity() < chunk_end {
+                conn.read_buf.reserve(remaining.max(4096));
+            }
+            let n = conn
+                .stream
+                .read_buf(&mut conn.read_buf)
+                .await
+                .map_err(|e| RoundTripError::Fatal(anyhow::Error::from(e)))?;
+            if n == 0 {
+                return Err(RoundTripError::Fatal(anyhow!(
+                    "truncated chunked HTTP response body from Firecracker"
+                )));
+            }
+        }
+        if &conn.read_buf[cursor + chunk_size..chunk_end] != b"\r\n" {
+            return Err(RoundTripError::Fatal(anyhow!(
+                "malformed chunked HTTP response from Firecracker (missing chunk CRLF)"
+            )));
+        }
+        decoded.reserve(new_len - decoded.len());
+        decoded.extend_from_slice(&conn.read_buf[cursor..cursor + chunk_size]);
+        cursor = chunk_end;
+    }
+
+    let has_trailing = conn.read_buf.len() > cursor;
+    conn.read_buf.truncate(body_start);
+    conn.read_buf.extend_from_slice(&decoded);
+    Ok((body_start + decoded.len(), has_trailing))
 }
 
 fn is_stale_write_error(err: &io::Error) -> bool {
@@ -177,8 +316,17 @@ async fn execute_round_trip(
     let body_start = header_end + 4;
     let mut should_close = !keep_alive || parsed.connection_close;
 
-    let body_end = if matches!(parsed.status_code, 204 | 304) || parsed.content_length == Some(0) {
+    let body_end = if method.eq_ignore_ascii_case("HEAD")
+        || matches!(parsed.status_code, 204 | 304)
+        || (!parsed.is_chunked && parsed.content_length == Some(0))
+    {
         body_start
+    } else if parsed.is_chunked {
+        let (end, has_trailing) = read_chunked_body(conn, body_start).await?;
+        if has_trailing {
+            should_close = true;
+        }
+        end
     } else if let Some(expected_len) = parsed.content_length {
         let target_len = body_start.saturating_add(expected_len);
         while conn.read_buf.len() < target_len {
@@ -200,12 +348,26 @@ async fn execute_round_trip(
         }
         target_len
     } else {
-        // Response has no Content-Length; read until EOF and mark the connection closed.
+        // Response has no Content-Length or chunked encoding; read until EOF (bounded) and close.
         should_close = true;
-        conn.stream
-            .read_to_end(&mut conn.read_buf)
-            .await
-            .map_err(|e| RoundTripError::Fatal(anyhow::Error::from(e)))?;
+        loop {
+            if conn.read_buf.len().saturating_sub(body_start) > MAX_BODY_BYTES {
+                return Err(RoundTripError::Fatal(anyhow!(
+                    "Firecracker HTTP response body exceeded {MAX_BODY_BYTES} bytes"
+                )));
+            }
+            if conn.read_buf.len() == conn.read_buf.capacity() {
+                conn.read_buf.reserve(4096);
+            }
+            let n = conn
+                .stream
+                .read_buf(&mut conn.read_buf)
+                .await
+                .map_err(|e| RoundTripError::Fatal(anyhow::Error::from(e)))?;
+            if n == 0 {
+                break;
+            }
+        }
         conn.read_buf.len()
     };
 
@@ -537,6 +699,134 @@ mod tests {
             .unwrap();
         assert_eq!(rb2.epoch_id, 2);
         assert_eq!(rb2.dirty_pages_discarded, 32);
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vmm_api_client_decodes_chunked_keepalive_and_reuses_connection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("api-chunked.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let n1 = conn.read(&mut buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n1])
+                    .unwrap()
+                    .contains("GET /chunked HTTP/1.1")
+            );
+
+            // Send chunked response with chunk extension + trailer in fragmented writes.
+            let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n5;ext=1\r\nhello\r\n7\r\n world!\r\n0\r\nX-Trailer: ok\r\n\r\n";
+            for piece in chunked.chunks(7) {
+                conn.write_all(piece).await.unwrap();
+                tokio::task::yield_now().await;
+            }
+
+            // Second request must reuse the SAME keep-alive connection.
+            let n2 = conn.read(&mut buf).await.unwrap();
+            assert!(
+                std::str::from_utf8(&buf[..n2])
+                    .unwrap()
+                    .contains("HEAD /ping HTTP/1.1")
+            );
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 999\r\nConnection: keep-alive\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = VmmApiClient::new(sock);
+        let (s1, b1) = client.request("GET", "/chunked", b"").await.unwrap();
+        assert_eq!(s1, 200);
+        assert_eq!(b1, b"hello world!");
+
+        let (s2, b2) = client.request("HEAD", "/ping", b"").await.unwrap();
+        assert_eq!(s2, 200);
+        assert!(b2.is_empty());
+
+        srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn vmm_api_client_handles_large_body_trim_oversized_header_and_concurrency() {
+        use std::sync::Arc;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("api-stress.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let large_body = vec![b'x'; 96 * 1024];
+        let expected_large = large_body.clone();
+        let srv = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+
+            // 1. Large (>64 KiB) body to exercise buffer trimming.
+            let _ = conn.read(&mut buf).await.unwrap();
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n",
+                large_body.len()
+            );
+            conn.write_all(hdr.as_bytes()).await.unwrap();
+            conn.write_all(&large_body).await.unwrap();
+
+            // 2. Four concurrent requests serialized onto the same keep-alive socket.
+            for idx in 0..4usize {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(n > 0);
+                let body = format!("{{\"seq\":{idx}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                conn.write_all(resp.as_bytes()).await.unwrap();
+            }
+
+            // 3. Oversized Content-Length must be rejected cleanly without panicking.
+            let _ = conn.read(&mut buf).await.unwrap();
+            conn.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 999999999999\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+
+        let client = Arc::new(VmmApiClient::new(sock));
+        let (st, body) = client.request("GET", "/large", b"").await.unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(body, expected_large);
+        {
+            let guard = client.conn.lock().await;
+            let conn = guard.as_ref().expect("keep-alive connection retained");
+            assert!(conn.read_buf.capacity() <= MAX_RETAINED_BUF_CAP);
+        }
+
+        let mut tasks = Vec::new();
+        for i in 0..4usize {
+            let c = Arc::clone(&client);
+            tasks.push(tokio::spawn(async move {
+                let (s, b) = c
+                    .request("GET", &format!("/concurrent/{i}"), b"")
+                    .await
+                    .unwrap();
+                assert_eq!(s, 200);
+                assert!(std::str::from_utf8(&b).unwrap().starts_with("{\"seq\":"));
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let err = client.request("GET", "/huge", b"").await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded"),
+            "unexpected oversized Content-Length error: {err}"
+        );
 
         srv.await.unwrap();
     }

@@ -1013,4 +1013,23 @@ mod tests {
         mgr.proxies().unregister("sb-sec").await;
         assert_eq!(mgr.proxies().active_count(), 0);
     }
+
+    #[tokio::test]
+    async fn create_checkpoint_without_vmm_preserves_ready_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+        mgr.register_managed_sandbox("sb-no-vmm".into(), String::new(), None, None)
+            .unwrap();
+
+        let err = mgr
+            .create_checkpoint("sb-no-vmm", "cp-fail".into(), HashMap::new())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SandboxError::FailedPrecondition(_)));
+        assert_eq!(
+            mgr.get_sandbox("sb-no-vmm").unwrap().state,
+            SandboxState::Ready as i32,
+            "failed precondition must not leave sandbox stuck in Checkpointing"
+        );
+    }
 }

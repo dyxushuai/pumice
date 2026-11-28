@@ -308,10 +308,12 @@ impl SpareVmmPool {
         }
         let pool = Arc::clone(self);
         tokio::spawn(async move {
-            pool.replenish_standby_loop().await;
+            let completed_cleanly = pool.replenish_standby_loop().await;
             pool.standby_replenishing.store(false, Ordering::Release);
-            // Re-check once after clearing the flag in case an acquire/prewarm raced with exit.
-            let need_more = !pool.shutdown.load(Ordering::Acquire)
+            // Re-check once after clearing the flag only when the loop finished cleanly (e.g. an
+            // acquire/prewarm raced with exit), never immediately after a preload error.
+            let need_more = completed_cleanly
+                && !pool.shutdown.load(Ordering::Acquire)
                 && pool.standby_spec.lock().await.is_some()
                 && pool.standby.lock().await.len() < pool.target_size;
             if need_more {
@@ -320,25 +322,37 @@ impl SpareVmmPool {
         });
     }
 
-    async fn replenish_standby_loop(self: &Arc<Self>) {
+    /// Returns `true` if the loop exited cleanly (target met, no spec, or shutdown) and `false`
+    /// if it aborted due to a VMM acquire or snapshot preload failure.
+    async fn replenish_standby_loop(self: &Arc<Self>) -> bool {
         while !self.shutdown.load(Ordering::Acquire) {
             let Some(spec) = self.standby_spec.lock().await.clone() else {
-                break;
+                return true;
             };
+            if !spec.snapshot_path.is_file() || !spec.mem_file_path.is_file() {
+                let mut spec_guard = self.standby_spec.lock().await;
+                if spec_guard
+                    .as_ref()
+                    .is_some_and(|s| s.checkpoint_id == spec.checkpoint_id)
+                {
+                    *spec_guard = None;
+                }
+                return false;
+            }
             let current = {
                 let mut guard = self.standby.lock().await;
                 guard.retain(|s| s.checkpoint_id == spec.checkpoint_id && s.vmm.is_alive());
                 guard.len()
             };
             if current >= self.target_size {
-                break;
+                return true;
             }
 
             let vmm = match self.acquire().await {
                 Ok(v) => v,
                 Err(err) => {
                     warn!(error = %err, "failed to acquire idle VMM for checkpoint standby");
-                    break;
+                    return false;
                 }
             };
 
@@ -406,11 +420,21 @@ impl SpareVmmPool {
                         error = %err,
                         "failed to preload standby VMM for checkpoint"
                     );
+                    if !spec.snapshot_path.is_file() || !spec.mem_file_path.is_file() {
+                        let mut spec_guard = self.standby_spec.lock().await;
+                        if spec_guard
+                            .as_ref()
+                            .is_some_and(|s| s.checkpoint_id == spec.checkpoint_id)
+                        {
+                            *spec_guard = None;
+                        }
+                    }
                     vmm.kill_and_reap().await;
-                    break;
+                    return false;
                 }
             }
         }
+        true
     }
 
     /// Stop replenishment and terminate all idle and standby VMM processes in the pool.
@@ -453,6 +477,36 @@ mod tests {
         assert!(
             err.to_string().contains("firecracker binary not found"),
             "err={err}"
+        );
+        pool.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn prewarm_with_missing_snapshot_files_clears_spec_without_spin_loop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bin = tmp.path().join("fake-fc");
+        std::fs::write(&fake_bin, b"").unwrap();
+        let pool = Arc::new(SpareVmmPool::new(
+            Some(fake_bin),
+            tmp.path().join("sandboxes"),
+            1,
+        ));
+
+        pool.prewarm_checkpoint(
+            "cp-deleted".to_string(),
+            tmp.path().join("missing/state.snap"),
+            tmp.path().join("missing/mem.bin"),
+            0,
+        );
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            pool.standby_spec.lock().await.is_none(),
+            "missing snapshot files must clear standby_spec instead of looping"
+        );
+        assert!(
+            !pool.standby_replenishing.load(Ordering::Acquire),
+            "replenisher must stop cleanly after clearing missing standby_spec"
         );
         pool.shutdown().await;
     }

@@ -312,6 +312,83 @@ async fn kvm_e2e_cold_boot_checkpoint_fork_and_rollback() {
         "c0-restored"
     );
 
+    // Second checkpoint/rollback cycle on the same sandbox (`forked` at epoch > 0):
+    // mutate2 -> capture C1b -> rollback to C0 -> verify mutate2 reverted -> fork C1b and
+    // confirm mutate2 is present while mutate1 is absent (proving multi-cycle dirty-bitmap
+    // preservation and epoch propagation).
+    let _ = run_sh_stdout(&mut client, &forked.id, "echo c1b-data > /tmp/c1b.txt").await;
+    let c1b = client
+        .create_checkpoint(CreateCheckpointRequest {
+            sandbox_id: forked.id.clone(),
+            name: "e2e-c1b".into(),
+            labels: HashMap::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .unwrap();
+    assert_eq!(c1b.parent_checkpoint_id, cp.id);
+    assert_eq!(c1b.depth, 1);
+
+    client
+        .rollback_sandbox(RollbackSandboxRequest {
+            sandbox_id: forked.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        run_sh_stdout(
+            &mut client,
+            &forked.id,
+            "test ! -e /tmp/c1b.txt && test ! -e /tmp/c1.txt && echo c0-restored-2"
+        )
+        .await
+        .trim(),
+        "c0-restored-2"
+    );
+
+    let sb1b = client
+        .fork_sandbox(ForkSandboxRequest {
+            checkpoint_id: c1b.id.clone(),
+            name: "e2e-fork-c1b".into(),
+            labels: HashMap::new(),
+            prewarm_hot_pages: false,
+            network: None,
+            workspace: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+    assert_eq!(
+        run_sh_stdout(
+            &mut client,
+            &sb1b.id,
+            "cat /tmp/c1b.txt && test ! -e /tmp/c1.txt && echo c1b-ok"
+        )
+        .await
+        .lines()
+        .collect::<Vec<_>>(),
+        vec!["c1b-data", "c1b-ok"]
+    );
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: sb1b.id,
+            force: false,
+        })
+        .await
+        .unwrap();
+    client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: c1b.id,
+            force: false,
+            recursive: false,
+        })
+        .await
+        .unwrap();
+
     // Fork sb2 from C1, verify C1 state is present, add C2 state, capture C2, and roll back sb2 to C1.
     let sb2 = client
         .fork_sandbox(ForkSandboxRequest {

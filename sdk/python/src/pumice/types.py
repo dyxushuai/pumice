@@ -185,7 +185,11 @@ def build_checkpoint_tree(checkpoints: Sequence[CheckpointInfo]) -> list[Checkpo
     roots: list[CheckpointInfo] = []
 
     for cp in checkpoints:
-        if cp.parent_checkpoint_id and cp.parent_checkpoint_id in by_id:
+        if (
+            cp.parent_checkpoint_id
+            and cp.parent_checkpoint_id != cp.id
+            and cp.parent_checkpoint_id in by_id
+        ):
             children_map.setdefault(cp.parent_checkpoint_id, []).append(cp)
         else:
             roots.append(cp)
@@ -206,7 +210,19 @@ def build_checkpoint_tree(checkpoints: Sequence[CheckpointInfo]) -> list[Checkpo
         )
         return CheckpointNode(checkpoint=cp, children=built_children)
 
-    return [_build(root) for root in roots if root.id not in visited]
+    forest = [_build(root) for root in roots if root.id not in visited]
+
+    # Fallback pass so disconnected parent cycles (e.g., corrupted A -> B -> A metadata)
+    # are preserved deterministically rather than silently dropped.
+    remaining = sorted(
+        (cp for cp in checkpoints if cp.id not in visited),
+        key=_sort_key,
+    )
+    for cp in remaining:
+        if cp.id not in visited:
+            forest.append(_build(cp))
+
+    return forest
 
 
 @dataclass(frozen=True, slots=True)

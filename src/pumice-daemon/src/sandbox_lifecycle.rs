@@ -546,14 +546,14 @@ impl SandboxManager {
             let entry = guard
                 .get_mut(sandbox_id)
                 .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
-            entry.phase = entry
-                .phase
-                .transition_to(SandboxPhase::Checkpointing, sandbox_id)?;
             let vmm = entry.vmm.clone().ok_or_else(|| {
                 SandboxError::FailedPrecondition(format!(
                     "sandbox '{sandbox_id}' has no active VMM attached"
                 ))
             })?;
+            entry.phase = entry
+                .phase
+                .transition_to(SandboxPhase::Checkpointing, sandbox_id)?;
             (
                 vmm,
                 entry.parent_checkpoint_id.clone(),

@@ -595,6 +595,7 @@ pub fn format_checkpoint_tree(checkpoints: &[CheckpointInfo]) -> String {
 
     for cp in checkpoints {
         if !cp.parent_checkpoint_id.is_empty()
+            && cp.parent_checkpoint_id != cp.id
             && by_id.contains_key(cp.parent_checkpoint_id.as_str())
         {
             children
@@ -674,6 +675,21 @@ pub fn format_checkpoint_tree(checkpoints: &[CheckpointInfo]) -> String {
         let _ = writeln!(out, "{}", format_node_summary(root, true));
         render_children(root.id.as_str(), "", &children, &mut visited, &mut out);
     }
+
+    // Fallback pass so disconnected parent cycles (e.g., corrupted A -> B -> A metadata) are
+    // rendered deterministically rather than silently omitted.
+    let mut remaining: Vec<&CheckpointInfo> = checkpoints
+        .iter()
+        .filter(|cp| !visited.contains(cp.id.as_str()))
+        .collect();
+    sort_nodes(&mut remaining);
+    for node in remaining {
+        if !visited.insert(node.id.as_str()) {
+            continue;
+        }
+        let _ = writeln!(out, "{}", format_node_summary(node, true));
+        render_children(node.id.as_str(), "", &children, &mut visited, &mut out);
+    }
     out
 }
 
@@ -729,5 +745,18 @@ cp-c0 (c0) [depth=0, refs=0, desc_refs=1, children=2, 256 MiB]
 └── cp-c1b (c1b) [depth=1, refs=0, 256 MiB]
 ";
         assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn format_checkpoint_tree_preserves_cyclic_and_self_parent_nodes() {
+        let cps = vec![
+            make_cp("cp-self", "cp-self", 0, 0, (0, 0), 100),
+            make_cp("cp-a", "cp-b", 1, 1, (0, 0), 200),
+            make_cp("cp-b", "cp-a", 1, 1, (0, 0), 210),
+        ];
+        let rendered = format_checkpoint_tree(&cps);
+        assert!(rendered.contains("cp-self"), "rendered={rendered}");
+        assert!(rendered.contains("cp-a"), "rendered={rendered}");
+        assert!(rendered.contains("cp-b"), "rendered={rendered}");
     }
 }

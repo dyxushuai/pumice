@@ -344,6 +344,7 @@ impl CheckpointStore {
 
     /// Allocate a directory and canonical `(snapshot_path, mem_file_path)` for a new checkpoint.
     pub fn prepare_checkpoint_paths(&self, checkpoint_id: &str) -> Result<(PathBuf, PathBuf)> {
+        validate_checkpoint_id(checkpoint_id)?;
         let dir = self.root_dir.join(checkpoint_id);
         ensure_private_dir(&dir)?;
         Ok((dir.join("state.snap"), dir.join("mem.bin")))
@@ -352,8 +353,7 @@ impl CheckpointStore {
     /// Persist `record` to disk (`meta.json`) and register it in memory, validating any
     /// `parent_checkpoint_id` link atomically and computing authoritative tree `depth`.
     pub fn insert(&self, mut record: CheckpointRecord) -> Result<CheckpointRecord> {
-        let dir = self.root_dir.join(&record.id);
-        ensure_private_dir(&dir)?;
+        validate_checkpoint_id(&record.id)?;
 
         let mut guard = self
             .inner
@@ -383,6 +383,9 @@ impl CheckpointStore {
         record.ref_count = 0;
         record.child_count = 0;
         record.descendant_ref_count = 0;
+
+        let dir = self.root_dir.join(&record.id);
+        ensure_private_dir(&dir)?;
 
         let meta_path = dir.join("meta.json");
         let tmp_meta_path = dir.join("meta.json.tmp");
@@ -660,6 +663,19 @@ impl CheckpointStore {
     }
 }
 
+fn validate_checkpoint_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || id == "."
+        || id == ".."
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains('\0')
+    {
+        bail!("invalid checkpoint id '{id}'");
+    }
+    Ok(())
+}
+
 /// Current Unix timestamp in milliseconds.
 #[must_use]
 pub fn now_unix_ms() -> u64 {
@@ -934,5 +950,195 @@ mod tests {
             descendant_ref_count: 0,
         };
         let _ = store.insert(rec).unwrap_err();
+    }
+
+    #[test]
+    fn insert_rejections_do_not_create_orphan_dirs_and_reject_bad_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("checkpoints");
+        let store = CheckpointStore::open(root.clone()).unwrap();
+
+        let make_rec = |id: &str, parent: &str| CheckpointRecord {
+            id: id.to_string(),
+            name: id.to_string(),
+            source_sandbox_id: "sb-1".to_string(),
+            parent_checkpoint_id: parent.to_string(),
+            depth: 0,
+            vcpu_count: 1,
+            mem_size_mib: 128,
+            memory_file_bytes: 1,
+            created_at_unix_ms: now_unix_ms(),
+            labels: HashMap::new(),
+            asset_version: "v1".to_string(),
+            manifest_digest: "d".to_string(),
+            epoch_id: 0,
+            default_env: HashMap::new(),
+            default_cwd: "/".to_string(),
+            is_default_baseline: false,
+            snapshot_path: root.join(id).join("state.snap"),
+            mem_file_path: root.join(id).join("mem.bin"),
+            ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
+        };
+
+        // Missing parent must fail without creating an orphan directory.
+        let _ = store
+            .insert(make_rec("cp-missing-parent", "cp-nope"))
+            .unwrap_err();
+        assert!(!root.join("cp-missing-parent").exists());
+
+        // Self-parent must fail without creating an orphan directory.
+        let _ = store.insert(make_rec("cp-self", "cp-self")).unwrap_err();
+        assert!(!root.join("cp-self").exists());
+
+        // Invalid / path-traversal IDs must be rejected by both `prepare_checkpoint_paths` and `insert`.
+        for bad_id in ["", ".", "..", "../escape", "a/b", "a\\b"] {
+            let _ = store.prepare_checkpoint_paths(bad_id).unwrap_err();
+            let _ = store.insert(make_rec(bad_id, "")).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn reopen_handles_corrupted_parent_cycle_and_missing_parent_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("checkpoints");
+        fs::create_dir_all(root.join("cp-a")).unwrap();
+        fs::create_dir_all(root.join("cp-b")).unwrap();
+        fs::create_dir_all(root.join("cp-orphan")).unwrap();
+
+        let write_raw = |id: &str, parent: &str| {
+            let dir = root.join(id);
+            let snap = dir.join("state.snap");
+            let mem = dir.join("mem.bin");
+            fs::write(&snap, b"s").unwrap();
+            fs::write(&mem, b"m").unwrap();
+            let rec = CheckpointRecord {
+                id: id.to_string(),
+                name: id.to_string(),
+                source_sandbox_id: "sb-1".to_string(),
+                parent_checkpoint_id: parent.to_string(),
+                depth: 99,
+                vcpu_count: 1,
+                mem_size_mib: 128,
+                memory_file_bytes: 1,
+                created_at_unix_ms: 100,
+                labels: HashMap::new(),
+                asset_version: "v1".to_string(),
+                manifest_digest: "d".to_string(),
+                epoch_id: 0,
+                default_env: HashMap::new(),
+                default_cwd: "/".to_string(),
+                is_default_baseline: false,
+                snapshot_path: snap,
+                mem_file_path: mem,
+                ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
+            };
+            fs::write(dir.join("meta.json"), serde_json::to_vec(&rec).unwrap()).unwrap();
+        };
+
+        // 2-node parent cycle A <-> B plus missing-parent node.
+        write_raw("cp-a", "cp-b");
+        write_raw("cp-b", "cp-a");
+        write_raw("cp-orphan", "cp-gone");
+
+        let store = CheckpointStore::open(root).unwrap();
+        assert_eq!(store.get("cp-orphan").unwrap().depth, 0);
+        assert_eq!(store.get("cp-a").unwrap().child_count, 1);
+        assert_eq!(store.get("cp-b").unwrap().child_count, 1);
+
+        // acquire_ref / release_ref must terminate cleanly on a cycle and preserve counts.
+        let _ = store.acquire_ref("cp-a").unwrap();
+        assert_eq!(store.get("cp-a").unwrap().ref_count, 1);
+        assert_eq!(store.get("cp-b").unwrap().descendant_ref_count, 1);
+        assert!(matches!(
+            store.remove_with_options(
+                "cp-b",
+                RemoveOptions {
+                    force: true,
+                    recursive: true,
+                }
+            ),
+            Err(CheckpointError::SubtreeInUse { .. })
+        ));
+        store.release_ref("cp-a");
+        assert_eq!(store.get("cp-a").unwrap().ref_count, 0);
+        assert_eq!(store.get("cp-b").unwrap().descendant_ref_count, 0);
+
+        // Recursive remove cleans up the entire cycle safely.
+        let removed = store
+            .remove_with_options(
+                "cp-a",
+                RemoveOptions {
+                    force: false,
+                    recursive: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(removed, vec!["cp-b", "cp-a"]);
+        assert!(store.get("cp-a").is_none());
+        assert!(store.get("cp-b").is_none());
+    }
+
+    #[test]
+    fn concurrent_dag_insert_refcount_and_recursive_gc_preserves_invariants() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Arc::new(CheckpointStore::open(tmp.path().join("checkpoints")).unwrap());
+        write_dummy_checkpoint_with_parent(&store, "cp-root", "", false);
+
+        let mut handles = Vec::new();
+        for t in 0..6usize {
+            let st = Arc::clone(&store);
+            handles.push(thread::spawn(move || {
+                for i in 0..8usize {
+                    let c1 = format!("cp-t{t}-i{i}");
+                    let c2 = format!("cp-t{t}-i{i}-leaf");
+                    write_dummy_checkpoint_with_parent(&st, &c1, "cp-root", false);
+                    write_dummy_checkpoint_with_parent(&st, &c2, &c1, false);
+
+                    let _ = st.acquire_ref(&c2).unwrap();
+                    // Subtree removal of c1 MUST fail while c2 has a live ref.
+                    assert!(matches!(
+                        st.remove_with_options(
+                            &c1,
+                            RemoveOptions {
+                                force: true,
+                                recursive: true,
+                            }
+                        ),
+                        Err(CheckpointError::SubtreeInUse { .. })
+                    ));
+                    let _ = st.list_filtered(&HashMap::new(), "", "cp-root");
+                    st.release_ref(&c2);
+
+                    let removed = st
+                        .remove_with_options(
+                            &c1,
+                            RemoveOptions {
+                                force: false,
+                                recursive: true,
+                            },
+                        )
+                        .unwrap();
+                    assert_eq!(removed, vec![c2, c1]);
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let root = store.get("cp-root").unwrap();
+        assert_eq!(root.ref_count, 0);
+        assert_eq!(root.child_count, 0);
+        assert_eq!(root.descendant_ref_count, 0);
+        store.remove("cp-root", false).unwrap();
+        assert!(store.list(&HashMap::new()).is_empty());
     }
 }
