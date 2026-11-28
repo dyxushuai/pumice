@@ -1478,7 +1478,8 @@ fn exec_non_pty_stdin_pipe_and_pty_eof_work_cleanly() {
     let exit2 = h.recv_ctrl(Duration::from_secs(2));
     assert_eq!(exit2.header.msg_type, MsgType::ExecExit);
     assert_eq!(exit2.header.req_id, 802);
-    assert_eq!(ExecExit::decode(&exit2.payload).unwrap().exit_code, 0);
+    let ex2 = ExecExit::decode(&exit2.payload).unwrap();
+    assert_eq!(ex2.exit_code, 0, "pty_cat exit2={ex2:?}");
 
     let mut pty_out = Vec::new();
     let mut pty_out_eof = false;

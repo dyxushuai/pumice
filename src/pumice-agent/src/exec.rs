@@ -79,13 +79,16 @@ struct ActiveExec {
     last_stdin_was_newline: bool,
     stdout_eof_sent: bool,
     stderr_eof_sent: bool,
+    pty_eof: bool,
     data_credit: u64,
     exit_state: ExitState,
 }
 
 impl ActiveExec {
     const fn has_open_output_fds(&self) -> bool {
-        self.stdout_fd.is_some() || self.stderr_fd.is_some() || self.pty_fd.is_some()
+        self.stdout_fd.is_some()
+            || self.stderr_fd.is_some()
+            || (self.pty_fd.is_some() && !self.pty_eof)
     }
 }
 
@@ -204,6 +207,7 @@ impl ExecManager {
                         last_stdin_was_newline: false,
                         stdout_eof_sent: false,
                         stderr_eof_sent: false,
+                        pty_eof: false,
                         data_credit: credit,
                         exit_state: ExitState::Running,
                     },
@@ -248,6 +252,16 @@ impl ExecManager {
             );
             return;
         };
+        if exec.pty_eof {
+            send_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::NotFound,
+                "PTY session has already closed",
+            );
+            return;
+        }
         if let Err(err) = pty::set_winsize(pty_fd.as_raw_fd(), resize.cols, resize.rows) {
             send_error(
                 ctrl,
@@ -550,7 +564,11 @@ impl ExecManager {
                 {
                     self.handle_pipe_event(epoll_fd, ctrl, data, req_id, PipeKind::Stderr, in_ev);
                 }
-                if self.active.get(&req_id).is_some_and(|e| e.pty_fd.is_some()) {
+                if self
+                    .active
+                    .get(&req_id)
+                    .is_some_and(|e| e.pty_fd.is_some() && !e.pty_eof)
+                {
                     self.handle_pipe_event(
                         epoll_fd,
                         ctrl,
@@ -692,8 +710,8 @@ fn drain_output_fd(
         let fd_opt = match kind {
             PipeKind::Stdout => exec.stdout_fd.as_ref().map(AsRawFd::as_raw_fd),
             PipeKind::Stderr => exec.stderr_fd.as_ref().map(AsRawFd::as_raw_fd),
-            PipeKind::PtyMaster => exec.pty_fd.as_ref().map(AsRawFd::as_raw_fd),
-            PipeKind::Stdin => None,
+            PipeKind::PtyMaster if !exec.pty_eof => exec.pty_fd.as_ref().map(AsRawFd::as_raw_fd),
+            PipeKind::PtyMaster | PipeKind::Stdin => None,
         };
         let Some(fd) = fd_opt else {
             break;
@@ -729,8 +747,7 @@ fn drain_output_fd(
             // Yield back to epoll after one full chunk so Port 0 stays ultra-responsive.
             break;
         } else if n == 0 {
-            close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
-            send_eof_for_kind(data, exec, kind);
+            close_or_mark_pty_eof(epoll_fd, fd_to_pipe, data, exec, kind);
             break;
         } else {
             let err = io::Error::last_os_error();
@@ -739,13 +756,11 @@ fn drain_output_fd(
                 Some(libc::EINTR) => continue,
                 // Linux PTY master returns EIO once all slave fds are closed.
                 Some(libc::EIO) if kind == PipeKind::PtyMaster => {
-                    close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
-                    send_eof_for_kind(data, exec, kind);
+                    close_or_mark_pty_eof(epoll_fd, fd_to_pipe, data, exec, kind);
                     break;
                 }
                 _ => {
-                    close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
-                    send_eof_for_kind(data, exec, kind);
+                    close_or_mark_pty_eof(epoll_fd, fd_to_pipe, data, exec, kind);
                     break;
                 }
             }
@@ -759,11 +774,14 @@ fn flush_stdin(
     exec: &mut ActiveExec,
 ) {
     while !exec.stdin_buf.is_empty() {
-        let fd_opt = exec
-            .pty_fd
-            .as_ref()
-            .or(exec.stdin_fd.as_ref())
-            .map(AsRawFd::as_raw_fd);
+        let fd_opt = if exec.pty_eof {
+            None
+        } else {
+            exec.pty_fd
+                .as_ref()
+                .or(exec.stdin_fd.as_ref())
+                .map(AsRawFd::as_raw_fd)
+        };
         let Some(fd) = fd_opt else {
             exec.stdin_buf.clear();
             break;
@@ -836,6 +854,9 @@ fn send_stream_eof(data: &mut PortChannel, exec: &mut ActiveExec, kind: PipeKind
 }
 
 fn sync_pty_epoll(epoll_fd: RawFd, exec: &mut ActiveExec) {
+    if exec.pty_eof {
+        return;
+    }
     let Some(pty) = exec.pty_fd.as_ref() else {
         return;
     };
@@ -919,10 +940,54 @@ fn resume_exec_pipes(epoll_fd: RawFd, exec: &mut ActiveExec) {
         let _ = epoll_add(epoll_fd, fd.as_raw_fd(), libc::EPOLLIN as u32);
         exec.stderr_paused = false;
     }
-    if exec.stdout_paused && exec.pty_fd.is_some() {
+    if exec.stdout_paused && exec.pty_fd.is_some() && !exec.pty_eof {
         exec.stdout_paused = false;
         sync_pty_epoll(epoll_fd, exec);
     }
+}
+
+/// Close non-PTY output pipes immediately on EOF, or mark a PTY session EOF while retaining the
+/// master FD open until [`ExecManager::finalize_exec`] / [`ExecManager::cancel_exec`].
+///
+/// Retaining `pty_fd` across slave `close(0..2)` -> `exit_group` prevents Linux `pty_close` from
+/// sending `SIGHUP` to a child (such as GNU coreutils `cat`) that explicitly closes stdio in user
+/// space right before exiting.
+fn close_or_mark_pty_eof(
+    epoll_fd: RawFd,
+    fd_to_pipe: &mut HashMap<RawFd, (u64, PipeKind)>,
+    data: &mut PortChannel,
+    exec: &mut ActiveExec,
+    kind: PipeKind,
+) {
+    if kind == PipeKind::PtyMaster {
+        mark_pty_eof(epoll_fd, fd_to_pipe, exec);
+    } else {
+        close_single_pipe(epoll_fd, fd_to_pipe, exec, kind);
+    }
+    send_eof_for_kind(data, exec, kind);
+}
+
+fn mark_pty_eof(
+    epoll_fd: RawFd,
+    fd_to_pipe: &mut HashMap<RawFd, (u64, PipeKind)>,
+    exec: &mut ActiveExec,
+) {
+    if exec.pty_eof {
+        return;
+    }
+    exec.pty_eof = true;
+    exec.stdin_closed = true;
+    exec.stdin_buf.clear();
+    if let Some(fd) = exec.pty_fd.as_ref() {
+        let raw = fd.as_raw_fd();
+        fd_to_pipe.remove(&raw);
+        if exec.pty_in_armed || exec.pty_out_armed {
+            let _ = epoll_del(epoll_fd, raw);
+            exec.pty_in_armed = false;
+            exec.pty_out_armed = false;
+        }
+    }
+    exec.stdout_paused = false;
 }
 
 fn close_single_pipe(
