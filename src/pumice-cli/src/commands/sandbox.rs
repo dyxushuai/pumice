@@ -5,6 +5,9 @@ use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand, ValueEnum};
@@ -646,8 +649,31 @@ impl Drop for RawTerminalGuard {
 }
 
 struct StdinPumpGuard {
+    stop: Arc<AtomicBool>,
     wake_wr: Option<OwnedFd>,
     handle: Option<std::thread::JoinHandle<()>>,
+}
+
+fn send_interactive_interruptible(
+    tx: &mpsc::Sender<RunInteractiveRequest>,
+    stop: &AtomicBool,
+    req: RunInteractiveRequest,
+) -> bool {
+    let mut pending = Some(req);
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let item = pending.take().expect("pending RunInteractiveRequest");
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                pending = Some(returned);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+    }
 }
 
 impl StdinPumpGuard {
@@ -661,12 +687,14 @@ impl StdinPumpGuard {
         let wake_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
         // SAFETY: `pipe2` succeeded and initialized both file descriptors exclusively.
         let wake_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
 
         let handle = std::thread::Builder::new()
             .name("pumice-stdin-pump".to_string())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
-                loop {
+                while !stop_thread.load(Ordering::Acquire) {
                     let mut fds = [
                         libc::pollfd {
                             fd: stdin_fd,
@@ -687,12 +715,16 @@ impl StdinPumpGuard {
                         if err.kind() == io::ErrorKind::Interrupted {
                             continue;
                         }
-                        let _ = tx.blocking_send(RunInteractiveRequest {
-                            input: Some(run_interactive_request::Input::StdinEof(true)),
-                        });
+                        let _ = send_interactive_interruptible(
+                            &tx,
+                            &stop_thread,
+                            RunInteractiveRequest {
+                                input: Some(run_interactive_request::Input::StdinEof(true)),
+                            },
+                        );
                         break;
                     }
-                    if fds[1].revents != 0 {
+                    if fds[1].revents != 0 || stop_thread.load(Ordering::Acquire) {
                         break;
                     }
                     if fds[0].revents
@@ -706,26 +738,35 @@ impl StdinPumpGuard {
                             if err.kind() == io::ErrorKind::Interrupted {
                                 continue;
                             }
-                            let _ = tx.blocking_send(RunInteractiveRequest {
-                                input: Some(run_interactive_request::Input::StdinEof(true)),
-                            });
+                            let _ = send_interactive_interruptible(
+                                &tx,
+                                &stop_thread,
+                                RunInteractiveRequest {
+                                    input: Some(run_interactive_request::Input::StdinEof(true)),
+                                },
+                            );
                             break;
                         }
                         if n == 0 {
-                            let _ = tx.blocking_send(RunInteractiveRequest {
-                                input: Some(run_interactive_request::Input::StdinEof(true)),
-                            });
+                            let _ = send_interactive_interruptible(
+                                &tx,
+                                &stop_thread,
+                                RunInteractiveRequest {
+                                    input: Some(run_interactive_request::Input::StdinEof(true)),
+                                },
+                            );
                             break;
                         }
                         let len = usize::try_from(n).unwrap_or(0);
-                        if tx
-                            .blocking_send(RunInteractiveRequest {
+                        if !send_interactive_interruptible(
+                            &tx,
+                            &stop_thread,
+                            RunInteractiveRequest {
                                 input: Some(run_interactive_request::Input::Stdin(
                                     buf[..len].to_vec(),
                                 )),
-                            })
-                            .is_err()
-                        {
+                            },
+                        ) {
                             break;
                         }
                     }
@@ -733,6 +774,7 @@ impl StdinPumpGuard {
             })?;
 
         Ok(Self {
+            stop,
             wake_wr: Some(wake_wr),
             handle: Some(handle),
         })
@@ -741,6 +783,7 @@ impl StdinPumpGuard {
 
 impl Drop for StdinPumpGuard {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
         drop(self.wake_wr.take());
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -878,12 +921,12 @@ async fn run_interactive_exec(ctx: &CommandContext, args: RunArgs) -> Result<Exi
                 if let Some(fd) = winsize_fd
                     && let Some((new_cols, new_rows)) = query_terminal_winsize(fd)
                 {
-                    let _ = tx.send(RunInteractiveRequest {
+                    let _ = tx.try_send(RunInteractiveRequest {
                         input: Some(run_interactive_request::Input::Resize(PtyResizeRequest {
                             cols: new_cols,
                             rows: new_rows,
                         })),
-                    }).await;
+                    });
                 }
             }
             next_item = stream.next() => {

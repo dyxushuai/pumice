@@ -88,6 +88,54 @@ mod tests {
                 .contains("--mitm-ca-guest-path requires --enable-mitm")
         );
 
+        let bad_tls_host_none = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--upstream-tls-mode",
+                "none",
+                "--upstream-tls-host",
+                "api.openai.com",
+            ],
+        )
+        .await;
+        assert!(!bad_tls_host_none.status.success());
+
+        let bad_tls_host_all = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--upstream-tls-mode",
+                "all",
+                "--upstream-tls-host",
+                "api.openai.com",
+            ],
+        )
+        .await;
+        assert!(!bad_tls_host_all.status.success());
+
+        let empty_mitm_host = run_pumice(
+            &server.socket_path,
+            &["sandbox", "create", "--enable-mitm", "--mitm-host", "   "],
+        )
+        .await;
+        assert!(!empty_mitm_host.status.success());
+
+        let empty_mitm_ca = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--enable-mitm",
+                "--mitm-ca-guest-path",
+                "   ",
+            ],
+        )
+        .await;
+        assert!(!empty_mitm_ca.status.success());
+
         let bad_disk = run_pumice(
             &server.socket_path,
             &["sandbox", "create", "--disk", "work-disk:relative/path"],
@@ -668,5 +716,193 @@ mod tests {
             *server.state.last_interactive_stdin.lock().unwrap(),
             b"raw-pty-msg__EXIT__"
         );
+    }
+
+    #[tokio::test]
+    async fn cli_sandbox_run_tty_sigint_restores_termios_and_json_ndjson_interactive() {
+        let server = MockServer::start().await;
+        let created_out = run_pumice(&server.socket_path, &["sandbox", "create", "--json"]).await;
+        let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+        let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+
+        // 1. `--json` NDJSON mode combined with `-i` interactive stdin + exit code 42.
+        let mut child_json = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args([
+                "--json",
+                "sandbox",
+                "run",
+                "-i",
+                &sb_id,
+                "--",
+                "exit-after-eof",
+                "42",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn json interactive run");
+        {
+            let mut stdin = child_json.stdin.take().unwrap();
+            stdin.write_all(b"ndjson-line\n").await.unwrap();
+            stdin.flush().await.unwrap();
+            drop(stdin);
+        }
+        let out_json = tokio::time::timeout(Duration::from_secs(5), child_json.wait_with_output())
+            .await
+            .expect("json interactive run timed out")
+            .unwrap();
+        assert_eq!(out_json.status.code(), Some(42));
+        let ndjson_lines: Vec<Value> = String::from_utf8_lossy(&out_json.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("valid NDJSON line"))
+            .collect();
+        assert_eq!(ndjson_lines.len(), 2, "lines={ndjson_lines:?}");
+        assert_eq!(ndjson_lines[0]["event"], "stdout");
+        assert_eq!(ndjson_lines[0]["data"], "ndjson-line\n");
+        assert_eq!(ndjson_lines[1]["event"], "exit");
+        assert_eq!(ndjson_lines[1]["exit_code"], 42);
+        assert_eq!(ndjson_lines[1]["status"], "EXITED");
+
+        // 2. Flooded stdin (>1 MiB) while remote exits immediately must NOT deadlock
+        //    StdinPumpGuard.
+        let mut child_flood = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["sandbox", "run", "-i", &sb_id, "--", "exit-code", "7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn flood interactive run");
+        let mut flood_stdin = child_flood.stdin.take().unwrap();
+        let writer_task = tokio::spawn(async move {
+            let chunk = vec![b'x'; 32 * 1024];
+            for _ in 0..40 {
+                if flood_stdin.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let out_flood =
+            tokio::time::timeout(Duration::from_secs(5), child_flood.wait_with_output())
+                .await
+                .expect("flooded stdin interactive run deadlocked")
+                .unwrap();
+        writer_task.abort();
+        assert_eq!(out_flood.status.code(), Some(7));
+
+        // 3. External SIGINT during active raw-mode `sandbox run -it` restores termios & exits 130.
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let ws = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid pointers for `openpty`.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
+        };
+        assert_eq!(rc, 0);
+        // SAFETY: `openpty` returned owned file descriptors.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        // SAFETY: `openpty` returned owned file descriptors.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: `fd` is a valid open file descriptor.
+            let rc_cloexec = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc_cloexec, 0);
+        }
+
+        let mut before_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `slave` is a valid open PTY fd.
+        let rc_before = unsafe { libc::tcgetattr(slave.as_raw_fd(), before_termios.as_mut_ptr()) };
+        assert_eq!(rc_before, 0);
+        // SAFETY: `tcgetattr` succeeded.
+        let before_termios = unsafe { before_termios.assume_init() };
+
+        let mut child_sigint = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["sandbox", "run", "-it", &sb_id, "--", "echo-pty"])
+            .stdin(Stdio::from(slave.try_clone().unwrap()))
+            .stdout(Stdio::from(slave.try_clone().unwrap()))
+            .stderr(Stdio::from(slave.try_clone().unwrap()))
+            .spawn()
+            .expect("spawn PTY child for SIGINT test");
+        let pid = i32::try_from(child_sigint.id().expect("child pid")).unwrap();
+
+        // SAFETY: `master` is a valid PTY master fd.
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `master` is valid.
+        let rc_nb =
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(rc_nb, 0);
+        // SAFETY: `master` is valid and non-blocking.
+        let async_master = unsafe { AsyncFd::register(master) }.unwrap();
+
+        // Wait until `echo-pty` banner confirms raw mode is active.
+        let mut collected = Vec::new();
+        let mut buf = [0u8; 512];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !String::from_utf8_lossy(&collected).contains("pty=true") {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for PTY banner");
+            let mut guard = tokio::time::timeout(rem, async_master.readable())
+                .await
+                .unwrap()
+                .unwrap();
+            match guard.try_io(|inner| {
+                // SAFETY: `inner` is valid and `buf` is writable.
+                let n = unsafe {
+                    libc::read(
+                        inner.get_ref().as_raw_fd(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len(),
+                    )
+                };
+                if n < 0 {
+                    Err(std::io::Error::last_os_error())
+                } else {
+                    Ok(usize::try_from(n).unwrap_or(0))
+                }
+            }) {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => collected.extend_from_slice(&buf[..n]),
+                Ok(Err(err)) => panic!("master read error: {err}"),
+                Err(_) => continue,
+            }
+        }
+
+        // Send external SIGINT and verify exit code 130 + restored termios.
+        // SAFETY: `pid` is our live child process.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGINT) }, 0);
+        let status = tokio::time::timeout(Duration::from_secs(5), child_sigint.wait())
+            .await
+            .expect("PTY child did not exit after SIGINT")
+            .unwrap();
+        assert_eq!(status.code(), Some(130));
+
+        let mut after_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `slave` and `async_master` are still open.
+        let rc_after = unsafe { libc::tcgetattr(slave.as_raw_fd(), after_termios.as_mut_ptr()) };
+        assert_eq!(rc_after, 0);
+        // SAFETY: `tcgetattr` succeeded.
+        let after_termios = unsafe { after_termios.assume_init() };
+        assert_eq!(after_termios.c_lflag, before_termios.c_lflag);
+        assert_eq!(after_termios.c_iflag, before_termios.c_iflag);
+        assert_eq!(after_termios.c_oflag, before_termios.c_oflag);
+        drop(async_master);
     }
 }
