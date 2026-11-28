@@ -53,6 +53,8 @@ export function defaultCodeForHttpStatus(status: number): string {
     case 409:
     case 412:
       return "FAILED_PRECONDITION";
+    case 413:
+      return "PAYLOAD_TOO_LARGE";
     case 429:
       return "RESOURCE_EXHAUSTED";
     case 501:

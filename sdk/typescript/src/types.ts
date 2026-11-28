@@ -1,3 +1,27 @@
+export { buildCheckpointTree, decodeOutputBase64, isRunSuccess } from "./helpers.js";
+export {
+  type DeleteWorkspaceBranchResult,
+  type DiffWorkspaceRequest,
+  type ForkWorkspaceBranchRequest,
+  type MergeBackWorkspaceRequest,
+  type SnapshotWorkspaceRequest,
+  type SyncWorkspaceFromSandboxRequest,
+  type SyncWorkspaceToSandboxRequest,
+  type WorkspaceBranchInfo,
+  type WorkspaceCommitInfo,
+  type WorkspaceDiffEntry,
+  WorkspaceDiffKind,
+  type WorkspaceDiffResult,
+  type WorkspaceDiffStats,
+  type WorkspaceDriftEntry,
+  WorkspaceDriftPolicy,
+  WorkspaceGitMergeMode,
+  type WorkspaceMergeBackResult,
+  type WorkspaceSnapshotResult,
+  type WorkspaceSyncFromResult,
+  type WorkspaceSyncToResult,
+} from "./types_workspace.js";
+
 export const SandboxState = {
   UNSPECIFIED: "UNSPECIFIED",
   STARTING: "STARTING",
@@ -43,30 +67,14 @@ export const PtySessionState = {
 } as const;
 export type PtySessionState = (typeof PtySessionState)[keyof typeof PtySessionState];
 
-export const WorkspaceDiffKind = {
-  UNSPECIFIED: "UNSPECIFIED",
-  ADDED: "ADDED",
-  DELETED: "DELETED",
-  MODIFIED: "MODIFIED",
+export const CopyFormat = {
+  SINGLE_FILE: "single_file",
+  TAR: "tar",
+  TAR_GZ: "tar_gz",
 } as const;
-export type WorkspaceDiffKind = (typeof WorkspaceDiffKind)[keyof typeof WorkspaceDiffKind];
+export type CopyFormat = (typeof CopyFormat)[keyof typeof CopyFormat];
 
-export const WorkspaceDriftPolicy = {
-  UNSPECIFIED: "UNSPECIFIED",
-  FAIL_ON_CONFLICT: "FAIL_ON_CONFLICT",
-  FAIL_ON_ANY_DRIFT: "FAIL_ON_ANY_DRIFT",
-  FORCE_OVERWRITE: "FORCE_OVERWRITE",
-} as const;
-export type WorkspaceDriftPolicy = (typeof WorkspaceDriftPolicy)[keyof typeof WorkspaceDriftPolicy];
-
-export const WorkspaceGitMergeMode = {
-  UNSPECIFIED: "UNSPECIFIED",
-  NONE: "NONE",
-  WORKING_TREE: "WORKING_TREE",
-  NEW_BRANCH: "NEW_BRANCH",
-} as const;
-export type WorkspaceGitMergeMode =
-  (typeof WorkspaceGitMergeMode)[keyof typeof WorkspaceGitMergeMode];
+export type CopyArchiveFormat = typeof CopyFormat.TAR | typeof CopyFormat.TAR_GZ;
 
 export interface HealthzResponse {
   status: string;
@@ -238,6 +246,53 @@ export interface RunCommandResult {
 
 export type RunResult = RunCommandResult;
 
+export interface RunStreamStdoutEvent {
+  type: "stdout";
+  data_b64: string;
+  data: string;
+}
+
+export interface RunStreamStderrEvent {
+  type: "stderr";
+  data_b64: string;
+  data: string;
+}
+
+export interface RunStreamExitEvent {
+  type: "exit";
+  exit_code: number;
+  signal: number;
+  status: CommandExitStatus;
+  timed_out: boolean;
+  cancelled: boolean;
+  error_message: string;
+  duration_ms: number;
+}
+
+export interface RunStreamErrorEvent {
+  type: "error";
+  code: string;
+  message: string;
+}
+
+export type RunStreamEvent =
+  | RunStreamStdoutEvent
+  | RunStreamStderrEvent
+  | RunStreamExitEvent
+  | RunStreamErrorEvent;
+
+export interface CopyToSandboxResult {
+  bytes_written: number;
+  files_transferred?: number;
+}
+
+export interface CopyFromSandboxResult {
+  data: Uint8Array;
+  format: CopyFormat;
+  mode: number;
+  total_bytes: number;
+}
+
 export interface RollbackResult {
   sandbox: SandboxInfo;
   epoch_id: number;
@@ -407,247 +462,4 @@ export interface RollbackDiskRequest {
 export interface DiskRollbackResult {
   disk: DiskInfo;
   clone_method: DiskCloneMethod;
-}
-
-export interface WorkspaceCommitInfo {
-  commit_id: string;
-  tree_id: string;
-  parents: string[];
-  message: string;
-  author: string;
-  created_at_unix_ms: number;
-  metadata: Record<string, string>;
-}
-
-export interface WorkspaceBranchInfo {
-  name: string;
-  head_commit_id: string;
-  tree_id: string;
-  message: string;
-  created_at_unix_ms: number;
-  metadata: Record<string, string>;
-}
-
-export interface WorkspaceDiffEntry {
-  path: string;
-  kind: WorkspaceDiffKind;
-  old_kind: string;
-  new_kind: string;
-  old_size: number;
-  new_size: number;
-}
-
-export interface WorkspaceDiffStats {
-  added: number;
-  deleted: number;
-  modified: number;
-  bytes_added: number;
-  bytes_deleted: number;
-}
-
-export interface WorkspaceDriftEntry {
-  path: string;
-  reason: string;
-}
-
-export interface SnapshotWorkspaceRequest {
-  host_path: string;
-  branch?: string;
-  message?: string;
-  author?: string;
-  git_repo?: boolean;
-}
-
-export interface WorkspaceSnapshotResult {
-  branch: string;
-  commit: WorkspaceCommitInfo | null;
-  file_count: number;
-  total_bytes: number;
-  new_blobs: number;
-  reused_blobs: number;
-  git_head_oid: string;
-  git_branch: string;
-  git_is_clean: boolean;
-}
-
-export interface ForkWorkspaceBranchRequest {
-  source_branch: string;
-  new_branch: string;
-}
-
-export interface DeleteWorkspaceBranchResult {
-  deleted: boolean;
-}
-
-export interface DiffWorkspaceRequest {
-  base_ref: string;
-  target_ref: string;
-  include_patch?: boolean;
-  context_lines?: number;
-}
-
-export interface WorkspaceDiffResult {
-  base_tree: string;
-  target_tree: string;
-  entries: WorkspaceDiffEntry[];
-  stats: WorkspaceDiffStats;
-  unified_patch: string;
-}
-
-export interface SyncWorkspaceToSandboxRequest {
-  sandbox_id: string;
-  branch: string;
-  guest_path?: string;
-  full_sync?: boolean;
-}
-
-export interface WorkspaceSyncToResult {
-  branch: string;
-  commit_id: string;
-  tree_id: string;
-  guest_path: string;
-  incremental: boolean;
-  written_entries: number;
-  deleted_entries: number;
-  unchanged_entries: number;
-  bytes_transferred: number;
-}
-
-export interface SyncWorkspaceFromSandboxRequest {
-  sandbox_id: string;
-  branch: string;
-  guest_path?: string;
-  message?: string;
-  author?: string;
-}
-
-export interface WorkspaceSyncFromResult {
-  branch: string;
-  commit: WorkspaceCommitInfo | null;
-  parent_commit_id: string;
-  file_count: number;
-  total_bytes: number;
-  new_blobs: number;
-  reused_blobs: number;
-  diff_from_parent: WorkspaceDiffStats | null;
-}
-
-export interface MergeBackWorkspaceRequest {
-  base_ref: string;
-  target_ref: string;
-  host_dir: string;
-  dry_run?: boolean;
-  drift_policy?: WorkspaceDriftPolicy;
-  git_mode?: WorkspaceGitMergeMode;
-  git_branch?: string;
-  git_base_rev?: string;
-  git_allow_dirty?: boolean;
-  commit_message?: string;
-  author_name?: string;
-  author_email?: string;
-}
-
-export interface WorkspaceMergeBackResult {
-  applied: boolean;
-  dry_run: boolean;
-  base_tree: string;
-  target_tree: string;
-  stats: WorkspaceDiffStats;
-  unified_patch: string;
-  conflicting_drift: WorkspaceDriftEntry[];
-  non_conflicting_drift: WorkspaceDriftEntry[];
-  git_branch: string;
-  git_commit_oid: string;
-}
-
-function compareCheckpointOrder(a: CheckpointInfo, b: CheckpointInfo): number {
-  if (a.created_at_unix_ms !== b.created_at_unix_ms) {
-    return a.created_at_unix_ms - b.created_at_unix_ms;
-  }
-  if (a.id < b.id) {
-    return -1;
-  }
-  if (a.id > b.id) {
-    return 1;
-  }
-  return 0;
-}
-
-export function buildCheckpointTree(checkpoints: readonly CheckpointInfo[]): CheckpointNode[] {
-  const byId = new Map<string, CheckpointInfo>();
-  for (const cp of checkpoints) {
-    byId.set(cp.id, cp);
-  }
-
-  const childrenMap = new Map<string, CheckpointInfo[]>();
-  const roots: CheckpointInfo[] = [];
-
-  for (const cp of checkpoints) {
-    if (
-      cp.parent_checkpoint_id &&
-      cp.parent_checkpoint_id !== cp.id &&
-      byId.has(cp.parent_checkpoint_id)
-    ) {
-      const siblings = childrenMap.get(cp.parent_checkpoint_id);
-      if (siblings) {
-        siblings.push(cp);
-      } else {
-        childrenMap.set(cp.parent_checkpoint_id, [cp]);
-      }
-    } else {
-      roots.push(cp);
-    }
-  }
-
-  roots.sort(compareCheckpointOrder);
-  for (const kids of childrenMap.values()) {
-    kids.sort(compareCheckpointOrder);
-  }
-
-  const visited = new Set<string>();
-
-  const build = (cp: CheckpointInfo): CheckpointNode => {
-    visited.add(cp.id);
-    const kids = childrenMap.get(cp.id) ?? [];
-    const builtChildren: CheckpointNode[] = [];
-    for (const kid of kids) {
-      if (!visited.has(kid.id)) {
-        builtChildren.push(build(kid));
-      }
-    }
-    return { checkpoint: cp, children: builtChildren };
-  };
-
-  const forest: CheckpointNode[] = [];
-  for (const root of roots) {
-    if (!visited.has(root.id)) {
-      forest.push(build(root));
-    }
-  }
-
-  // Fallback pass so disconnected parent cycles are preserved deterministically.
-  const remaining = checkpoints.filter((cp) => !visited.has(cp.id)).sort(compareCheckpointOrder);
-  for (const cp of remaining) {
-    if (!visited.has(cp.id)) {
-      forest.push(build(cp));
-    }
-  }
-
-  return forest;
-}
-
-export function decodeOutputBase64(b64: string): Uint8Array {
-  if (!b64) {
-    return new Uint8Array(0);
-  }
-  return Uint8Array.from(Buffer.from(b64, "base64"));
-}
-
-export function isRunSuccess(result: RunCommandResult): boolean {
-  return (
-    result.status === CommandExitStatus.EXITED &&
-    result.exit_code === 0 &&
-    !result.timed_out &&
-    !result.cancelled
-  );
 }
