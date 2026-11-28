@@ -6,6 +6,7 @@ import { afterEach, describe, it } from "node:test";
 import {
   type CheckpointInfo,
   CommandExitStatus,
+  CopyFormat,
   DiskCloneMethod,
   type DiskInfo,
   InvalidArgumentError,
@@ -17,6 +18,7 @@ import {
   PumiceClient,
   PumiceError,
   PumiceTimeoutError,
+  type RunStreamEvent,
   SandboxNotFoundError,
   SandboxState,
   type SandboxInfo,
@@ -56,6 +58,7 @@ class MockPumiceHttpServer {
   disks = new Map<string, DiskInfo>();
   branches = new Map<string, WorkspaceBranchInfo>();
   ptySessions = new Map<string, PtySessionInfo[]>();
+  files = new Map<string, { data: Buffer; format: CopyFormat; mode: number }>();
 
   failForkAfter: number | null = null;
   forkAttempts = 0;
@@ -63,6 +66,11 @@ class MockPumiceHttpServer {
   failRemoveWithoutForceIds = new Set<string>();
   responseDelayMs = 0;
   forceRawErrorResponse: { status: number; body: string } | null = null;
+  maxUploadBytes: number | null = null;
+  runStreamChunks: Array<Buffer | string> | null = null;
+  runStreamChunkDelayMs = 0;
+  streamAbortedCount = 0;
+  omitCopyMetadataHeaders = false;
 
   constructor() {
     this.server = createServer((req, res) => {
@@ -107,12 +115,22 @@ class MockPumiceHttpServer {
     this.sendJson(res, status, { error: { code, message } });
   }
 
-  private async readBody(req: IncomingMessage): Promise<Record<string, unknown> | null> {
+  private async readRawBody(req: IncomingMessage): Promise<Buffer> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) {
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
-    const raw = Buffer.concat(chunks).toString("utf8").trim();
+    return Buffer.concat(chunks);
+  }
+
+  private parseJsonBody(
+    rawBytes: Buffer,
+    contentType: string | undefined,
+  ): Record<string, unknown> | null {
+    if (contentType?.includes("application/octet-stream")) {
+      return null;
+    }
+    const raw = rawBytes.toString("utf8").trim();
     if (!raw) {
       return null;
     }
@@ -173,7 +191,8 @@ class MockPumiceHttpServer {
 
     const url = new URL(req.url ?? "/", this.baseUrl || "http://127.0.0.1");
     const method = req.method ?? "GET";
-    const body = await this.readBody(req);
+    const rawBody = await this.readRawBody(req);
+    const body = this.parseJsonBody(rawBody, req.headers["content-type"]);
 
     this.requests.push({
       method,
@@ -450,6 +469,113 @@ class MockPumiceHttpServer {
       if (action === "pty-sessions" && method === "GET") {
         const sessions = this.ptySessions.get(sbId) ?? [];
         this.sendJson(res, 200, { sessions });
+        return;
+      }
+    }
+
+    const runStreamMatch = path.match(/^\/v1\/sandboxes\/([^/]+)\/run\/stream$/);
+    if (runStreamMatch && method === "POST") {
+      const sbId = decodeURIComponent(runStreamMatch[1] ?? "");
+      const sb = this.sandboxes.get(sbId);
+      if (!sb) {
+        this.sendError(res, 404, "NOT_FOUND", `sandbox ${sbId} not found`);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/x-ndjson" });
+      let clientClosed = false;
+      res.once("close", () => {
+        if (!res.writableEnded) {
+          clientClosed = true;
+          this.streamAbortedCount += 1;
+        }
+      });
+
+      const argv = (body?.argv as string[] | undefined) ?? [];
+      const chunks: Array<Buffer | string> = this.runStreamChunks ?? [
+        `${JSON.stringify({
+          type: "stdout",
+          data_b64: Buffer.from(`ran:${argv.join(" ")}`, "utf8").toString("base64"),
+          data: `ran:${argv.join(" ")}`,
+        })}\n`,
+        `${JSON.stringify({
+          type: "exit",
+          exit_code: 0,
+          signal: 0,
+          status: CommandExitStatus.EXITED,
+          timed_out: false,
+          cancelled: false,
+          error_message: "",
+          duration_ms: 3,
+        })}\n`,
+      ];
+
+      for (const chunk of chunks) {
+        if (clientClosed || res.destroyed) {
+          return;
+        }
+        res.write(chunk);
+        if (this.runStreamChunkDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, this.runStreamChunkDelayMs));
+        }
+      }
+      if (!clientClosed && !res.destroyed) {
+        res.end();
+      }
+      return;
+    }
+
+    const filesMatch = path.match(/^\/v1\/sandboxes\/([^/]+)\/files$/);
+    if (filesMatch) {
+      const sbId = decodeURIComponent(filesMatch[1] ?? "");
+      const sb = this.sandboxes.get(sbId);
+      if (!sb) {
+        this.sendError(res, 404, "NOT_FOUND", `sandbox ${sbId} not found`);
+        return;
+      }
+      const guestPath = url.searchParams.get("path") ?? "";
+      const key = `${sbId}:${guestPath}`;
+
+      if (method === "PUT") {
+        if (this.maxUploadBytes !== null && rawBody.byteLength > this.maxUploadBytes) {
+          this.sendError(
+            res,
+            413,
+            "invalid_argument",
+            `upload ${rawBody.byteLength} bytes exceeds limit ${this.maxUploadBytes}`,
+          );
+          return;
+        }
+        const fmt = (url.searchParams.get("format") ?? CopyFormat.SINGLE_FILE) as CopyFormat;
+        const rawMode = url.searchParams.get("mode");
+        const mode = rawMode !== null ? Number.parseInt(rawMode, 10) : 0o644;
+        this.files.set(key, { data: rawBody, format: fmt, mode });
+        this.sendJson(res, 200, { bytes_written: rawBody.byteLength });
+        return;
+      }
+
+      if (method === "GET") {
+        const stored = this.files.get(key);
+        if (!stored) {
+          this.sendError(res, 404, "NOT_FOUND", `guest path ${guestPath} not found`);
+          return;
+        }
+        const contentType =
+          stored.format === CopyFormat.TAR_GZ
+            ? "application/gzip"
+            : stored.format === CopyFormat.TAR
+              ? "application/x-tar"
+              : "application/octet-stream";
+        const headers: Record<string, string | number> = {
+          "Content-Type": contentType,
+          "Content-Length": stored.data.byteLength,
+        };
+        if (!this.omitCopyMetadataHeaders) {
+          headers["X-Pumice-Copy-Format"] = stored.format;
+          headers["X-Pumice-File-Mode"] = String(stored.mode);
+          headers["X-Pumice-Total-Bytes"] = String(stored.data.byteLength);
+        }
+        res.writeHead(200, headers);
+        res.end(stored.data);
         return;
       }
     }
@@ -1601,5 +1727,391 @@ describe("@pumice/sdk PumiceClient", () => {
     // Cleanup checkpoints created during test.
     await client.removeCheckpoint(cpB.checkpoint.id, { force: true });
     await client.removeCheckpoint(cpA.checkpoint.id, { force: true });
+  });
+
+  it("streams NDJSON across arbitrary chunk boundaries, handles early break cancellation, and yields mid-stream errors", async () => {
+    const srv = await startServer();
+    const client = new PumiceClient({ baseUrl: srv.baseUrl });
+    await using sb = await client.createSandbox({
+      name: "stream-vm",
+      network: { enabled: true, allowed_hosts: ["api.openai.com:443"] },
+      secret_placeholders: [
+        {
+          name: "OPENAI_API_KEY",
+          allowed_hosts: ["api.openai.com"],
+          host_env_var: "HOST_OPENAI_KEY",
+        },
+      ],
+    });
+
+    // 1. Chunked partial-line NDJSON + split multi-byte UTF-8 + trailing line without newline.
+    const emojiText = "hello 🚀 stream";
+    const line1 = JSON.stringify({
+      type: "stdout",
+      data_b64: Buffer.from(emojiText, "utf8").toString("base64"),
+      data: emojiText,
+    });
+    const line2 = JSON.stringify({
+      type: "stderr",
+      data_b64: Buffer.from("warn!\n", "utf8").toString("base64"),
+      data: "warn!\n",
+    });
+    const line3 = JSON.stringify({
+      type: "exit",
+      exit_code: 0,
+      signal: 0,
+      status: CommandExitStatus.EXITED,
+      timed_out: false,
+      cancelled: false,
+      error_message: "",
+      duration_ms: 17,
+    });
+    const fullBytes = Buffer.from(`${line1}\n\n${line2}\n${line3}`, "utf8");
+    const emojiSplitIdx = fullBytes.indexOf(Buffer.from("🚀", "utf8")) + 2;
+    srv.runStreamChunks = [
+      fullBytes.subarray(0, 12),
+      fullBytes.subarray(12, emojiSplitIdx),
+      fullBytes.subarray(emojiSplitIdx, fullBytes.length - 10),
+      fullBytes.subarray(fullBytes.length - 10),
+    ];
+
+    const events: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream(["/bin/sh", "-c", "echo hi"])) {
+      events.push(ev);
+    }
+    assert.deepEqual(events, [
+      {
+        type: "stdout",
+        data_b64: Buffer.from(emojiText, "utf8").toString("base64"),
+        data: emojiText,
+      },
+      {
+        type: "stderr",
+        data_b64: Buffer.from("warn!\n", "utf8").toString("base64"),
+        data: "warn!\n",
+      },
+      {
+        type: "exit",
+        exit_code: 0,
+        signal: 0,
+        status: CommandExitStatus.EXITED,
+        timed_out: false,
+        cancelled: false,
+        error_message: "",
+        duration_ms: 17,
+      },
+    ]);
+
+    // 2. Mid-stream error event is yielded cleanly.
+    srv.runStreamChunks = [
+      `${JSON.stringify({ type: "stdout", data_b64: "b2s=", data: "ok" })}\n`,
+      `${JSON.stringify({ type: "error", code: "INTERNAL", message: "virtio console died" })}\n`,
+    ];
+    const errEvents: RunStreamEvent[] = [];
+    for await (const ev of client.runCommandStream(sb.id, { argv: ["/bin/true"] })) {
+      errEvents.push(ev);
+    }
+    assert.deepEqual(errEvents, [
+      { type: "stdout", data_b64: "b2s=", data: "ok" },
+      { type: "error", code: "INTERNAL", message: "virtio console died" },
+    ]);
+    srv.runStreamChunks = null;
+
+    // 3. Early break cancels ReadableStream reader in finally (verified via spy).
+    let readerCancelled = false;
+    const spyClient = new PumiceClient({
+      baseUrl: srv.baseUrl,
+      fetch: async () => {
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({ type: "stdout", data_b64: "MQ==", data: "1" })}\n`,
+              ),
+            );
+            controller.enqueue(
+              encoder.encode(
+                `${JSON.stringify({ type: "stdout", data_b64: "Mg==", data: "2" })}\n`,
+              ),
+            );
+          },
+          cancel() {
+            readerCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson" },
+        });
+      },
+    });
+    const seen: RunStreamEvent[] = [];
+    for await (const ev of spyClient.runCommandStream(sb.id, { argv: ["/bin/echo"] })) {
+      seen.push(ev);
+      break;
+    }
+    assert.equal(seen.length, 1);
+    assert.equal(readerCancelled, true);
+
+    // 4. AbortController & timeout during stream map to CANCELLED / PumiceTimeoutError even on non-abort-aware stream.
+    let slowStreamCancelled = false;
+    const hangingClient = new PumiceClient({
+      baseUrl: srv.baseUrl,
+      fetch: async () => {
+        const stream = new ReadableStream<Uint8Array>({
+          cancel() {
+            slowStreamCancelled = true;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/x-ndjson" },
+        });
+      },
+    });
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("stop stream")), 15);
+    await assert.rejects(
+      async () => {
+        for await (const _ev of hangingClient.runCommandStream(
+          sb.id,
+          { argv: ["/bin/sleep", "10"] },
+          { signal: ac.signal },
+        )) {
+          // unreachable
+        }
+      },
+      (err: unknown) => err instanceof PumiceError && err.code === "CANCELLED",
+    );
+    assert.equal(slowStreamCancelled, true);
+
+    await assert.rejects(
+      async () => {
+        for await (const _ev of hangingClient.runCommandStream(
+          sb.id,
+          { argv: ["/bin/sleep", "10"] },
+          { timeoutMs: 20 },
+        )) {
+          // unreachable
+        }
+      },
+      (err: unknown) => err instanceof PumiceTimeoutError && err.code === "DEADLINE_EXCEEDED",
+    );
+
+    // 5. Zero-trust secret validation, invalid args, malformed NDJSON, and 404 handling.
+    await assert.rejects(async () => {
+      for await (const _ev of sb.runStream(["/bin/echo"], {
+        env: { OPENAI_API_KEY: "sk-leak" },
+      })) {
+        // unreachable
+      }
+    }, InvalidArgumentError);
+
+    await assert.rejects(async () => {
+      for await (const _ev of client.runCommandStream(sb.id, { argv: [] })) {
+        // unreachable
+      }
+    }, InvalidArgumentError);
+
+    srv.runStreamChunks = [`{"type":"unknown_event"}\n`];
+    await assert.rejects(
+      async () => {
+        for await (const _ev of client.runCommandStream(sb.id, { argv: ["/bin/true"] })) {
+          // unreachable
+        }
+      },
+      (err: unknown) => err instanceof PumiceError && err.code === "INTERNAL",
+    );
+
+    srv.runStreamChunks = [`{not-json\n`];
+    await assert.rejects(
+      async () => {
+        for await (const _ev of client.runCommandStream(sb.id, { argv: ["/bin/true"] })) {
+          // unreachable
+        }
+      },
+      (err: unknown) => err instanceof PumiceError && err.code === "INTERNAL",
+    );
+    srv.runStreamChunks = null;
+
+    await assert.rejects(
+      async () => {
+        for await (const _ev of client.runCommandStream("missing-sb", { argv: ["/bin/echo"] })) {
+          // unreachable
+        }
+      },
+      (err: unknown) => err instanceof SandboxNotFoundError && err.httpStatus === 404,
+    );
+  });
+
+  it("supports file and tar_gz archive copy roundtrips, metadata headers, validation, and 404/413 errors", async () => {
+    const srv = await startServer();
+    const client = new PumiceClient({ baseUrl: srv.baseUrl });
+    await using sb = await client.createSandbox({ name: "copy-vm" });
+
+    // 1. Binary & string single-file roundtrip with explicit mode.
+    const binaryPayload = new Uint8Array([0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, 0x42]);
+    const putBin = await sb.copyInBytes(binaryPayload, "/tmp/data.bin", { mode: 0o750 });
+    assert.equal(putBin.bytes_written, binaryPayload.byteLength);
+    const putReq = srv.requests.at(-1);
+    assert.equal(putReq?.query.get("path"), "/tmp/data.bin");
+    assert.equal(putReq?.query.get("format"), CopyFormat.SINGLE_FILE);
+    assert.equal(putReq?.query.get("mode"), String(0o750));
+
+    const gotBin = await sb.copyOutBytes("/tmp/data.bin");
+    assert.deepEqual(gotBin, binaryPayload);
+
+    const putText = await client.copyToSandbox(sb.id, "/tmp/hello.txt", "hello pumice\n");
+    assert.equal(putText.bytes_written, 13);
+    const metaOut = await client.copyFromSandbox(sb.id, "/tmp/hello.txt");
+    assert.equal(metaOut.format, CopyFormat.SINGLE_FILE);
+    assert.equal(metaOut.mode, 0o644);
+    assert.equal(metaOut.total_bytes, 13);
+    assert.equal(new TextDecoder().decode(metaOut.data), "hello pumice\n");
+
+    // 2. tar_gz and tar archive roundtrip + Content-Type fallback when X-Pumice-* headers are omitted.
+    const fakeTarGz = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xaa, 0xbb, 0xcc]);
+    const putArchive = await sb.copyInArchive(fakeTarGz, "/workspace");
+    assert.equal(putArchive.bytes_written, fakeTarGz.byteLength);
+    assert.equal(srv.requests.at(-1)?.query.get("format"), CopyFormat.TAR_GZ);
+
+    const outArchive = await sb.copyOutArchive("/workspace");
+    assert.deepEqual(outArchive, fakeTarGz);
+
+    srv.omitCopyMetadataHeaders = true;
+    const fallbackMeta = await client.copyFromSandbox(sb.id, "/workspace");
+    assert.equal(fallbackMeta.format, CopyFormat.TAR_GZ);
+    assert.equal(fallbackMeta.mode, 0);
+    assert.equal(fallbackMeta.total_bytes, fakeTarGz.byteLength);
+    srv.omitCopyMetadataHeaders = false;
+
+    const fakeTar = new Uint8Array([0x75, 0x73, 0x74, 0x61, 0x72]);
+    await sb.copyInArchive(fakeTar, "/tmp/dir", CopyFormat.TAR);
+    assert.deepEqual(await sb.copyOutArchive("/tmp/dir", CopyFormat.TAR), fakeTar);
+
+    // 3. Client-side validation rejects invalid paths, formats, and modes before HTTP.
+    const reqsBefore = srv.requests.length;
+    await assert.rejects(() => sb.copyInBytes("x", ""), InvalidArgumentError);
+    await assert.rejects(() => sb.copyInBytes("x", "relative/path"), InvalidArgumentError);
+    await assert.rejects(() => sb.copyInBytes("x", "/tmp/../etc/passwd"), InvalidArgumentError);
+    await assert.rejects(() => sb.copyInBytes("x", "/tmp/\0bad"), InvalidArgumentError);
+    await assert.rejects(() => sb.copyInBytes("x", "/tmp/x", { mode: -1 }), InvalidArgumentError);
+    await assert.rejects(
+      () => sb.copyInBytes("x", "/tmp/x", { mode: 0x1_0000_0000 }),
+      InvalidArgumentError,
+    );
+    await assert.rejects(
+      () => sb.copyInArchive(fakeTar, "/tmp", CopyFormat.SINGLE_FILE as unknown as "tar"),
+      InvalidArgumentError,
+    );
+    assert.equal(srv.requests.length, reqsBefore);
+
+    // 4. 404 and 413 error handling.
+    await assert.rejects(
+      () => client.copyFromSandbox(sb.id, "/tmp/does-not-exist"),
+      (err: unknown) => err instanceof SandboxNotFoundError && err.httpStatus === 404,
+    );
+    await assert.rejects(
+      () => client.copyToSandbox("missing-sb", "/tmp/a", "hi"),
+      (err: unknown) => err instanceof SandboxNotFoundError && err.httpStatus === 404,
+    );
+
+    srv.maxUploadBytes = 4;
+    await assert.rejects(
+      () => sb.copyInBytes("12345", "/tmp/too-big"),
+      (err: unknown) => err instanceof InvalidArgumentError && err.httpStatus === 413,
+    );
+    srv.maxUploadBytes = null;
+
+    srv.forceRawErrorResponse = { status: 413, body: "Payload Too Large" };
+    await assert.rejects(
+      () => sb.copyInBytes("12345", "/tmp/too-big-raw"),
+      (err: unknown) =>
+        err instanceof PumiceError && err.code === "PAYLOAD_TOO_LARGE" && err.httpStatus === 413,
+    );
+    srv.forceRawErrorResponse = null;
+
+    // 5. Empty files, Uint8Array subarrays, mode=0, and header parsing edge cases (octal/invalid).
+    const emptyPut = await sb.copyInBytes("", "/tmp/empty.txt", { mode: 0 });
+    assert.equal(emptyPut.bytes_written, 0);
+    const emptyMeta = await client.copyFromSandbox(sb.id, "/tmp/empty.txt");
+    assert.deepEqual(emptyMeta.data, new Uint8Array(0));
+    assert.equal(emptyMeta.mode, 0);
+    assert.equal(emptyMeta.total_bytes, 0);
+
+    const backing = new Uint8Array([9, 10, 20, 30, 99]);
+    const slice = backing.subarray(1, 4);
+    const slicePut = await sb.copyInBytes(slice, "/tmp/slice.bin");
+    assert.equal(slicePut.bytes_written, 3);
+    assert.deepEqual(await sb.copyOutBytes("/tmp/slice.bin"), new Uint8Array([10, 20, 30]));
+  });
+
+  it("handles data_b64-only NDJSON events, derived exit flags, real-TCP early break, and header parsing edge cases", async () => {
+    const srv = await startServer();
+    const client = new PumiceClient({ baseUrl: srv.baseUrl });
+    await using sb = await client.createSandbox({ name: "edge-vm" });
+
+    // 1. data_b64-only stdout/stderr & exit without explicit timed_out/cancelled fields.
+    srv.runStreamChunks = [
+      `${JSON.stringify({ type: "stdout", data_b64: Buffer.from("b64-only", "utf8").toString("base64") })}\n`,
+      `${JSON.stringify({ type: "exit", exit_code: -1, signal: 9, status: CommandExitStatus.TIMED_OUT, duration_ms: 50 })}\n`,
+    ];
+    const events: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream(["/bin/true"])) {
+      events.push(ev);
+    }
+    assert.deepEqual(events, [
+      {
+        type: "stdout",
+        data_b64: Buffer.from("b64-only", "utf8").toString("base64"),
+        data: "b64-only",
+      },
+      {
+        type: "exit",
+        exit_code: -1,
+        signal: 9,
+        status: CommandExitStatus.TIMED_OUT,
+        timed_out: true,
+        cancelled: false,
+        error_message: "",
+        duration_ms: 50,
+      },
+    ]);
+
+    // 2. Real TCP HTTP stream early break via sb.runStream aborts server stream cleanly.
+    srv.runStreamChunks = [
+      `${JSON.stringify({ type: "stdout", data_b64: "MQ==" })}\n`,
+      `${JSON.stringify({ type: "stdout", data_b64: "Mg==" })}\n`,
+      `${JSON.stringify({ type: "stdout", data_b64: "Mw==" })}\n`,
+    ];
+    srv.runStreamChunkDelayMs = 40;
+    const partial: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream(["/bin/sh", "-c", "seq 1 3"])) {
+      partial.push(ev);
+      break;
+    }
+    assert.equal(partial.length, 1);
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(srv.streamAbortedCount >= 1);
+    srv.runStreamChunks = null;
+    srv.runStreamChunkDelayMs = 0;
+
+    // 3. Octal & malformed mode/total-bytes headers via custom fetch.
+    const headerClient = new PumiceClient({
+      baseUrl: srv.baseUrl,
+      fetch: async () =>
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 200,
+          headers: {
+            "X-Pumice-Copy-Format": "single_file",
+            "X-Pumice-File-Mode": "0644",
+            "X-Pumice-Total-Bytes": "123abc",
+          },
+        }),
+    });
+    const parsed = await headerClient.copyFromSandbox(sb.id, "/tmp/x");
+    assert.equal(parsed.mode, 0o644);
+    assert.equal(parsed.total_bytes, 3);
   });
 });

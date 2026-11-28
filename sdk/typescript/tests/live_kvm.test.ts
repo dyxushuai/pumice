@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { ProxyUpstreamTlsMode, PumiceClient, SandboxState, isRunSuccess } from "../src/index.js";
+import {
+  CommandExitStatus,
+  ProxyUpstreamTlsMode,
+  PumiceClient,
+  type RunStreamEvent,
+  SandboxState,
+  isRunSuccess,
+} from "../src/index.js";
 
 const liveHttpUrl = process.env.PUMICE_LIVE_HTTP_URL?.trim() ?? "";
 const liveCheckpoint = process.env.PUMICE_LIVE_CHECKPOINT?.trim() ?? "";
@@ -13,7 +20,7 @@ const skipReason =
     : false;
 
 describe("live KVM HTTP SDK", () => {
-  it("runs fork, exec, rollback, hot-reload, disk CRUD, and RolloutPool against live pumiced HTTP API", {
+  it("runs fork, exec, stream, file copy, rollback, hot-reload, disk CRUD, and RolloutPool against live pumiced HTTP API", {
     skip: skipReason,
   }, async () => {
     const client = new PumiceClient({
@@ -53,6 +60,35 @@ describe("live KVM HTTP SDK", () => {
     ]);
     assert.equal(isRunSuccess(writeRes), true, writeRes.stderr);
     assert.equal(writeRes.stdout.trim(), "dirty");
+
+    const streamEvents: RunStreamEvent[] = [];
+    for await (const ev of sb.runStream([
+      "/bin/sh",
+      "-c",
+      "echo live-stream-out && echo live-stream-err >&2",
+    ])) {
+      streamEvents.push(ev);
+    }
+    const streamStdout = streamEvents
+      .filter((ev) => ev.type === "stdout")
+      .map((ev) => ev.data)
+      .join("");
+    const streamStderr = streamEvents
+      .filter((ev) => ev.type === "stderr")
+      .map((ev) => ev.data)
+      .join("");
+    const exitEv = streamEvents.find((ev) => ev.type === "exit");
+    assert.match(streamStdout, /live-stream-out/);
+    assert.match(streamStderr, /live-stream-err/);
+    assert.equal(exitEv?.type, "exit");
+    assert.equal(exitEv?.status, CommandExitStatus.EXITED);
+    assert.equal(exitEv?.exit_code, 0);
+
+    const payload = new Uint8Array([0x00, 0x41, 0x42, 0x7f, 0xff, 0x10]);
+    const copyInRes = await sb.copyInBytes(payload, "/tmp/ts-live-copy.bin", { mode: 0o640 });
+    assert.equal(copyInRes.bytes_written, payload.byteLength);
+    const copyOutRes = await sb.copyOutBytes("/tmp/ts-live-copy.bin");
+    assert.deepEqual(copyOutRes, payload);
 
     const netUpdated = await sb.updateNetwork({
       enabled: true,

@@ -1,11 +1,9 @@
 export {
   type ClosePtySessionOptions,
-  type FetchLike,
+  type CopyFromSandboxOptions,
+  type CopyToSandboxOptions,
   PumiceClient,
   type PumiceClientOptions,
-  type RequestOptions,
-  RolloutPool,
-  SandboxHandle,
 } from "./client.js";
 export {
   InvalidArgumentError,
@@ -20,6 +18,9 @@ export {
   defaultCodeForHttpStatus,
   parseHttpError,
 } from "./errors.js";
+export type { FetchLike, RequestOptions } from "./http.js";
+export { RolloutPool } from "./pool.js";
+export { SandboxHandle } from "./sandbox.js";
 export {
   buildCheckpointTree,
   type Capabilities,
@@ -30,6 +31,10 @@ export {
   type ClosePtySessionResult,
   type CommandExit,
   CommandExitStatus,
+  type CopyArchiveFormat,
+  CopyFormat,
+  type CopyFromSandboxResult,
+  type CopyToSandboxResult,
   type CreateCheckpointRequest,
   type CreateCheckpointResult,
   type CreateDiskRequest,
@@ -69,6 +74,11 @@ export {
   type RunCommandRequest,
   type RunCommandResult,
   type RunResult,
+  type RunStreamErrorEvent,
+  type RunStreamEvent,
+  type RunStreamExitEvent,
+  type RunStreamStderrEvent,
+  type RunStreamStdoutEvent,
   type SandboxDiskInfo,
   type SandboxInfo,
   type SandboxNetworkInfo,
@@ -97,11 +107,16 @@ export {
 } from "./types.js";
 export {
   RESERVED_PROXY_ENV_NAMES,
+  assertNonEmptyGuestPath,
   assertNonEmptyIdentifier,
   resolveNetworkConfig,
   resolveNonEmptyHostPath,
+  validateCopyArchiveFormat,
+  validateCopyFormat,
   validateEnvAgainstSecrets,
+  validateFileMode,
   validateNetworkConfig,
+  validateNonNegativeInteger,
   validatePersistentDiskConfig,
   validateSandboxEnv,
   validateSecretPlaceholder,

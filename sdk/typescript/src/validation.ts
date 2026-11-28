@@ -1,6 +1,8 @@
 import { resolve } from "node:path";
 import { InvalidArgumentError } from "./errors.js";
 import {
+  type CopyArchiveFormat,
+  CopyFormat,
   type NetworkConfig,
   type PersistentDiskConfig,
   ProxyUpstreamTlsMode,
@@ -375,4 +377,48 @@ export function validatePersistentDiskConfig(disk: PersistentDiskConfig): Persis
     ...(disk.mount_path !== undefined ? { mount_path: disk.mount_path } : {}),
     ...(disk.read_only !== undefined ? { read_only: disk.read_only } : {}),
   };
+}
+
+export function validateNonNegativeInteger(value: number, fieldName: string): number {
+  if (!Number.isInteger(value) || value < 0) {
+    failValidation(`${fieldName} must be a non-negative integer, got ${value}`);
+  }
+  return value;
+}
+
+export function assertNonEmptyGuestPath(value: unknown, fieldName = "guest_path"): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    failValidation(`${fieldName} must not be empty`);
+  }
+  if (value.includes("\0")) {
+    failValidation(`${fieldName} must not contain NUL bytes`);
+  }
+  if (!value.startsWith("/")) {
+    failValidation(`${fieldName} must be an absolute path: ${value}`);
+  }
+  if (value.split("/").includes("..")) {
+    failValidation(`${fieldName} must not contain '..': ${value}`);
+  }
+  return value;
+}
+
+export function validateCopyFormat(value: unknown): CopyFormat {
+  if (value !== CopyFormat.SINGLE_FILE && value !== CopyFormat.TAR && value !== CopyFormat.TAR_GZ) {
+    failValidation(`format must be one of single_file, tar, tar_gz; got ${String(value)}`);
+  }
+  return value;
+}
+
+export function validateCopyArchiveFormat(value: unknown): CopyArchiveFormat {
+  if (value !== CopyFormat.TAR && value !== CopyFormat.TAR_GZ) {
+    failValidation(`archive format must be tar or tar_gz; got ${String(value)}`);
+  }
+  return value;
+}
+
+export function validateFileMode(mode: unknown): number {
+  if (typeof mode !== "number" || !Number.isInteger(mode) || mode < 0 || mode > 0xffff_ffff) {
+    failValidation(`mode must be a uint32 integer (0..4294967295), got ${String(mode)}`);
+  }
+  return mode;
 }
