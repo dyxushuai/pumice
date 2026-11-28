@@ -6,10 +6,11 @@ use std::io::{self, Write};
 
 use anyhow::Result;
 use pumice_proto::v1::{
-    CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus, CopyFormat,
-    CopyToSandboxResponse, CreateCheckpointResponse, CreateSandboxResponse, ForkSandboxResponse,
-    GetCapabilitiesResponse, RollbackSandboxResponse, SandboxInfo, SandboxNetworkInfo,
-    SandboxState, SandboxWorkspaceInfo,
+    CapabilityFlags, CheckpointInfo, CloneDiskResponse, CommandExit, CommandExitStatus, CopyFormat,
+    CopyToSandboxResponse, CreateCheckpointResponse, CreateDiskResponse, CreateSandboxResponse,
+    DiskCloneMethod, DiskInfo, ForkSandboxResponse, GetCapabilitiesResponse, ProxyUpstreamTlsMode,
+    RollbackDiskResponse, RollbackSandboxResponse, SandboxDiskInfo, SandboxInfo,
+    SandboxNetworkInfo, SandboxState, SandboxWorkspaceInfo, SnapshotDiskResponse,
 };
 use serde::Serialize;
 
@@ -73,6 +74,48 @@ pub fn copy_format_name(format: CopyFormat) -> &'static str {
     }
 }
 
+/// Human-readable string representation of `ProxyUpstreamTlsMode`.
+#[must_use]
+pub fn upstream_tls_mode_name(mode: i32) -> &'static str {
+    match ProxyUpstreamTlsMode::try_from(mode).unwrap_or(ProxyUpstreamTlsMode::Unspecified) {
+        ProxyUpstreamTlsMode::Unspecified => "UNSPECIFIED",
+        ProxyUpstreamTlsMode::AllAllowlisted => "ALL_ALLOWLISTED",
+        ProxyUpstreamTlsMode::MatchedHosts => "MATCHED_HOSTS",
+    }
+}
+
+/// Human-readable string representation of `DiskCloneMethod`.
+#[must_use]
+pub fn disk_clone_method_name(method: i32) -> &'static str {
+    match DiskCloneMethod::try_from(method).unwrap_or(DiskCloneMethod::Unspecified) {
+        DiskCloneMethod::Unspecified => "UNSPECIFIED",
+        DiskCloneMethod::Reflink => "REFLINK",
+        DiskCloneMethod::SparseCopy => "SPARSE_COPY",
+    }
+}
+
+/// Format a byte count into a compact human-readable unit (`B`, `KiB`, `MiB`, `GiB`).
+#[must_use]
+pub fn format_byte_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    const GIB: u64 = 1024 * MIB;
+
+    if bytes == 0 {
+        return "0 B".to_string();
+    }
+    for (unit, name) in [(GIB, "GiB"), (MIB, "MiB"), (KIB, "KiB")] {
+        if bytes >= unit {
+            if bytes.is_multiple_of(unit) {
+                return format!("{} {name}", bytes / unit);
+            }
+            let tenths = (bytes.saturating_mul(10) + unit / 2) / unit;
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+    }
+    format!("{bytes} B")
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct SandboxNetworkView {
     pub enabled: bool,
@@ -81,6 +124,12 @@ pub struct SandboxNetworkView {
     pub secret_names: Vec<String>,
     pub secret_placeholders: BTreeMap<String, String>,
     pub deny_connect: bool,
+    pub upstream_tls_mode: &'static str,
+    pub mitm_enabled: bool,
+    pub mitm_hosts: Vec<String>,
+    pub mitm_ca_guest_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub mitm_ca_cert_pem: String,
 }
 
 impl From<&SandboxNetworkInfo> for SandboxNetworkView {
@@ -96,6 +145,30 @@ impl From<&SandboxNetworkInfo> for SandboxNetworkView {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
             deny_connect: n.deny_connect,
+            upstream_tls_mode: upstream_tls_mode_name(n.upstream_tls_mode),
+            mitm_enabled: n.mitm_enabled,
+            mitm_hosts: n.mitm_hosts.clone(),
+            mitm_ca_guest_path: n.mitm_ca_guest_path.clone(),
+            mitm_ca_cert_pem: n.mitm_ca_cert_pem.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxDiskView {
+    pub disk_id: String,
+    pub mount_path: String,
+    pub read_only: bool,
+    pub device_path: String,
+}
+
+impl From<&SandboxDiskInfo> for SandboxDiskView {
+    fn from(d: &SandboxDiskInfo) -> Self {
+        Self {
+            disk_id: d.disk_id.clone(),
+            mount_path: d.mount_path.clone(),
+            read_only: d.read_only,
+            device_path: d.device_path.clone(),
         }
     }
 }
@@ -143,6 +216,8 @@ pub struct SandboxView {
     pub network: Option<SandboxNetworkView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<SandboxWorkspaceView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<SandboxDiskView>,
 }
 
 impl From<&SandboxInfo> for SandboxView {
@@ -168,6 +243,7 @@ impl From<&SandboxInfo> for SandboxView {
             last_rollback_us: info.last_rollback_us,
             network: info.network.as_ref().map(SandboxNetworkView::from),
             workspace: info.workspace.as_ref().map(SandboxWorkspaceView::from),
+            disk: info.disk.as_ref().map(SandboxDiskView::from),
         }
     }
 }
@@ -468,8 +544,8 @@ pub fn print_sandbox_table(sandboxes: &[SandboxInfo]) {
         return;
     }
     println!(
-        "{:<18} {:<16} {:<13} {:<18} {:<6} {:<8} {:<6}",
-        "ID", "NAME", "STATE", "PARENT_CKPT", "EPOCH", "MEM_MIB", "VCPUS"
+        "{:<18} {:<16} {:<13} {:<18} {:<6} {:<8} {:<6} {:<16} {:<18}",
+        "ID", "NAME", "STATE", "PARENT_CKPT", "EPOCH", "MEM_MIB", "VCPUS", "DISK", "NETWORK"
     );
     for sb in sandboxes {
         let name = if sb.name.is_empty() { "-" } else { &sb.name };
@@ -478,16 +554,82 @@ pub fn print_sandbox_table(sandboxes: &[SandboxInfo]) {
         } else {
             &sb.parent_checkpoint_id
         };
+        let disk = match sb.disk.as_ref() {
+            Some(d) => {
+                let suffix = if d.read_only { ":ro" } else { "" };
+                if d.mount_path.is_empty() {
+                    format!("{}{suffix}", d.disk_id)
+                } else {
+                    format!("{}:{}{suffix}", d.disk_id, d.mount_path)
+                }
+            }
+            None => "-".to_string(),
+        };
+        let network = match sb.network.as_ref() {
+            Some(n) if n.enabled => {
+                let mut parts = vec!["on"];
+                match ProxyUpstreamTlsMode::try_from(n.upstream_tls_mode)
+                    .unwrap_or(ProxyUpstreamTlsMode::Unspecified)
+                {
+                    ProxyUpstreamTlsMode::AllAllowlisted => parts.push("tls=all"),
+                    ProxyUpstreamTlsMode::MatchedHosts => parts.push("tls=matched"),
+                    ProxyUpstreamTlsMode::Unspecified => {}
+                }
+                if n.mitm_enabled {
+                    parts.push("mitm");
+                }
+                parts.join(",")
+            }
+            _ => "-".to_string(),
+        };
         println!(
-            "{:<18} {:<16} {:<13} {:<18} {:<6} {:<8} {:<6}",
+            "{:<18} {:<16} {:<13} {:<18} {:<6} {:<8} {:<6} {:<16} {:<18}",
             sb.id,
             name,
             sandbox_state_name(sb.state),
             parent,
             sb.epoch_id,
             sb.mem_size_mib,
-            sb.vcpu_count
+            sb.vcpu_count,
+            disk,
+            network
         );
+    }
+}
+
+/// Print concise attachment lines (network/TLS/MITM, workspace, disk) for `create` and `fork`.
+pub fn print_sandbox_attachments(sb: &SandboxInfo) {
+    if let Some(ref net) = sb.network
+        && net.enabled
+    {
+        println!(
+            "Network:       {} (upstream_tls={}, mitm={})",
+            net.proxy_url,
+            upstream_tls_mode_name(net.upstream_tls_mode),
+            if net.mitm_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+        if !net.mitm_hosts.is_empty() {
+            println!("MITM Hosts:    {}", net.mitm_hosts.join(", "));
+        }
+        if !net.mitm_ca_guest_path.is_empty() {
+            println!("MITM CA Path:  {}", net.mitm_ca_guest_path);
+        }
+    }
+    if let Some(ref ws) = sb.workspace {
+        println!("Workspace:     {} -> {}", ws.branch, ws.mount_path);
+    }
+    if let Some(ref disk) = sb.disk {
+        let mode = if disk.read_only { "ro" } else { "rw" };
+        let mount = if disk.mount_path.is_empty() {
+            "-"
+        } else {
+            &disk.mount_path
+        };
+        println!("Disk:          {} -> {} ({mode})", disk.disk_id, mount);
     }
 }
 
@@ -530,9 +672,43 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
         if !net.secret_names.is_empty() {
             println!("Secrets:       {}", net.secret_names.join(", "));
         }
+        println!(
+            "Upstream TLS:  {}",
+            upstream_tls_mode_name(net.upstream_tls_mode)
+        );
+        println!(
+            "MITM:          {}",
+            if net.mitm_enabled {
+                "enabled"
+            } else {
+                "disabled"
+            }
+        );
+        if !net.mitm_hosts.is_empty() {
+            println!("MITM Hosts:    {}", net.mitm_hosts.join(", "));
+        }
+        if !net.mitm_ca_guest_path.is_empty() {
+            println!("MITM CA Path:  {}", net.mitm_ca_guest_path);
+        }
     }
     if let Some(ref ws) = sb.workspace {
         println!("Workspace:     {} -> {}", ws.branch, ws.mount_path);
+    }
+    if let Some(ref disk) = sb.disk {
+        let mode = if disk.read_only { "ro" } else { "rw" };
+        let mount = if disk.mount_path.is_empty() {
+            "-"
+        } else {
+            &disk.mount_path
+        };
+        if disk.device_path.is_empty() {
+            println!("Disk:          {} -> {} ({mode})", disk.disk_id, mount);
+        } else {
+            println!(
+                "Disk:          {} -> {} ({mode}, {})",
+                disk.disk_id, mount, disk.device_path
+            );
+        }
     }
     if !sb.exit_reason.is_empty() {
         println!("Exit Reason:   {}", sb.exit_reason);
@@ -540,6 +716,158 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
     if !sb.serial_log_tail.is_empty() {
         println!("Serial Tail:\n{}", sb.serial_log_tail);
     }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiskView {
+    pub id: String,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub created_at_unix_ms: u64,
+    pub label: String,
+    pub attached_sandbox_id: String,
+    pub snapshots: Vec<String>,
+}
+
+impl From<&DiskInfo> for DiskView {
+    fn from(d: &DiskInfo) -> Self {
+        Self {
+            id: d.id.clone(),
+            logical_bytes: d.logical_bytes,
+            allocated_bytes: d.allocated_bytes,
+            created_at_unix_ms: d.created_at_unix_ms,
+            label: d.label.clone(),
+            attached_sandbox_id: d.attached_sandbox_id.clone(),
+            snapshots: d.snapshots.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CreateDiskView {
+    pub disk: Option<DiskView>,
+}
+
+impl From<&CreateDiskResponse> for CreateDiskView {
+    fn from(r: &CreateDiskResponse) -> Self {
+        Self {
+            disk: r.disk.as_ref().map(DiskView::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotDiskView {
+    pub disk_id: String,
+    pub snapshot_id: String,
+    pub clone_method: &'static str,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+}
+
+impl From<&SnapshotDiskResponse> for SnapshotDiskView {
+    fn from(r: &SnapshotDiskResponse) -> Self {
+        Self {
+            disk_id: r.disk_id.clone(),
+            snapshot_id: r.snapshot_id.clone(),
+            clone_method: disk_clone_method_name(r.clone_method),
+            logical_bytes: r.logical_bytes,
+            allocated_bytes: r.allocated_bytes,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CloneDiskView {
+    pub disk: Option<DiskView>,
+    pub clone_method: &'static str,
+}
+
+impl From<&CloneDiskResponse> for CloneDiskView {
+    fn from(r: &CloneDiskResponse) -> Self {
+        Self {
+            disk: r.disk.as_ref().map(DiskView::from),
+            clone_method: disk_clone_method_name(r.clone_method),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RollbackDiskView {
+    pub disk: Option<DiskView>,
+    pub clone_method: &'static str,
+}
+
+impl From<&RollbackDiskResponse> for RollbackDiskView {
+    fn from(r: &RollbackDiskResponse) -> Self {
+        Self {
+            disk: r.disk.as_ref().map(DiskView::from),
+            clone_method: disk_clone_method_name(r.clone_method),
+        }
+    }
+}
+
+/// Format a human-readable table of persistent CoW disks.
+pub fn print_disk_table(disks: &[DiskInfo]) {
+    if disks.is_empty() {
+        println!("No disks.");
+        return;
+    }
+    println!(
+        "{:<20} {:<12} {:<12} {:<18} {:<10} {:<16}",
+        "ID", "SIZE", "ALLOCATED", "ATTACHED_SANDBOX", "SNAPSHOTS", "LABEL"
+    );
+    for d in disks {
+        let attached = if d.attached_sandbox_id.is_empty() {
+            "-"
+        } else {
+            &d.attached_sandbox_id
+        };
+        let label = if d.label.is_empty() { "-" } else { &d.label };
+        println!(
+            "{:<20} {:<12} {:<12} {:<18} {:<10} {:<16}",
+            d.id,
+            format_byte_size(d.logical_bytes),
+            format_byte_size(d.allocated_bytes),
+            attached,
+            d.snapshots.len(),
+            label
+        );
+    }
+}
+
+/// Format a human-readable detail view for one persistent disk.
+pub fn print_disk_detail(d: &DiskInfo) {
+    println!("ID:            {}", d.id);
+    println!(
+        "Logical Size:  {} ({} bytes)",
+        format_byte_size(d.logical_bytes),
+        d.logical_bytes
+    );
+    println!(
+        "Allocated:     {} ({} bytes)",
+        format_byte_size(d.allocated_bytes),
+        d.allocated_bytes
+    );
+    if !d.label.is_empty() {
+        println!("Label:         {}", d.label);
+    }
+    println!(
+        "Attached To:   {}",
+        if d.attached_sandbox_id.is_empty() {
+            "-"
+        } else {
+            &d.attached_sandbox_id
+        }
+    );
+    println!(
+        "Snapshots:     {}",
+        if d.snapshots.is_empty() {
+            "(none)".to_string()
+        } else {
+            d.snapshots.join(", ")
+        }
+    );
 }
 
 /// Format a human-readable table of checkpoints including tree lineage columns.

@@ -1,19 +1,25 @@
 //! Sandbox lifecycle, streaming command execution, file copy, fork, and rollback commands.
 
 use std::collections::HashMap;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context, Result, bail};
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use pumice_proto::v1::{
     CommandExit, CommandExitStatus, CreateSandboxRequest, ForkSandboxRequest, GetSandboxRequest,
-    ListSandboxesRequest, NetworkConfig, RemoveSandboxRequest, RollbackSandboxRequest,
-    RunCommandRequest, SandboxState, SecretPlaceholderConfig, WorkspaceConfig, run_command_event,
+    ListSandboxesRequest, NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtyConfig,
+    PtyResizeRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
+    RunInteractiveRequest, SandboxState, SecretPlaceholderConfig, WorkspaceConfig,
+    run_command_event, run_interactive_request,
 };
 use serde::Serialize;
+use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::ReceiverStream;
 
 use crate::archive::{
     DEFAULT_MAX_COPY_BYTES, DEFAULT_MAX_COPY_FILES, ExtractLimits, copy_from_sandbox,
@@ -25,7 +31,8 @@ use crate::commands::{CommandContext, parse_key_val, resolve_host_path_string};
 use crate::exit_code_from_i32;
 use crate::output::{
     CopyView, CreateSandboxView, ForkSandboxView, RollbackSandboxView, RunStreamEventView,
-    SandboxView, print_json, print_ndjson, print_sandbox_detail, print_sandbox_table,
+    SandboxView, print_json, print_ndjson, print_sandbox_attachments, print_sandbox_detail,
+    print_sandbox_table,
 };
 
 #[derive(Debug, Args)]
@@ -56,8 +63,28 @@ pub enum SandboxAction {
     Checkpoint(CreateCheckpointArgs),
 }
 
-/// Shared Path B network egress proxy, zero-trust secret placeholder, and CAS workspace flags
-/// for `pumice sandbox create` and `pumice sandbox fork`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum UpstreamTlsModeArg {
+    /// Disable automatic HTTP-to-HTTPS upstream TLS upgrades.
+    None,
+    /// Upgrade all allowlisted plain HTTP requests to HTTPS.
+    All,
+    /// Upgrade plain HTTP requests only for hosts specified via `--upstream-tls-host`.
+    Matched,
+}
+
+impl From<UpstreamTlsModeArg> for ProxyUpstreamTlsMode {
+    fn from(mode: UpstreamTlsModeArg) -> Self {
+        match mode {
+            UpstreamTlsModeArg::None => Self::Unspecified,
+            UpstreamTlsModeArg::All => Self::AllAllowlisted,
+            UpstreamTlsModeArg::Matched => Self::MatchedHosts,
+        }
+    }
+}
+
+/// Shared Path B network egress proxy, TLS Mode 1/2, zero-trust secret placeholder, CAS workspace,
+/// and persistent CoW disk flags for `pumice sandbox create` and `pumice sandbox fork`.
 #[derive(Debug, Args, Default)]
 pub struct SandboxExtensionArgs {
     /// Enable host-side default-deny egress proxy for this sandbox (ADR-0001).
@@ -78,6 +105,29 @@ pub struct SandboxExtensionArgs {
     #[arg(long = "secret", value_parser = parse_secret_placeholder_spec)]
     pub secrets: Vec<SecretPlaceholderConfig>,
 
+    /// Mode 1 upstream HTTP->HTTPS TLS upgrade policy (`none`, `all`, or `matched`;
+    /// `all`/`matched` imply `--network`).
+    #[arg(long, value_enum)]
+    pub upstream_tls_mode: Option<UpstreamTlsModeArg>,
+
+    /// Host spec for `--upstream-tls-mode matched` HTTP->HTTPS upgrade (repeatable).
+    #[arg(long = "upstream-tls-host")]
+    pub upstream_tls_hosts: Vec<String>,
+
+    /// Mode 2 opt-in TLS `CONNECT` MITM inspection with an ephemeral host-only root CA (implies
+    /// `--network`).
+    #[arg(long)]
+    pub enable_mitm: bool,
+
+    /// Host/port spec opted into `CONNECT` MITM inspection (repeatable; requires `--enable-mitm`).
+    #[arg(long = "mitm-host")]
+    pub mitm_hosts: Vec<String>,
+
+    /// Guest path where the ephemeral MITM root CA PEM certificate is exposed (requires
+    /// `--enable-mitm`).
+    #[arg(long)]
+    pub mitm_ca_guest_path: Option<String>,
+
     /// Attach an existing host-side CAS workspace branch (synced on startup, zero guest FUSE).
     #[arg(long)]
     pub workspace_branch: Option<String>,
@@ -93,14 +143,47 @@ pub struct SandboxExtensionArgs {
     /// Record Git repository metadata (`HEAD`, branch, clean state) for `--workspace-dir`.
     #[arg(long)]
     pub workspace_git: bool,
+
+    /// Attach a persistent CoW disk (`<ID>[:<MOUNT_PATH>[:ro]]`).
+    #[arg(long, value_parser = parse_disk_spec)]
+    pub disk: Option<PersistentDiskConfig>,
 }
 
 impl SandboxExtensionArgs {
     fn to_network_config(&self) -> Result<Option<NetworkConfig>> {
+        if self.upstream_tls_hosts.iter().any(|h| h.trim().is_empty()) {
+            bail!("--upstream-tls-host must not be empty");
+        }
+        if !self.upstream_tls_hosts.is_empty()
+            && self.upstream_tls_mode != Some(UpstreamTlsModeArg::Matched)
+        {
+            bail!("--upstream-tls-host requires --upstream-tls-mode matched");
+        }
+        if self.mitm_hosts.iter().any(|h| h.trim().is_empty()) {
+            bail!("--mitm-host must not be empty");
+        }
+        if !self.enable_mitm && !self.mitm_hosts.is_empty() {
+            bail!("--mitm-host requires --enable-mitm");
+        }
+        if let Some(ref ca_path) = self.mitm_ca_guest_path {
+            if ca_path.trim().is_empty() {
+                bail!("--mitm-ca-guest-path must not be empty");
+            }
+            if !self.enable_mitm {
+                bail!("--mitm-ca-guest-path requires --enable-mitm");
+            }
+        }
+
+        let has_active_tls_mode = matches!(
+            self.upstream_tls_mode,
+            Some(UpstreamTlsModeArg::All | UpstreamTlsModeArg::Matched)
+        );
         let enabled = self.network
             || !self.allow_hosts.is_empty()
             || !self.secrets.is_empty()
-            || self.deny_connect;
+            || self.deny_connect
+            || has_active_tls_mode
+            || self.enable_mitm;
         if !enabled {
             return Ok(None);
         }
@@ -113,19 +196,30 @@ impl SandboxExtensionArgs {
             }
             secrets.push(resolved);
         }
+        let upstream_tls_mode = self.upstream_tls_mode.map_or(
+            ProxyUpstreamTlsMode::Unspecified,
+            ProxyUpstreamTlsMode::from,
+        );
         Ok(Some(NetworkConfig {
             enabled: true,
             allowed_hosts: self.allow_hosts.clone(),
             secrets,
             deny_connect: self.deny_connect,
-            ..Default::default()
+            upstream_tls_mode: upstream_tls_mode as i32,
+            upstream_tls_hosts: self.upstream_tls_hosts.clone(),
+            enable_mitm: self.enable_mitm,
+            mitm_hosts: self.mitm_hosts.clone(),
+            mitm_ca_guest_path: self.mitm_ca_guest_path.clone().unwrap_or_default(),
         }))
     }
 
     fn to_workspace_config(&self) -> Result<Option<WorkspaceConfig>> {
         if self.workspace_branch.is_none() && self.workspace_dir.is_none() {
             if self.workspace_mount.is_some() || self.workspace_git {
-                bail!("--workspace-mount and --workspace-git require --workspace-branch or --workspace-dir");
+                bail!(
+                    "--workspace-mount and --workspace-git require --workspace-branch or \
+                     --workspace-dir"
+                );
             }
             return Ok(None);
         }
@@ -227,6 +321,26 @@ pub struct RunArgs {
     #[arg(long)]
     pub timeout_ms: Option<u64>,
 
+    /// Keep stdin open and forward stdin/EOF to the guest command.
+    #[arg(short = 'i', long)]
+    pub interactive: bool,
+
+    /// Allocate a guest PTY (and enable raw terminal mode when stdin is a TTY).
+    #[arg(short = 't', long)]
+    pub tty: bool,
+
+    /// Guest `TERM` environment variable when `--tty` is set.
+    #[arg(long)]
+    pub term: Option<String>,
+
+    /// Initial PTY column count (auto-detected from host terminal if omitted).
+    #[arg(long)]
+    pub cols: Option<u32>,
+
+    /// Initial PTY row count (auto-detected from host terminal if omitted).
+    #[arg(long)]
+    pub rows: Option<u32>,
+
     /// Command and arguments to execute (use `-- <cmd...>`).
     #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
     pub command: Vec<String>,
@@ -320,6 +434,7 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
 
     let network = args.extensions.to_network_config()?;
     let workspace = args.extensions.to_workspace_config()?;
+    let disk = args.extensions.disk;
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
@@ -333,7 +448,7 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             boot_timeout_ms: args.boot_timeout_ms.unwrap_or(0),
             network,
             workspace,
-            ..Default::default()
+            disk,
         })
         .await
         .context("CreateSandbox RPC failed")?
@@ -348,6 +463,7 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             crate::output::sandbox_state_name(sb.state),
             resp.boot_us
         );
+        print_sandbox_attachments(sb);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -401,6 +517,9 @@ pub async fn run_get(ctx: &CommandContext, args: GetArgs) -> Result<ExitCode> {
 }
 
 pub async fn run_exec(ctx: &CommandContext, args: RunArgs) -> Result<ExitCode> {
+    if args.interactive || args.tty {
+        return run_interactive_exec(ctx, args).await;
+    }
     let mut client = connect_uds(&ctx.socket_path).await?;
     let req = RunCommandRequest {
         sandbox_id: args.id,
@@ -487,6 +606,356 @@ pub async fn run_exec(ctx: &CommandContext, args: RunArgs) -> Result<ExitCode> {
     match final_exit {
         Some(exit) => Ok(map_command_exit_code(&exit)),
         None => bail!("RunCommand stream closed without CommandExit event"),
+    }
+}
+
+struct RawTerminalGuard {
+    fd: RawFd,
+    original: libc::termios,
+}
+
+impl RawTerminalGuard {
+    fn enter(fd: RawFd) -> io::Result<Self> {
+        let mut original = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `fd` is a valid open terminal file descriptor and `original` is a writable
+        // pointer to `libc::termios`.
+        if unsafe { libc::tcgetattr(fd, original.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `tcgetattr` succeeded and fully initialized `original`.
+        let original = unsafe { original.assume_init() };
+        let mut raw = original;
+        // SAFETY: `raw` is a valid initialized `libc::termios`.
+        unsafe { libc::cfmakeraw(&mut raw) };
+        // SAFETY: `fd` is valid and `raw` is an initialized `libc::termios`.
+        if unsafe { libc::tcsetattr(fd, libc::TCSADRAIN, &raw) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { fd, original })
+    }
+}
+
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.fd` remains open for the process lifetime and `self.original` was
+        // captured by `tcgetattr`. Use `TCSANOW` so `Drop` never blocks.
+        unsafe {
+            let _ = libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+        }
+    }
+}
+
+struct StdinPumpGuard {
+    wake_wr: Option<OwnedFd>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl StdinPumpGuard {
+    fn spawn(stdin_fd: RawFd, tx: mpsc::Sender<RunInteractiveRequest>) -> io::Result<Self> {
+        let mut pipe_fds = [0 as RawFd; 2];
+        // SAFETY: `pipe_fds` points to a 2-element `RawFd` array.
+        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `pipe2` succeeded and initialized both file descriptors exclusively.
+        let wake_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+        // SAFETY: `pipe2` succeeded and initialized both file descriptors exclusively.
+        let wake_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+        let handle = std::thread::Builder::new()
+            .name("pumice-stdin-pump".to_string())
+            .spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let mut fds = [
+                        libc::pollfd {
+                            fd: stdin_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_rd.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    // SAFETY: `fds` points to a valid 2-element `pollfd` array with open
+                    // descriptors.
+                    let rc = unsafe { libc::poll(fds.as_mut_ptr(), 2, -1) };
+                    if rc < 0 {
+                        let err = io::Error::last_os_error();
+                        if err.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        let _ = tx.blocking_send(RunInteractiveRequest {
+                            input: Some(run_interactive_request::Input::StdinEof(true)),
+                        });
+                        break;
+                    }
+                    if fds[1].revents != 0 {
+                        break;
+                    }
+                    if fds[0].revents
+                        & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0
+                    {
+                        // SAFETY: `stdin_fd` is valid fd 0 and `buf` is a writable byte buffer.
+                        let n = unsafe { libc::read(stdin_fd, buf.as_mut_ptr().cast(), buf.len()) };
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.kind() == io::ErrorKind::Interrupted {
+                                continue;
+                            }
+                            let _ = tx.blocking_send(RunInteractiveRequest {
+                                input: Some(run_interactive_request::Input::StdinEof(true)),
+                            });
+                            break;
+                        }
+                        if n == 0 {
+                            let _ = tx.blocking_send(RunInteractiveRequest {
+                                input: Some(run_interactive_request::Input::StdinEof(true)),
+                            });
+                            break;
+                        }
+                        let len = usize::try_from(n).unwrap_or(0);
+                        if tx
+                            .blocking_send(RunInteractiveRequest {
+                                input: Some(run_interactive_request::Input::Stdin(
+                                    buf[..len].to_vec(),
+                                )),
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                }
+            })?;
+
+        Ok(Self {
+            wake_wr: Some(wake_wr),
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for StdinPumpGuard {
+    fn drop(&mut self) {
+        drop(self.wake_wr.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn query_terminal_winsize(fd: RawFd) -> Option<(u32, u32)> {
+    let mut ws = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `ws` is a valid mutable `libc::winsize` pointer for `TIOCGWINSZ`.
+    let rc = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    if rc == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
+        Some((u32::from(ws.ws_col), u32::from(ws.ws_row)))
+    } else {
+        None
+    }
+}
+
+async fn run_interactive_exec(ctx: &CommandContext, args: RunArgs) -> Result<ExitCode> {
+    if args.cols == Some(0) {
+        bail!("--cols must be greater than 0");
+    }
+    if args.rows == Some(0) {
+        bail!("--rows must be greater than 0");
+    }
+
+    let stdin_is_tty = io::stdin().is_terminal();
+    let stdout_is_tty = io::stdout().is_terminal();
+    let winsize_fd = if stdin_is_tty {
+        Some(io::stdin().as_raw_fd())
+    } else if stdout_is_tty {
+        Some(io::stdout().as_raw_fd())
+    } else {
+        None
+    };
+
+    let detected_winsize = winsize_fd.and_then(query_terminal_winsize);
+    let (cols, rows) = if args.tty {
+        let cols = args
+            .cols
+            .or_else(|| detected_winsize.map(|(c, _)| c))
+            .unwrap_or(80);
+        let rows = args
+            .rows
+            .or_else(|| detected_winsize.map(|(_, r)| r))
+            .unwrap_or(24);
+        (cols, rows)
+    } else {
+        (args.cols.unwrap_or(0), args.rows.unwrap_or(0))
+    };
+
+    let term = if args.tty {
+        args.term
+            .or_else(|| std::env::var("TERM").ok().filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| "xterm-256color".to_string())
+    } else {
+        args.term.unwrap_or_default()
+    };
+
+    let mut client = connect_uds(&ctx.socket_path).await?;
+    let start_req = RunCommandRequest {
+        sandbox_id: args.id,
+        argv: args.command,
+        env: args.env.into_iter().collect::<HashMap<_, _>>(),
+        cwd: args.cwd.unwrap_or_default(),
+        timeout_ms: args.timeout_ms.unwrap_or(0),
+        pty: Some(PtyConfig {
+            enabled: args.tty,
+            rows,
+            cols,
+            term,
+        }),
+    };
+
+    // Declaration order guarantees Drop unwinds in reverse: `stream` -> `stdin_pump` ->
+    // `raw_guard`.
+    let raw_guard = if args.tty && stdin_is_tty {
+        Some(
+            RawTerminalGuard::enter(io::stdin().as_raw_fd())
+                .context("failed to enter raw terminal mode")?,
+        )
+    } else {
+        None
+    };
+
+    let (tx, rx) = mpsc::channel::<RunInteractiveRequest>(64);
+    tx.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(start_req)),
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("failed to enqueue initial RunInteractive start request"))?;
+
+    let mut sigwinch = if args.tty && winsize_fd.is_some() {
+        Some(signal(SignalKind::window_change()).context("failed to subscribe to SIGWINCH")?)
+    } else {
+        None
+    };
+
+    let stdin_pump = StdinPumpGuard::spawn(io::stdin().as_raw_fd(), tx.clone())
+        .context("failed to start stdin reader")?;
+
+    let mut stream = client
+        .run_interactive(ReceiverStream::new(rx))
+        .await
+        .context("RunInteractive RPC failed")?
+        .into_inner();
+
+    let mut last_seq: u64 = 0;
+    let mut final_exit: Option<CommandExit> = None;
+    let mut cancelled = false;
+
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+
+    loop {
+        tokio::select! {
+            biased;
+            sig = &mut ctrl_c => {
+                if sig.is_ok() {
+                    cancelled = true;
+                    break;
+                }
+            }
+            Some(()) = async {
+                match sigwinch.as_mut() {
+                    Some(s) => s.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(fd) = winsize_fd
+                    && let Some((new_cols, new_rows)) = query_terminal_winsize(fd)
+                {
+                    let _ = tx.send(RunInteractiveRequest {
+                        input: Some(run_interactive_request::Input::Resize(PtyResizeRequest {
+                            cols: new_cols,
+                            rows: new_rows,
+                        })),
+                    }).await;
+                }
+            }
+            next_item = stream.next() => {
+                match next_item {
+                    Some(Ok(ev)) => {
+                        last_seq = ev.seq;
+                        match ev.event {
+                            Some(run_command_event::Event::Stdout(bytes)) => {
+                                if ctx.json {
+                                    print_ndjson(&RunStreamEventView::stdout(ev.seq, &bytes))?;
+                                } else {
+                                    let mut out = io::stdout().lock();
+                                    out.write_all(&bytes)?;
+                                    out.flush()?;
+                                }
+                            }
+                            Some(run_command_event::Event::Stderr(bytes)) => {
+                                if ctx.json {
+                                    print_ndjson(&RunStreamEventView::stderr(ev.seq, &bytes))?;
+                                } else {
+                                    let mut err = io::stderr().lock();
+                                    err.write_all(&bytes)?;
+                                    err.flush()?;
+                                }
+                            }
+                            Some(run_command_event::Event::Exit(exit)) => {
+                                final_exit = Some(exit);
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(Err(status)) => {
+                        drop(stream);
+                        drop(tx);
+                        drop(stdin_pump);
+                        drop(raw_guard);
+                        return Err(anyhow::anyhow!("RunInteractive stream error: {status}"));
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+
+    // Explicitly tear down stream -> stdin pump -> raw terminal mode before printing exit notes.
+    drop(stream);
+    drop(tx);
+    drop(stdin_pump);
+    drop(raw_guard);
+
+    if cancelled {
+        if ctx.json {
+            print_ndjson(&RunStreamEventView::cancelled(last_seq.saturating_add(1)))?;
+        } else {
+            eprintln!("pumice: cancelled (SIGINT)");
+        }
+        return Ok(ExitCode::from(130));
+    }
+
+    match final_exit {
+        Some(exit) => {
+            if ctx.json {
+                print_ndjson(&RunStreamEventView::exit(last_seq, &exit))?;
+            } else if !exit.error_message.is_empty()
+                && exit.status != CommandExitStatus::Exited as i32
+            {
+                eprintln!("pumice: {}", exit.error_message);
+            }
+            Ok(map_command_exit_code(&exit))
+        }
+        None => bail!("RunInteractive stream closed without CommandExit event"),
     }
 }
 
@@ -589,6 +1058,7 @@ pub async fn run_rm(ctx: &CommandContext, args: RmArgs) -> Result<ExitCode> {
 pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> {
     let network = args.extensions.to_network_config()?;
     let workspace = args.extensions.to_workspace_config()?;
+    let disk = args.extensions.disk;
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
@@ -599,7 +1069,7 @@ pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> 
             prewarm_hot_pages: args.prewarm_hot_pages,
             network,
             workspace,
-            ..Default::default()
+            disk,
         })
         .await
         .context("ForkSandbox RPC failed")?
@@ -612,6 +1082,7 @@ pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> 
             "Forked sandbox {} from {} (fork: {} us, epoch: {})",
             sb.id, sb.parent_checkpoint_id, resp.fork_us, sb.epoch_id
         );
+        print_sandbox_attachments(sb);
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -721,8 +1192,8 @@ pub fn parse_secret_placeholder_spec(raw: &str) -> Result<SecretPlaceholderConfi
         (String::new(), path.to_string())
     } else {
         bail!(
-            "invalid --secret source in '{raw}': must start with 'env:' or 'file:' \
-             (inline secret literals are forbidden on the CLI)"
+            "invalid --secret source in '{raw}': must start with 'env:' or 'file:' (inline secret \
+             literals are forbidden on the CLI)"
         );
     };
 
@@ -771,6 +1242,57 @@ pub fn parse_secret_placeholder_spec(raw: &str) -> Result<SecretPlaceholderConfi
     })
 }
 
+fn parse_disk_spec(raw: &str) -> Result<PersistentDiskConfig> {
+    let mut segments = raw.split(':');
+    let disk_id = segments.next().unwrap_or("").trim();
+    if disk_id.is_empty() || disk_id == "." || disk_id == ".." || disk_id.contains('/') {
+        bail!("invalid --disk spec '{raw}': invalid disk ID");
+    }
+    let (mount_path, read_only) = match (segments.next(), segments.next(), segments.next()) {
+        (None, _, _) => (String::new(), false),
+        (Some(seg1), None, _) => {
+            let seg1 = seg1.trim();
+            if seg1.is_empty() {
+                bail!("invalid --disk spec '{raw}': empty mount path after ':'");
+            }
+            if seg1 == "ro" {
+                (String::new(), true)
+            } else if seg1 == "rw" {
+                (String::new(), false)
+            } else {
+                if !seg1.starts_with('/') {
+                    bail!("invalid --disk spec '{raw}': mount path '{seg1}' must start with '/'");
+                }
+                (seg1.to_string(), false)
+            }
+        }
+        (Some(seg1), Some(seg2), None) => {
+            let mount = seg1.trim();
+            let mode = seg2.trim();
+            if !mount.is_empty() && !mount.starts_with('/') {
+                bail!("invalid --disk spec '{raw}': mount path '{mount}' must start with '/'");
+            }
+            let ro = match mode {
+                "ro" => true,
+                "rw" => false,
+                other => bail!(
+                    "invalid --disk spec '{raw}': unknown mode '{other}' (expected 'ro' or 'rw')"
+                ),
+            };
+            (mount.to_string(), ro)
+        }
+        (Some(_), Some(_), Some(_)) => {
+            bail!("invalid --disk spec '{raw}': expected <ID>[:<MOUNT_PATH>[:ro]]");
+        }
+    };
+
+    Ok(PersistentDiskConfig {
+        disk_id: disk_id.to_string(),
+        mount_path,
+        read_only,
+    })
+}
+
 fn parse_sandbox_state(raw: &str) -> Result<SandboxState> {
     match raw.to_ascii_uppercase().as_str() {
         "STARTING" => Ok(SandboxState::Starting),
@@ -811,8 +1333,7 @@ mod tests {
     #[test]
     fn secret_placeholder_spec_parsing() {
         let env_spec =
-            parse_secret_placeholder_spec("OPENAI_API_KEY=env:HOST_OPENAI@api.openai.com")
-                .unwrap();
+            parse_secret_placeholder_spec("OPENAI_API_KEY=env:HOST_OPENAI@api.openai.com").unwrap();
         assert_eq!(env_spec.name, "OPENAI_API_KEY");
         assert_eq!(env_spec.host_env_var, "HOST_OPENAI");
         assert!(env_spec.host_file_path.is_empty());
@@ -821,7 +1342,8 @@ mod tests {
         assert!(!env_spec.inject_body);
 
         let file_spec = parse_secret_placeholder_spec(
-            "GITHUB_TOKEN=file:/run/secrets/gh.tok@api.github.com,uploads.github.com;body;placeholder=pumice_tok_12345",
+            "GITHUB_TOKEN=file:/run/secrets/gh.tok@api.github.com,uploads.github.com;body;\
+             placeholder=pumice_tok_12345",
         )
         .unwrap();
         assert_eq!(file_spec.name, "GITHUB_TOKEN");
@@ -839,5 +1361,94 @@ mod tests {
         let _ = parse_secret_placeholder_spec("KEY=sk-live-secret@api.example.com").unwrap_err();
         let _ = parse_secret_placeholder_spec("KEY=env:HOST_KEY").unwrap_err();
         let _ = parse_secret_placeholder_spec("KEY=env:HOST_KEY@").unwrap_err();
+    }
+
+    #[test]
+    fn disk_spec_parsing() {
+        let bare = parse_disk_spec("work-disk").unwrap();
+        assert_eq!(bare.disk_id, "work-disk");
+        assert!(bare.mount_path.is_empty());
+        assert!(!bare.read_only);
+
+        let custom = parse_disk_spec("work-disk:/mnt/work").unwrap();
+        assert_eq!(custom.disk_id, "work-disk");
+        assert_eq!(custom.mount_path, "/mnt/work");
+        assert!(!custom.read_only);
+
+        let custom_ro = parse_disk_spec("work-disk:/mnt/work:ro").unwrap();
+        assert_eq!(custom_ro.disk_id, "work-disk");
+        assert_eq!(custom_ro.mount_path, "/mnt/work");
+        assert!(custom_ro.read_only);
+
+        let default_mount_ro = parse_disk_spec("work-disk::ro").unwrap();
+        assert_eq!(default_mount_ro.disk_id, "work-disk");
+        assert!(default_mount_ro.mount_path.is_empty());
+        assert!(default_mount_ro.read_only);
+
+        let short_ro = parse_disk_spec("work-disk:ro").unwrap();
+        assert_eq!(short_ro.disk_id, "work-disk");
+        assert!(short_ro.mount_path.is_empty());
+        assert!(short_ro.read_only);
+
+        let _ = parse_disk_spec("").unwrap_err();
+        let _ = parse_disk_spec(":/mnt/work").unwrap_err();
+        let _ = parse_disk_spec("work-disk:").unwrap_err();
+        let _ = parse_disk_spec("work-disk:relative").unwrap_err();
+        let _ = parse_disk_spec("work-disk:/mnt/work:bad").unwrap_err();
+        let _ = parse_disk_spec("work-disk:/mnt/work:ro:extra").unwrap_err();
+    }
+
+    #[test]
+    fn tls_and_mitm_extension_validation() {
+        let matched = SandboxExtensionArgs {
+            allow_hosts: vec!["api.openai.com".to_string()],
+            upstream_tls_mode: Some(UpstreamTlsModeArg::Matched),
+            upstream_tls_hosts: vec!["api.openai.com".to_string()],
+            enable_mitm: true,
+            mitm_hosts: vec!["api.openai.com:443".to_string()],
+            mitm_ca_guest_path: Some("/etc/ssl/pumice-mitm.crt".to_string()),
+            ..Default::default()
+        };
+        let cfg = matched.to_network_config().unwrap().unwrap();
+        assert!(cfg.enabled);
+        assert_eq!(
+            cfg.upstream_tls_mode,
+            ProxyUpstreamTlsMode::MatchedHosts as i32
+        );
+        assert_eq!(cfg.upstream_tls_hosts, vec!["api.openai.com"]);
+        assert!(cfg.enable_mitm);
+        assert_eq!(cfg.mitm_hosts, vec!["api.openai.com:443"]);
+        assert_eq!(cfg.mitm_ca_guest_path, "/etc/ssl/pumice-mitm.crt");
+
+        // `--upstream-tls-host` requires `--upstream-tls-mode matched`.
+        let bad_tls_host_no_mode = SandboxExtensionArgs {
+            network: true,
+            upstream_tls_hosts: vec!["api.openai.com".to_string()],
+            ..Default::default()
+        };
+        let _ = bad_tls_host_no_mode.to_network_config().unwrap_err();
+
+        let bad_tls_host_all = SandboxExtensionArgs {
+            network: true,
+            upstream_tls_mode: Some(UpstreamTlsModeArg::All),
+            upstream_tls_hosts: vec!["api.openai.com".to_string()],
+            ..Default::default()
+        };
+        let _ = bad_tls_host_all.to_network_config().unwrap_err();
+
+        // `--mitm-host` and `--mitm-ca-guest-path` require `--enable-mitm`.
+        let bad_mitm_host = SandboxExtensionArgs {
+            network: true,
+            mitm_hosts: vec!["api.openai.com:443".to_string()],
+            ..Default::default()
+        };
+        let _ = bad_mitm_host.to_network_config().unwrap_err();
+
+        let bad_mitm_ca = SandboxExtensionArgs {
+            network: true,
+            mitm_ca_guest_path: Some("/etc/ssl/mitm.pem".to_string()),
+            ..Default::default()
+        };
+        let _ = bad_mitm_ca.to_network_config().unwrap_err();
     }
 }

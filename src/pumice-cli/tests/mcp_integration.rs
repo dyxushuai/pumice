@@ -2,7 +2,8 @@
 //!
 //! Verifies strict stdout hygiene (zero non-JSON-RPC bytes on stdout), protocol handshake,
 //! tool listing, output truncation, timeout & cancellation propagation, and the full MVP 1
-//! dogfood workflow (`create -> cp in -> checkpoint -> fork -> run -> rollback -> retry -> cp out -> rm`).
+//! dogfood workflow (`create -> cp in -> checkpoint -> fork -> run -> rollback -> retry -> cp out
+//! -> rm`).
 
 #![allow(clippy::tests_outside_test_module)]
 
@@ -17,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use clap::Parser;
+use common::MockServer;
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
@@ -32,8 +34,6 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-
-use common::MockServer;
 
 fn pumice_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pumice")
@@ -153,7 +153,8 @@ async fn mcp_handshake_tools_list_and_strict_stdout_hygiene() {
     assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(init["result"]["serverInfo"]["name"], "pumice");
 
-    // 2. notifications/initialized + unknown notification (must emit ZERO stdout responses, diagnostic on stderr)
+    // 2. notifications/initialized + unknown notification (must emit ZERO stdout responses,
+    //    diagnostic on stderr)
     mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
         .await;
     mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/unknown_test_notice" }))
@@ -1122,4 +1123,181 @@ async fn mcp_workspace_end_to_end_real_daemon_and_64k_bounding() {
     let _ = spawned.shutdown_tx.send(());
     spawned.task.await.unwrap().unwrap();
     mock_guest.abort();
+}
+
+#[tokio::test]
+async fn mcp_wave3_tls_mitm_and_disk_tools_end_to_end() {
+    let server = MockServer::start().await;
+    let mut mcp = McpHarness::spawn(&server.socket_path);
+
+    // 1. Verify tools/list advertises all 7 `pumice_disk_*` tools.
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await;
+    let listed = mcp.recv().await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: HashSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for expected in [
+        "pumice_disk_create",
+        "pumice_disk_get",
+        "pumice_disk_list",
+        "pumice_disk_delete",
+        "pumice_disk_snapshot",
+        "pumice_disk_clone",
+        "pumice_disk_rollback",
+    ] {
+        assert!(names.contains(expected), "missing MCP tool `{expected}`");
+    }
+
+    // 2. Full disk lifecycle via MCP tools.
+    let created_disk = mcp
+        .call_tool(
+            2,
+            "pumice_disk_create",
+            json!({
+                "id": "mcp-disk-1",
+                "size_bytes": 536_870_912_u64,
+                "label": "mcp-work"
+            }),
+        )
+        .await;
+    assert_eq!(created_disk["disk"]["id"], "mcp-disk-1");
+    assert_eq!(created_disk["disk"]["logical_bytes"], 536_870_912_u64);
+
+    let snap = mcp
+        .call_tool(
+            3,
+            "pumice_disk_snapshot",
+            json!({ "disk_id": "mcp-disk-1", "snapshot_id": "snap-0" }),
+        )
+        .await;
+    assert_eq!(snap["snapshot_id"], "snap-0");
+    assert_eq!(snap["clone_method"], "REFLINK");
+
+    let cloned = mcp
+        .call_tool(
+            4,
+            "pumice_disk_clone",
+            json!({
+                "source_disk_id": "mcp-disk-1",
+                "source_snapshot_id": "snap-0",
+                "new_disk_id": "mcp-disk-clone"
+            }),
+        )
+        .await;
+    assert_eq!(cloned["disk"]["id"], "mcp-disk-clone");
+
+    let got = mcp
+        .call_tool(5, "pumice_disk_get", json!({ "disk_id": "mcp-disk-1" }))
+        .await;
+    assert_eq!(got["snapshots"], json!(["snap-0"]));
+
+    let listed_disks = mcp.call_tool(6, "pumice_disk_list", json!({})).await;
+    assert_eq!(listed_disks["disks"].as_array().unwrap().len(), 2);
+
+    let rolled = mcp
+        .call_tool(
+            7,
+            "pumice_disk_rollback",
+            json!({ "disk_id": "mcp-disk-1", "snapshot_id": "snap-0" }),
+        )
+        .await;
+    assert_eq!(rolled["disk"]["id"], "mcp-disk-1");
+
+    // 3. Sandbox create & fork with TLS Mode 1/2 and `disk` attachment.
+    let sb = mcp
+        .call_tool(
+            8,
+            "sandbox_create",
+            json!({
+                "name": "mcp-wave3-sb",
+                "network": {
+                    "enabled": true,
+                    "allowed_hosts": ["api.openai.com:443"],
+                    "upstream_tls_mode": "matched",
+                    "upstream_tls_hosts": ["api.openai.com"],
+                    "enable_mitm": true,
+                    "mitm_hosts": ["api.openai.com:443"],
+                    "mitm_ca_guest_path": "/etc/ssl/pumice-mitm.crt"
+                },
+                "disk": {
+                    "disk_id": "mcp-disk-1",
+                    "mount_path": "/mnt/work",
+                    "read_only": false
+                }
+            }),
+        )
+        .await;
+    let sb_id = sb["sandbox"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        sb["sandbox"]["network"]["upstream_tls_mode"],
+        "MATCHED_HOSTS"
+    );
+    assert_eq!(sb["sandbox"]["network"]["mitm_enabled"], true);
+    assert_eq!(
+        sb["sandbox"]["network"]["mitm_ca_guest_path"],
+        "/etc/ssl/pumice-mitm.crt"
+    );
+    assert_eq!(sb["sandbox"]["disk"]["disk_id"], "mcp-disk-1");
+    assert_eq!(sb["sandbox"]["disk"]["mount_path"], "/mnt/work");
+    assert_eq!(sb["sandbox"]["disk"]["read_only"], false);
+
+    let cp = mcp
+        .call_tool(9, "checkpoint_create", json!({ "sandbox_id": sb_id }))
+        .await;
+    let cp_id = cp["checkpoint"]["id"].as_str().unwrap().to_string();
+
+    let forked = mcp
+        .call_tool(
+            10,
+            "sandbox_fork",
+            json!({
+                "checkpoint_id": cp_id,
+                "network": {
+                    "enabled": true,
+                    "allowed_hosts": ["api.anthropic.com:443"],
+                    "upstream_tls_mode": "all"
+                },
+                "disk": {
+                    "disk_id": "mcp-disk-clone",
+                    "mount_path": "/mnt/ro",
+                    "read_only": true
+                }
+            }),
+        )
+        .await;
+    assert_eq!(
+        forked["sandbox"]["network"]["upstream_tls_mode"],
+        "ALL_ALLOWLISTED"
+    );
+    assert_eq!(forked["sandbox"]["disk"]["disk_id"], "mcp-disk-clone");
+    assert_eq!(forked["sandbox"]["disk"]["read_only"], true);
+
+    // Deleting an attached disk must return tool error (`isError: true`).
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": {
+            "name": "pumice_disk_delete",
+            "arguments": { "disk_id": "mcp-disk-1" }
+        }
+    }))
+    .await;
+    let attached_err = mcp.recv().await;
+    assert_eq!(attached_err["result"]["isError"], true);
+
+    // Detach by removing sandbox, then delete disk cleanly.
+    let _ = mcp
+        .call_tool(
+            12,
+            "sandbox_remove",
+            json!({ "sandbox_id": sb_id, "force": true }),
+        )
+        .await;
+    let del = mcp
+        .call_tool(13, "pumice_disk_delete", json!({ "disk_id": "mcp-disk-1" }))
+        .await;
+    assert_eq!(del["deleted"], true);
+
+    let _ = mcp.finish_and_check_clean().await;
 }

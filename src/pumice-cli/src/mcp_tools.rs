@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use pumice_proto::v1::{
-    CheckpointInfo, CommandExit, CommandExitStatus, CreateCheckpointRequest, CreateSandboxRequest,
-    DeleteWorkspaceBranchRequest, DiffWorkspaceRequest, ForkSandboxRequest,
-    ForkWorkspaceBranchRequest, GetCapabilitiesRequest, GetSandboxRequest, ListCheckpointsRequest,
+    CheckpointInfo, CloneDiskRequest, CommandExit, CommandExitStatus, CreateCheckpointRequest,
+    CreateDiskRequest, CreateSandboxRequest, DeleteDiskRequest, DeleteWorkspaceBranchRequest,
+    DiffWorkspaceRequest, ForkSandboxRequest, ForkWorkspaceBranchRequest, GetCapabilitiesRequest,
+    GetDiskRequest, GetSandboxRequest, ListCheckpointsRequest, ListDisksRequest,
     ListSandboxesRequest, ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig,
-    RemoveCheckpointRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
-    SecretPlaceholderConfig, SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest,
+    PersistentDiskConfig, ProxyUpstreamTlsMode, RemoveCheckpointRequest, RemoveSandboxRequest,
+    RollbackDiskRequest, RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig,
+    SnapshotDiskRequest, SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest,
     SyncWorkspaceToSandboxRequest, WorkspaceBranchInfo, WorkspaceCommitInfo, WorkspaceConfig,
     WorkspaceDiffEntry, WorkspaceDiffKind, WorkspaceDiffStats, WorkspaceDriftEntry,
     WorkspaceDriftPolicy, WorkspaceGitMergeMode, run_command_event,
@@ -28,8 +30,9 @@ use crate::archive::{
 use crate::client::connect_uds;
 use crate::commands::resolve_host_path_string;
 use crate::output::{
-    CapabilitiesView, CheckpointView, CopyView, CreateCheckpointView, CreateSandboxView,
-    ForkSandboxView, RollbackSandboxView, SandboxView, exit_status_name,
+    CapabilitiesView, CheckpointView, CloneDiskView, CopyView, CreateCheckpointView,
+    CreateDiskView, CreateSandboxView, DiskView, ForkSandboxView, RollbackDiskView,
+    RollbackSandboxView, SandboxView, SnapshotDiskView, exit_status_name,
 };
 
 /// Default per-stream capture limit in bytes (64 KiB).
@@ -169,7 +172,8 @@ pub fn tool_definitions() -> Value {
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } },
                     "boot_timeout_ms": { "type": "integer", "minimum": 1 },
                     "network": network_schema(),
-                    "workspace": workspace_schema()
+                    "workspace": workspace_schema(),
+                    "disk": disk_schema()
                 },
                 "additionalProperties": false
             }
@@ -316,7 +320,8 @@ pub fn tool_definitions() -> Value {
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } },
                     "prewarm_hot_pages": { "type": "boolean" },
                     "network": network_schema(),
-                    "workspace": workspace_schema()
+                    "workspace": workspace_schema(),
+                    "disk": disk_schema()
                 },
                 "required": ["checkpoint_id"],
                 "additionalProperties": false
@@ -460,6 +465,93 @@ pub fn tool_definitions() -> Value {
                 "required": ["target_ref", "host_dir"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "pumice_disk_create",
+            "description": "Create a new sparse CoW persistent workspace disk (`pumice-disk`).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string" },
+                    "size_bytes": { "type": "integer", "minimum": 1 },
+                    "label": { "type": "string" }
+                },
+                "required": ["id", "size_bytes"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_get",
+            "description": "Inspect metadata and snapshots for a persistent CoW disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "disk_id": { "type": "string" }
+                },
+                "required": ["disk_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_list",
+            "description": "List all managed persistent CoW disks.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_delete",
+            "description": "Delete an unattached persistent CoW disk and all of its snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "disk_id": { "type": "string" }
+                },
+                "required": ["disk_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_snapshot",
+            "description": "Capture a CoW snapshot (FICLONE reflink or sparse-copy fallback) of a persistent disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "disk_id": { "type": "string" },
+                    "snapshot_id": { "type": "string" }
+                },
+                "required": ["disk_id", "snapshot_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_clone",
+            "description": "Clone a persistent disk (optionally from a named snapshot) into a new persistent disk.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_disk_id": { "type": "string" },
+                    "new_disk_id": { "type": "string" },
+                    "source_snapshot_id": { "type": "string" }
+                },
+                "required": ["source_disk_id", "new_disk_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_disk_rollback",
+            "description": "Roll back a persistent disk in place to one of its snapshots.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "disk_id": { "type": "string" },
+                    "snapshot_id": { "type": "string" }
+                },
+                "required": ["disk_id", "snapshot_id"],
+                "additionalProperties": false
+            }
         }
     ])
 }
@@ -487,6 +579,7 @@ pub async fn dispatch_tool_call(
             let env = opt_string_map(&args, "env")?;
             let network = parse_network_config(&args, Some(&env))?;
             let workspace = parse_workspace_config(&args)?;
+            let disk = parse_disk_config(&args)?;
             let resp = client
                 .create_sandbox(CreateSandboxRequest {
                     name: opt_string(&args, "name").unwrap_or_default(),
@@ -498,7 +591,7 @@ pub async fn dispatch_tool_call(
                     boot_timeout_ms: opt_u64(&args, "boot_timeout_ms")?.unwrap_or(0),
                     network,
                     workspace,
-                    ..Default::default()
+                    disk,
                 })
                 .await
                 .context("CreateSandbox RPC failed")?
@@ -646,6 +739,7 @@ pub async fn dispatch_tool_call(
                 .unwrap_or(false);
             let network = parse_network_config(&args, None)?;
             let workspace = parse_workspace_config(&args)?;
+            let disk = parse_disk_config(&args)?;
             let resp = client
                 .fork_sandbox(ForkSandboxRequest {
                     checkpoint_id,
@@ -654,7 +748,7 @@ pub async fn dispatch_tool_call(
                     prewarm_hot_pages: prewarm,
                     network,
                     workspace,
-                    ..Default::default()
+                    disk,
                 })
                 .await
                 .context("ForkSandbox RPC failed")?
@@ -680,6 +774,13 @@ pub async fn dispatch_tool_call(
         | "workspace_merge_back" => {
             dispatch_workspace_tool(&mut client, name, args, default_max_output_bytes).await
         }
+        "pumice_disk_create"
+        | "pumice_disk_get"
+        | "pumice_disk_list"
+        | "pumice_disk_delete"
+        | "pumice_disk_snapshot"
+        | "pumice_disk_clone"
+        | "pumice_disk_rollback" => dispatch_disk_tool(&mut client, name, args).await,
         other => bail!("unknown MCP tool: {other}"),
     }
 }
@@ -873,6 +974,14 @@ fn network_schema() -> Value {
             "enabled": { "type": "boolean" },
             "allowed_hosts": { "type": "array", "items": { "type": "string" } },
             "deny_connect": { "type": "boolean" },
+            "upstream_tls_mode": {
+                "type": "string",
+                "enum": ["none", "all", "matched"]
+            },
+            "upstream_tls_hosts": { "type": "array", "items": { "type": "string" } },
+            "enable_mitm": { "type": "boolean" },
+            "mitm_hosts": { "type": "array", "items": { "type": "string" } },
+            "mitm_ca_guest_path": { "type": "string" },
             "secrets": {
                 "type": "array",
                 "items": {
@@ -909,6 +1018,19 @@ fn workspace_schema() -> Value {
     })
 }
 
+fn disk_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "disk_id": { "type": "string" },
+            "mount_path": { "type": "string" },
+            "read_only": { "type": "boolean" }
+        },
+        "required": ["disk_id"],
+        "additionalProperties": false
+    })
+}
+
 fn parse_network_config(
     args: &Value,
     caller_env: Option<&HashMap<String, String>>,
@@ -938,6 +1060,64 @@ fn parse_network_config(
         .get("deny_connect")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let upstream_tls_mode = match obj.get("upstream_tls_mode") {
+        None | Some(Value::Null) => ProxyUpstreamTlsMode::Unspecified,
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "unspecified" => ProxyUpstreamTlsMode::Unspecified,
+            "all" | "all_allowlisted" => ProxyUpstreamTlsMode::AllAllowlisted,
+            "matched" | "matched_hosts" => ProxyUpstreamTlsMode::MatchedHosts,
+            other => bail!(
+                "invalid `network.upstream_tls_mode` '{other}' (expected 'none', 'all', or \
+                 'matched')"
+            ),
+        },
+        Some(_) => bail!("`network.upstream_tls_mode` must be a string"),
+    };
+    let upstream_tls_hosts = match obj.get("upstream_tls_hosts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => {
+            let hosts = req_string_vec(obj, "upstream_tls_hosts")?;
+            if hosts.iter().any(|h| h.trim().is_empty()) {
+                bail!("`network.upstream_tls_hosts` must not contain empty entries");
+            }
+            hosts
+        }
+    };
+    if !upstream_tls_hosts.is_empty() && upstream_tls_mode != ProxyUpstreamTlsMode::MatchedHosts {
+        bail!("`network.upstream_tls_hosts` requires `network.upstream_tls_mode` = \"matched\"");
+    }
+
+    let enable_mitm = match obj.get("enable_mitm") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("`network.enable_mitm` must be a boolean"),
+    };
+    let mitm_hosts = match obj.get("mitm_hosts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => {
+            let hosts = req_string_vec(obj, "mitm_hosts")?;
+            if hosts.iter().any(|h| h.trim().is_empty()) {
+                bail!("`network.mitm_hosts` must not contain empty entries");
+            }
+            hosts
+        }
+    };
+    let mitm_ca_guest_path = match obj.get("mitm_ca_guest_path") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(raw)) => {
+            if raw.trim().is_empty() {
+                bail!("`network.mitm_ca_guest_path` must not be empty");
+            }
+            raw.clone()
+        }
+        Some(_) => bail!("`network.mitm_ca_guest_path` must be a string"),
+    };
+    if !enable_mitm && !mitm_hosts.is_empty() {
+        bail!("`network.mitm_hosts` requires `network.enable_mitm` = true");
+    }
+    if !enable_mitm && !mitm_ca_guest_path.is_empty() {
+        bail!("`network.mitm_ca_guest_path` requires `network.enable_mitm` = true");
+    }
 
     let mut secrets = Vec::new();
     let mut seen_names = HashSet::new();
@@ -966,7 +1146,8 @@ fn parse_network_config(
             }
             if caller_env.is_some_and(|env| env.contains_key(&name)) {
                 bail!(
-                    "env var `{name}` conflicts with declared secret placeholder `{name}`; remove it from env"
+                    "env var `{name}` conflicts with declared secret placeholder `{name}`; remove \
+                     it from env"
                 );
             }
             let secret_hosts = req_string_vec(item, "allowed_hosts")?;
@@ -982,7 +1163,8 @@ fn parse_network_config(
             }
             if has_env == has_file {
                 bail!(
-                    "secret `{name}` must specify exactly one of `host_env_var` or `host_file_path`"
+                    "secret `{name}` must specify exactly one of `host_env_var` or \
+                     `host_file_path`"
                 );
             }
             let host_file_path = if !has_file {
@@ -1008,9 +1190,19 @@ fn parse_network_config(
         }
     }
 
-    if !enabled && (!allowed_hosts.is_empty() || !secrets.is_empty() || deny_connect) {
+    if !enabled
+        && (!allowed_hosts.is_empty()
+            || !secrets.is_empty()
+            || deny_connect
+            || upstream_tls_mode != ProxyUpstreamTlsMode::Unspecified
+            || !upstream_tls_hosts.is_empty()
+            || enable_mitm
+            || !mitm_hosts.is_empty()
+            || !mitm_ca_guest_path.is_empty())
+    {
         bail!(
-            "`network.enabled` must be true when allowed_hosts, secrets, or deny_connect are set"
+            "`network.enabled` must be true when allowed_hosts, secrets, deny_connect, TLS, or \
+             MITM options are set"
         );
     }
     if !enabled {
@@ -1022,7 +1214,50 @@ fn parse_network_config(
         allowed_hosts,
         secrets,
         deny_connect,
-        ..Default::default()
+        upstream_tls_mode: upstream_tls_mode as i32,
+        upstream_tls_hosts,
+        enable_mitm,
+        mitm_hosts,
+        mitm_ca_guest_path,
+    }))
+}
+
+fn parse_disk_config(args: &Value) -> Result<Option<PersistentDiskConfig>> {
+    let Some(obj) = args.get("disk") else {
+        return Ok(None);
+    };
+    if obj.is_null() {
+        return Ok(None);
+    }
+    if !obj.is_object() {
+        bail!("argument `disk` must be an object");
+    }
+    let disk_id = req_string(obj, "disk_id")?;
+    let trimmed_id = disk_id.trim();
+    if trimmed_id.is_empty() || trimmed_id == "." || trimmed_id == ".." || trimmed_id.contains('/')
+    {
+        bail!("`disk.disk_id` must be a valid non-empty disk identifier");
+    }
+    let mount_path = match obj.get("mount_path") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !trimmed.starts_with('/') {
+                bail!("`disk.mount_path` must be an absolute path starting with '/'");
+            }
+            trimmed.to_string()
+        }
+        Some(_) => bail!("`disk.mount_path` must be a string"),
+    };
+    let read_only = match obj.get("read_only") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => bail!("`disk.read_only` must be a boolean"),
+    };
+    Ok(Some(PersistentDiskConfig {
+        disk_id: trimmed_id.to_string(),
+        mount_path,
+        read_only,
     }))
 }
 
@@ -1558,6 +1793,106 @@ async fn dispatch_workspace_tool(
     }
 }
 
+async fn dispatch_disk_tool(
+    client: &mut crate::client::RpcClient,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    match name {
+        "pumice_disk_create" => {
+            let id = req_string(&args, "id")?;
+            if id.trim().is_empty() {
+                bail!("argument `id` must not be empty");
+            }
+            let size_bytes = opt_u64(&args, "size_bytes")?
+                .ok_or_else(|| anyhow!("missing required argument `size_bytes`"))?;
+            if size_bytes == 0 {
+                bail!("`size_bytes` must be >= 1");
+            }
+            let resp = client
+                .create_disk(CreateDiskRequest {
+                    id,
+                    size_bytes,
+                    label: opt_string(&args, "label").unwrap_or_default(),
+                })
+                .await
+                .context("CreateDisk RPC failed")?
+                .into_inner();
+            Ok(serde_json::to_value(CreateDiskView::from(&resp))?)
+        }
+        "pumice_disk_get" => {
+            let disk_id = req_string(&args, "disk_id")?;
+            let resp = client
+                .get_disk(GetDiskRequest { disk_id })
+                .await
+                .context("GetDisk RPC failed")?
+                .into_inner();
+            let disk = resp.disk.context("daemon returned empty GetDiskResponse")?;
+            Ok(serde_json::to_value(DiskView::from(&disk))?)
+        }
+        "pumice_disk_list" => {
+            let resp = client
+                .list_disks(ListDisksRequest {})
+                .await
+                .context("ListDisks RPC failed")?
+                .into_inner();
+            let views: Vec<DiskView> = resp.disks.iter().map(DiskView::from).collect();
+            Ok(json!({ "disks": views }))
+        }
+        "pumice_disk_delete" => {
+            let disk_id = req_string(&args, "disk_id")?;
+            let resp = client
+                .delete_disk(DeleteDiskRequest { disk_id })
+                .await
+                .context("DeleteDisk RPC failed")?
+                .into_inner();
+            Ok(json!({ "disk_id": resp.disk_id, "deleted": true }))
+        }
+        "pumice_disk_snapshot" => {
+            let disk_id = req_string(&args, "disk_id")?;
+            let snapshot_id = req_string(&args, "snapshot_id")?;
+            let resp = client
+                .snapshot_disk(SnapshotDiskRequest {
+                    disk_id,
+                    snapshot_id,
+                })
+                .await
+                .context("SnapshotDisk RPC failed")?
+                .into_inner();
+            Ok(serde_json::to_value(SnapshotDiskView::from(&resp))?)
+        }
+        "pumice_disk_clone" => {
+            let source_disk_id = req_string(&args, "source_disk_id")?;
+            let new_disk_id = req_string(&args, "new_disk_id")?;
+            let source_snapshot_id = opt_string(&args, "source_snapshot_id").unwrap_or_default();
+            let resp = client
+                .clone_disk(CloneDiskRequest {
+                    source_disk_id,
+                    source_snapshot_id,
+                    new_disk_id,
+                })
+                .await
+                .context("CloneDisk RPC failed")?
+                .into_inner();
+            Ok(serde_json::to_value(CloneDiskView::from(&resp))?)
+        }
+        "pumice_disk_rollback" => {
+            let disk_id = req_string(&args, "disk_id")?;
+            let snapshot_id = req_string(&args, "snapshot_id")?;
+            let resp = client
+                .rollback_disk(RollbackDiskRequest {
+                    disk_id,
+                    snapshot_id,
+                })
+                .await
+                .context("RollbackDisk RPC failed")?
+                .into_inner();
+            Ok(serde_json::to_value(RollbackDiskView::from(&resp))?)
+        }
+        other => bail!("unknown disk MCP tool: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1738,5 +2073,65 @@ mod tests {
 
         let empty_ws = json!({ "workspace": {} });
         let _ = parse_workspace_config(&empty_ws).unwrap_err();
+    }
+
+    #[test]
+    fn parse_network_tls_mitm_and_disk_config_validation() {
+        let valid = json!({
+            "network": {
+                "enabled": true,
+                "allowed_hosts": ["api.openai.com:443"],
+                "upstream_tls_mode": "matched",
+                "upstream_tls_hosts": ["api.openai.com"],
+                "enable_mitm": true,
+                "mitm_hosts": ["api.openai.com:443"],
+                "mitm_ca_guest_path": "/etc/ssl/pumice-mitm.crt"
+            },
+            "disk": {
+                "disk_id": "work-disk",
+                "mount_path": "/mnt/work",
+                "read_only": true
+            }
+        });
+        let net = parse_network_config(&valid, None).unwrap().unwrap();
+        assert_eq!(
+            net.upstream_tls_mode,
+            ProxyUpstreamTlsMode::MatchedHosts as i32
+        );
+        assert_eq!(net.upstream_tls_hosts, vec!["api.openai.com"]);
+        assert!(net.enable_mitm);
+        assert_eq!(net.mitm_hosts, vec!["api.openai.com:443"]);
+        assert_eq!(net.mitm_ca_guest_path, "/etc/ssl/pumice-mitm.crt");
+
+        let disk = parse_disk_config(&valid).unwrap().unwrap();
+        assert_eq!(disk.disk_id, "work-disk");
+        assert_eq!(disk.mount_path, "/mnt/work");
+        assert!(disk.read_only);
+
+        // Contradictions must fail cleanly.
+        let _ = parse_network_config(
+            &json!({ "network": { "enabled": true, "upstream_tls_mode": "all", "upstream_tls_hosts": ["a.com"] } }),
+            None,
+        )
+        .unwrap_err();
+        let _ = parse_network_config(
+            &json!({ "network": { "enabled": true, "mitm_hosts": ["a.com:443"] } }),
+            None,
+        )
+        .unwrap_err();
+        let _ = parse_network_config(
+            &json!({ "network": { "enabled": true, "mitm_ca_guest_path": "/tmp/ca.pem" } }),
+            None,
+        )
+        .unwrap_err();
+        let _ = parse_network_config(
+            &json!({ "network": { "enabled": false, "enable_mitm": true } }),
+            None,
+        )
+        .unwrap_err();
+        let _ =
+            parse_disk_config(&json!({ "disk": { "disk_id": "d1", "mount_path": "relative" } }))
+                .unwrap_err();
+        let _ = parse_disk_config(&json!({ "disk": { "disk_id": "../escape" } })).unwrap_err();
     }
 }

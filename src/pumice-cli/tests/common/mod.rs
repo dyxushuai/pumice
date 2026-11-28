@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,19 +17,20 @@ use pumice_proto::v1::{
     CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest, CreateDiskResponse,
     CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest, DeleteDiskResponse,
     DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
-    DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse, ForkWorkspaceBranchRequest,
-    ForkWorkspaceBranchResponse, GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest,
-    GetDiskResponse, GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest,
-    ListCheckpointsResponse, ListDisksRequest, ListDisksResponse, ListSandboxesRequest,
-    ListSandboxesResponse, ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse,
-    MergeBackWorkspaceRequest, MergeBackWorkspaceResponse, RemoveCheckpointRequest,
-    RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest,
-    RollbackDiskResponse, RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent,
-    RunCommandRequest, RunInteractiveRequest, SandboxInfo, SandboxNetworkInfo, SandboxState,
+    DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest, ForkSandboxResponse,
+    ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse, GetSandboxRequest,
+    GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse, ListDisksRequest,
+    ListDisksResponse, ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
+    ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
+    NetworkConfig, PersistentDiskConfig, RemoveCheckpointRequest, RemoveCheckpointResponse,
+    RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse,
+    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
+    RunInteractiveRequest, SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxState,
     SandboxWorkspaceInfo, SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest,
     SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
     SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
-    copy_to_sandbox_request, run_command_event,
+    copy_to_sandbox_request, run_command_event, run_interactive_request,
 };
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -61,6 +62,7 @@ struct CheckpointRecord {
 struct MockDb {
     sandboxes: HashMap<String, SandboxRecord>,
     checkpoints: HashMap<String, CheckpointRecord>,
+    disks: HashMap<String, DiskInfo>,
     next_sandbox_id: u64,
     next_checkpoint_id: u64,
 }
@@ -74,6 +76,10 @@ pub struct MockState {
     pub run_cancelled_notify: Notify,
     pub last_run_env: Mutex<HashMap<String, String>>,
     pub last_run_cwd: Mutex<String>,
+    pub last_interactive_start: Mutex<Option<RunCommandRequest>>,
+    pub last_interactive_stdin: Mutex<Vec<u8>>,
+    pub last_interactive_eof: AtomicBool,
+    pub last_interactive_resizes: Mutex<Vec<(u32, u32)>>,
     pub total_rpcs: AtomicU64,
 }
 
@@ -198,7 +204,7 @@ impl SandboxService for MockSandboxService {
                 file_copy: true,
                 mcp_server: true,
                 user_space_network: true,
-                interactive_pty: false,
+                interactive_pty: true,
                 workspace_cow: true,
             }),
         }))
@@ -236,28 +242,9 @@ impl SandboxService for MockSandboxService {
             serial_log_tail: String::new(),
             rollback_count: 0,
             last_rollback_us: 0,
-            network: req.network.and_then(|n| {
-                n.enabled.then(|| SandboxNetworkInfo {
-                    enabled: true,
-                    proxy_url: format!("http://127.0.0.1:{}", 30000 + db.next_sandbox_id),
-                    allowed_hosts: n.allowed_hosts,
-                    secret_names: n.secrets.iter().map(|s| s.name.clone()).collect(),
-                    secret_placeholders: n
-                        .secrets
-                        .iter()
-                        .map(|s| {
-                            let tok = if s.placeholder.is_empty() {
-                                format!("pumice_secret_mock_{}", s.name)
-                            } else {
-                                s.placeholder.clone()
-                            };
-                            (s.name.clone(), tok)
-                        })
-                        .collect(),
-                    deny_connect: n.deny_connect,
-                    ..Default::default()
-                })
-            }),
+            network: req
+                .network
+                .and_then(|n| mock_network_info(n, db.next_sandbox_id)),
             workspace: req.workspace.and_then(|w| {
                 (!w.branch.is_empty() || !w.host_repo_path.is_empty()).then(|| {
                     SandboxWorkspaceInfo {
@@ -283,7 +270,12 @@ impl SandboxService for MockSandboxService {
                     }
                 })
             }),
-            ..Default::default()
+            disk: req.disk.map(|d| {
+                if let Some(disk_rec) = db.disks.get_mut(&d.disk_id) {
+                    disk_rec.attached_sandbox_id = id.clone();
+                }
+                mock_disk_info(d)
+            }),
         };
         db.sandboxes.insert(
             id,
@@ -351,6 +343,12 @@ impl SandboxService for MockSandboxService {
             .sandboxes
             .remove(&req.sandbox_id)
             .ok_or_else(|| Status::not_found(format!("sandbox {} not found", req.sandbox_id)))?;
+        if let Some(ref attached) = rec.info.disk
+            && let Some(disk) = db.disks.get_mut(&attached.disk_id)
+            && disk.attached_sandbox_id == req.sandbox_id
+        {
+            disk.attached_sandbox_id.clear();
+        }
         if !rec.info.parent_checkpoint_id.is_empty()
             && let Some(cp) = db.checkpoints.get_mut(&rec.info.parent_checkpoint_id)
         {
@@ -986,28 +984,9 @@ impl SandboxService for MockSandboxService {
             serial_log_tail: String::new(),
             rollback_count: 0,
             last_rollback_us: 0,
-            network: req.network.and_then(|n| {
-                n.enabled.then(|| SandboxNetworkInfo {
-                    enabled: true,
-                    proxy_url: format!("http://127.0.0.1:{}", 30000 + db.next_sandbox_id),
-                    allowed_hosts: n.allowed_hosts,
-                    secret_names: n.secrets.iter().map(|s| s.name.clone()).collect(),
-                    secret_placeholders: n
-                        .secrets
-                        .iter()
-                        .map(|s| {
-                            let tok = if s.placeholder.is_empty() {
-                                format!("pumice_secret_mock_{}", s.name)
-                            } else {
-                                s.placeholder.clone()
-                            };
-                            (s.name.clone(), tok)
-                        })
-                        .collect(),
-                    deny_connect: n.deny_connect,
-                    ..Default::default()
-                })
-            }),
+            network: req
+                .network
+                .and_then(|n| mock_network_info(n, db.next_sandbox_id)),
             workspace: req.workspace.and_then(|w| {
                 (!w.branch.is_empty() || !w.host_repo_path.is_empty()).then(|| {
                     SandboxWorkspaceInfo {
@@ -1033,7 +1012,12 @@ impl SandboxService for MockSandboxService {
                     }
                 })
             }),
-            ..Default::default()
+            disk: req.disk.map(|d| {
+                if let Some(disk_rec) = db.disks.get_mut(&d.disk_id) {
+                    disk_rec.attached_sandbox_id = id.clone();
+                }
+                mock_disk_info(d)
+            }),
         };
         db.sandboxes.insert(
             id,
@@ -1162,57 +1146,373 @@ impl SandboxService for MockSandboxService {
 
     async fn run_interactive(
         &self,
-        _request: Request<tonic::Streaming<RunInteractiveRequest>>,
+        request: Request<Streaming<RunInteractiveRequest>>,
     ) -> Result<Response<Self::RunInteractiveStream>, Status> {
-        Err(Status::unimplemented("mock server does not emulate PTY"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| Status::invalid_argument("missing initial RunInteractiveRequest"))??;
+        let start_req = match first.input {
+            Some(run_interactive_request::Input::Start(req)) => req,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first RunInteractiveRequest must be `start`",
+                ));
+            }
+        };
+
+        {
+            let db = self.state.db.lock().unwrap();
+            if !db.sandboxes.contains_key(&start_req.sandbox_id) {
+                return Err(Status::not_found(format!(
+                    "sandbox {} not found",
+                    start_req.sandbox_id
+                )));
+            }
+        }
+
+        *self.state.last_interactive_start.lock().unwrap() = Some(start_req.clone());
+        self.state.last_interactive_stdin.lock().unwrap().clear();
+        self.state
+            .last_interactive_eof
+            .store(false, Ordering::SeqCst);
+        self.state.last_interactive_resizes.lock().unwrap().clear();
+
+        let state = Arc::clone(&self.state);
+        let (tx, rx) = mpsc::channel(32);
+
+        tokio::spawn(async move {
+            let mut seq = 1u64;
+
+            if start_req.argv.first().map(String::as_str) == Some("exit-code") {
+                let code: i32 = start_req
+                    .argv
+                    .get(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                let _ = tx
+                    .send(Ok(RunCommandEvent {
+                        seq,
+                        event: Some(run_command_event::Event::Exit(CommandExit {
+                            exit_code: code,
+                            signal: 0,
+                            status: CommandExitStatus::Exited as i32,
+                            duration_ms: 1,
+                            error_message: String::new(),
+                        })),
+                    }))
+                    .await;
+                return;
+            }
+
+            if start_req.argv.first().map(String::as_str) == Some("echo-pty") {
+                let pty = start_req.pty.clone().unwrap_or_default();
+                let banner = format!(
+                    "pty={} cols={} rows={} term={}\n",
+                    pty.enabled, pty.cols, pty.rows, pty.term
+                );
+                let _ = tx
+                    .send(Ok(RunCommandEvent {
+                        seq,
+                        event: Some(run_command_event::Event::Stdout(banner.into_bytes())),
+                    }))
+                    .await;
+                seq += 1;
+            }
+
+            while let Some(msg) = inbound.next().await {
+                let Ok(frame) = msg else {
+                    break;
+                };
+                match frame.input {
+                    Some(run_interactive_request::Input::Stdin(bytes)) => {
+                        state
+                            .last_interactive_stdin
+                            .lock()
+                            .unwrap()
+                            .extend_from_slice(&bytes);
+                        let should_exit = start_req.argv.first().map(String::as_str)
+                            == Some("echo-pty")
+                            && bytes.windows(8).any(|w| w == b"__EXIT__");
+                        let _ = tx
+                            .send(Ok(RunCommandEvent {
+                                seq,
+                                event: Some(run_command_event::Event::Stdout(bytes)),
+                            }))
+                            .await;
+                        seq += 1;
+                        if should_exit {
+                            break;
+                        }
+                    }
+                    Some(run_interactive_request::Input::StdinEof(true)) => {
+                        state.last_interactive_eof.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Some(run_interactive_request::Input::Resize(r)) => {
+                        state
+                            .last_interactive_resizes
+                            .lock()
+                            .unwrap()
+                            .push((r.cols, r.rows));
+                        if start_req.argv.first().map(String::as_str) == Some("echo-pty") {
+                            let msg = format!("[resize:{}x{}]\n", r.cols, r.rows);
+                            let _ = tx
+                                .send(Ok(RunCommandEvent {
+                                    seq,
+                                    event: Some(run_command_event::Event::Stdout(msg.into_bytes())),
+                                }))
+                                .await;
+                            seq += 1;
+                        }
+                    }
+                    Some(run_interactive_request::Input::StdinEof(false))
+                    | Some(run_interactive_request::Input::Start(_))
+                    | None => {}
+                }
+            }
+
+            let exit_code = if start_req.argv.first().map(String::as_str) == Some("exit-after-eof")
+            {
+                start_req
+                    .argv
+                    .get(1)
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+
+            let _ = tx
+                .send(Ok(RunCommandEvent {
+                    seq,
+                    event: Some(run_command_event::Event::Exit(CommandExit {
+                        exit_code,
+                        signal: 0,
+                        status: CommandExitStatus::Exited as i32,
+                        duration_ms: 2,
+                        error_message: String::new(),
+                    })),
+                }))
+                .await;
+        });
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn create_disk(
         &self,
-        _request: Request<CreateDiskRequest>,
+        request: Request<CreateDiskRequest>,
     ) -> Result<Response<CreateDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        if req.id.trim().is_empty() || req.size_bytes == 0 {
+            return Err(Status::invalid_argument(
+                "disk id and positive size_bytes are required",
+            ));
+        }
+        let mut db = self.state.db.lock().unwrap();
+        if db.disks.contains_key(&req.id) {
+            return Err(Status::already_exists(format!(
+                "disk {} already exists",
+                req.id
+            )));
+        }
+        let info = DiskInfo {
+            id: req.id.clone(),
+            logical_bytes: req.size_bytes,
+            allocated_bytes: 4096,
+            created_at_unix_ms: 1_700_000_005_000,
+            label: req.label,
+            attached_sandbox_id: String::new(),
+            snapshots: Vec::new(),
+        };
+        db.disks.insert(req.id, info.clone());
+        Ok(Response::new(CreateDiskResponse { disk: Some(info) }))
     }
 
     async fn get_disk(
         &self,
-        _request: Request<GetDiskRequest>,
+        request: Request<GetDiskRequest>,
     ) -> Result<Response<GetDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let id = request.into_inner().disk_id;
+        let db = self.state.db.lock().unwrap();
+        let disk = db
+            .disks
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("disk {id} not found")))?;
+        Ok(Response::new(GetDiskResponse { disk: Some(disk) }))
     }
 
     async fn list_disks(
         &self,
         _request: Request<ListDisksRequest>,
     ) -> Result<Response<ListDisksResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let db = self.state.db.lock().unwrap();
+        let mut disks: Vec<DiskInfo> = db.disks.values().cloned().collect();
+        disks.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(Response::new(ListDisksResponse { disks }))
     }
 
     async fn delete_disk(
         &self,
-        _request: Request<DeleteDiskRequest>,
+        request: Request<DeleteDiskRequest>,
     ) -> Result<Response<DeleteDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let id = request.into_inner().disk_id;
+        let mut db = self.state.db.lock().unwrap();
+        let Some(existing) = db.disks.get(&id) else {
+            return Err(Status::not_found(format!("disk {id} not found")));
+        };
+        if !existing.attached_sandbox_id.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "disk {id} is attached to sandbox {}",
+                existing.attached_sandbox_id
+            )));
+        }
+        db.disks.remove(&id);
+        Ok(Response::new(DeleteDiskResponse { disk_id: id }))
     }
 
     async fn snapshot_disk(
         &self,
-        _request: Request<SnapshotDiskRequest>,
+        request: Request<SnapshotDiskRequest>,
     ) -> Result<Response<SnapshotDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        if req.snapshot_id.trim().is_empty() {
+            return Err(Status::invalid_argument("snapshot_id must not be empty"));
+        }
+        let mut db = self.state.db.lock().unwrap();
+        let disk = db
+            .disks
+            .get_mut(&req.disk_id)
+            .ok_or_else(|| Status::not_found(format!("disk {} not found", req.disk_id)))?;
+        if disk.snapshots.contains(&req.snapshot_id) {
+            return Err(Status::already_exists(format!(
+                "snapshot {} already exists on disk {}",
+                req.snapshot_id, req.disk_id
+            )));
+        }
+        disk.snapshots.push(req.snapshot_id.clone());
+        Ok(Response::new(SnapshotDiskResponse {
+            disk_id: req.disk_id,
+            snapshot_id: req.snapshot_id,
+            clone_method: DiskCloneMethod::Reflink as i32,
+            logical_bytes: disk.logical_bytes,
+            allocated_bytes: disk.allocated_bytes,
+        }))
     }
 
     async fn clone_disk(
         &self,
-        _request: Request<CloneDiskRequest>,
+        request: Request<CloneDiskRequest>,
     ) -> Result<Response<CloneDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let mut db = self.state.db.lock().unwrap();
+        if db.disks.contains_key(&req.new_disk_id) {
+            return Err(Status::already_exists(format!(
+                "disk {} already exists",
+                req.new_disk_id
+            )));
+        }
+        let src =
+            db.disks.get(&req.source_disk_id).cloned().ok_or_else(|| {
+                Status::not_found(format!("disk {} not found", req.source_disk_id))
+            })?;
+        if !req.source_snapshot_id.is_empty() && !src.snapshots.contains(&req.source_snapshot_id) {
+            return Err(Status::not_found(format!(
+                "snapshot {} not found on disk {}",
+                req.source_snapshot_id, req.source_disk_id
+            )));
+        }
+        let cloned = DiskInfo {
+            id: req.new_disk_id.clone(),
+            logical_bytes: src.logical_bytes,
+            allocated_bytes: src.allocated_bytes,
+            created_at_unix_ms: 1_700_000_006_000,
+            label: src.label,
+            attached_sandbox_id: String::new(),
+            snapshots: Vec::new(),
+        };
+        db.disks.insert(req.new_disk_id, cloned.clone());
+        Ok(Response::new(CloneDiskResponse {
+            disk: Some(cloned),
+            clone_method: DiskCloneMethod::Reflink as i32,
+        }))
     }
 
     async fn rollback_disk(
         &self,
-        _request: Request<RollbackDiskRequest>,
+        request: Request<RollbackDiskRequest>,
     ) -> Result<Response<RollbackDiskResponse>, Status> {
-        Err(Status::unimplemented("mock server does not emulate disks"))
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let db = self.state.db.lock().unwrap();
+        let disk = db
+            .disks
+            .get(&req.disk_id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("disk {} not found", req.disk_id)))?;
+        if !disk.snapshots.contains(&req.snapshot_id) {
+            return Err(Status::not_found(format!(
+                "snapshot {} not found on disk {}",
+                req.snapshot_id, req.disk_id
+            )));
+        }
+        Ok(Response::new(RollbackDiskResponse {
+            disk: Some(disk),
+            clone_method: DiskCloneMethod::Reflink as i32,
+        }))
+    }
+}
+
+fn mock_network_info(n: NetworkConfig, idx: u64) -> Option<SandboxNetworkInfo> {
+    n.enabled.then(|| SandboxNetworkInfo {
+        enabled: true,
+        proxy_url: format!("http://127.0.0.1:{}", 30000 + idx),
+        allowed_hosts: n.allowed_hosts,
+        secret_names: n.secrets.iter().map(|s| s.name.clone()).collect(),
+        secret_placeholders: n
+            .secrets
+            .iter()
+            .map(|s| {
+                let tok = if s.placeholder.is_empty() {
+                    format!("pumice_secret_mock_{}", s.name)
+                } else {
+                    s.placeholder.clone()
+                };
+                (s.name.clone(), tok)
+            })
+            .collect(),
+        deny_connect: n.deny_connect,
+        upstream_tls_mode: n.upstream_tls_mode,
+        mitm_enabled: n.enable_mitm,
+        mitm_ca_cert_pem: if n.enable_mitm {
+            "-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n".to_string()
+        } else {
+            String::new()
+        },
+        mitm_ca_guest_path: n.mitm_ca_guest_path,
+        mitm_hosts: n.mitm_hosts,
+    })
+}
+
+fn mock_disk_info(d: PersistentDiskConfig) -> SandboxDiskInfo {
+    SandboxDiskInfo {
+        disk_id: d.disk_id,
+        mount_path: if d.mount_path.is_empty() {
+            "/mnt/disk".to_string()
+        } else {
+            d.mount_path
+        },
+        read_only: d.read_only,
+        device_path: "/dev/vdb".to_string(),
     }
 }

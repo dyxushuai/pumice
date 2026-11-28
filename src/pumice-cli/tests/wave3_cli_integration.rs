@@ -1,0 +1,672 @@
+//! Integration tests for Wave 3 CLI features: TLS Proxy Mode 1/2, `pumice disk`
+//! subcommands & `--disk` attachment, and interactive PTY `sandbox run -it`.
+
+mod common;
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
+    use std::process::Stdio;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use serde_json::Value;
+    use tokio::io::AsyncWriteExt;
+    use tokio::io::unix::AsyncFd;
+    use tokio::process::Command;
+
+    use crate::common::MockServer;
+
+    fn pumice_bin() -> &'static str {
+        env!("CARGO_BIN_EXE_pumice")
+    }
+
+    async fn run_pumice(socket: &Path, args: &[&str]) -> std::process::Output {
+        Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(socket)
+            .args(args)
+            .output()
+            .await
+            .expect("spawn pumice binary")
+    }
+
+    #[tokio::test]
+    async fn cli_tls_mitm_and_disk_attachment_create_fork_get_ls() {
+        let server = MockServer::start().await;
+
+        // 1. Validation failures before hitting RPC.
+        let bad_tls_host = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--network",
+                "--upstream-tls-host",
+                "api.openai.com",
+            ],
+        )
+        .await;
+        assert!(!bad_tls_host.status.success());
+        assert!(
+            String::from_utf8_lossy(&bad_tls_host.stderr)
+                .contains("--upstream-tls-host requires --upstream-tls-mode matched")
+        );
+
+        let bad_mitm_host = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--network",
+                "--mitm-host",
+                "api.openai.com:443",
+            ],
+        )
+        .await;
+        assert!(!bad_mitm_host.status.success());
+        assert!(
+            String::from_utf8_lossy(&bad_mitm_host.stderr)
+                .contains("--mitm-host requires --enable-mitm")
+        );
+
+        let bad_mitm_ca = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--network",
+                "--mitm-ca-guest-path",
+                "/etc/ssl/mitm.pem",
+            ],
+        )
+        .await;
+        assert!(!bad_mitm_ca.status.success());
+        assert!(
+            String::from_utf8_lossy(&bad_mitm_ca.stderr)
+                .contains("--mitm-ca-guest-path requires --enable-mitm")
+        );
+
+        let bad_disk = run_pumice(
+            &server.socket_path,
+            &["sandbox", "create", "--disk", "work-disk:relative/path"],
+        )
+        .await;
+        assert!(!bad_disk.status.success());
+
+        // 2. Create disk first, then attach via `--disk` with TLS Mode 1 + MITM Mode 2.
+        let mk_disk = run_pumice(
+            &server.socket_path,
+            &[
+                "disk",
+                "create",
+                "work-disk",
+                "--size",
+                "512M",
+                "--label",
+                "agent-data",
+                "--json",
+            ],
+        )
+        .await;
+        assert!(
+            mk_disk.status.success(),
+            "disk create failed: {}",
+            String::from_utf8_lossy(&mk_disk.stderr)
+        );
+
+        let created_out = run_pumice(
+            &server.socket_path,
+            &[
+                "--json",
+                "sandbox",
+                "create",
+                "--name",
+                "tls-mitm-sb",
+                "--allow-host",
+                "api.openai.com:443",
+                "--upstream-tls-mode",
+                "matched",
+                "--upstream-tls-host",
+                "api.openai.com",
+                "--enable-mitm",
+                "--mitm-host",
+                "api.openai.com:443",
+                "--mitm-ca-guest-path",
+                "/etc/ssl/pumice-mitm.crt",
+                "--disk",
+                "work-disk:/mnt/work:ro",
+            ],
+        )
+        .await;
+        assert!(
+            created_out.status.success(),
+            "create failed: {}",
+            String::from_utf8_lossy(&created_out.stderr)
+        );
+        let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+        let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            created["sandbox"]["network"]["upstream_tls_mode"],
+            "MATCHED_HOSTS"
+        );
+        assert_eq!(created["sandbox"]["network"]["mitm_enabled"], true);
+        assert_eq!(
+            created["sandbox"]["network"]["mitm_hosts"],
+            serde_json::json!(["api.openai.com:443"])
+        );
+        assert_eq!(
+            created["sandbox"]["network"]["mitm_ca_guest_path"],
+            "/etc/ssl/pumice-mitm.crt"
+        );
+        assert_eq!(created["sandbox"]["disk"]["disk_id"], "work-disk");
+        assert_eq!(created["sandbox"]["disk"]["mount_path"], "/mnt/work");
+        assert_eq!(created["sandbox"]["disk"]["read_only"], true);
+
+        // 3. Human `sandbox get` and `sandbox ls` display TLS/MITM & disk info.
+        let get_human = run_pumice(&server.socket_path, &["sandbox", "get", &sb_id]).await;
+        assert!(get_human.status.success());
+        let get_text = String::from_utf8_lossy(&get_human.stdout);
+        assert!(
+            get_text.contains("Upstream TLS:") && get_text.contains("MATCHED_HOSTS"),
+            "get_text={get_text}"
+        );
+        assert!(
+            get_text.contains("MITM:") && get_text.contains("MITM Hosts:"),
+            "get_text={get_text}"
+        );
+        assert!(
+            get_text.contains("/etc/ssl/pumice-mitm.crt"),
+            "get_text={get_text}"
+        );
+        assert!(
+            get_text.contains("Disk:") && get_text.contains("work-disk -> /mnt/work (ro"),
+            "get_text={get_text}"
+        );
+
+        let ls_human = run_pumice(&server.socket_path, &["sandbox", "ls"]).await;
+        assert!(ls_human.status.success());
+        let ls_text = String::from_utf8_lossy(&ls_human.stdout);
+        assert!(
+            ls_text.contains("DISK")
+                && ls_text.contains("work-disk:/mnt/work:ro")
+                && ls_text.contains("tls=matched,mitm"),
+            "ls_text={ls_text}"
+        );
+
+        // 4. Checkpoint + fork with `--upstream-tls-mode all` and `--disk` (rw).
+        let ckpt_out = run_pumice(
+            &server.socket_path,
+            &["checkpoint", "create", &sb_id, "--name", "c0", "--json"],
+        )
+        .await;
+        assert!(ckpt_out.status.success());
+        let ckpt: Value = serde_json::from_slice(&ckpt_out.stdout).unwrap();
+        let ckpt_id = ckpt["checkpoint"]["id"].as_str().unwrap().to_string();
+
+        let fork_human = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "fork",
+                &ckpt_id,
+                "--upstream-tls-mode",
+                "all",
+                "--disk",
+                "fork-disk:/data",
+            ],
+        )
+        .await;
+        assert!(
+            fork_human.status.success(),
+            "fork failed: {}",
+            String::from_utf8_lossy(&fork_human.stderr)
+        );
+        let fork_text = String::from_utf8_lossy(&fork_human.stdout);
+        assert!(
+            fork_text.contains("ALL_ALLOWLISTED") && fork_text.contains("fork-disk -> /data (rw)"),
+            "fork_text={fork_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cli_disk_subcommands_end_to_end_json_and_human() {
+        let server = MockServer::start().await;
+
+        // Create with human sizes: 512M and 2G.
+        let c1 = run_pumice(
+            &server.socket_path,
+            &[
+                "disk", "create", "disk-a", "--size", "512M", "--label", "weights", "--json",
+            ],
+        )
+        .await;
+        assert!(
+            c1.status.success(),
+            "{}",
+            String::from_utf8_lossy(&c1.stderr)
+        );
+        let c1_json: Value = serde_json::from_slice(&c1.stdout).unwrap();
+        assert_eq!(c1_json["disk"]["id"], "disk-a");
+        assert_eq!(c1_json["disk"]["logical_bytes"], 512 * 1024 * 1024);
+        assert_eq!(c1_json["disk"]["label"], "weights");
+
+        let c2 = run_pumice(
+            &server.socket_path,
+            &["disk", "create", "disk-b", "--size", "2G"],
+        )
+        .await;
+        assert!(c2.status.success());
+        assert!(String::from_utf8_lossy(&c2.stdout).contains("2 GiB"));
+
+        // Snapshot
+        let snap = run_pumice(
+            &server.socket_path,
+            &["disk", "snapshot", "disk-a", "snap-1", "--json"],
+        )
+        .await;
+        assert!(snap.status.success());
+        let snap_json: Value = serde_json::from_slice(&snap.stdout).unwrap();
+        assert_eq!(snap_json["disk_id"], "disk-a");
+        assert_eq!(snap_json["snapshot_id"], "snap-1");
+        assert_eq!(snap_json["clone_method"], "REFLINK");
+
+        // Get (human + json)
+        let get_json_out =
+            run_pumice(&server.socket_path, &["disk", "get", "disk-a", "--json"]).await;
+        assert!(get_json_out.status.success());
+        let get_json: Value = serde_json::from_slice(&get_json_out.stdout).unwrap();
+        assert_eq!(get_json["snapshots"], serde_json::json!(["snap-1"]));
+
+        let get_human = run_pumice(&server.socket_path, &["disk", "get", "disk-a"]).await;
+        assert!(get_human.status.success());
+        let get_human_str = String::from_utf8_lossy(&get_human.stdout);
+        assert!(get_human_str.contains("512 MiB") && get_human_str.contains("snap-1"));
+
+        // Clone (from snapshot)
+        let clone_out = run_pumice(
+            &server.socket_path,
+            &[
+                "disk",
+                "clone",
+                "disk-a",
+                "disk-a-clone",
+                "--snapshot",
+                "snap-1",
+                "--json",
+            ],
+        )
+        .await;
+        assert!(clone_out.status.success());
+        let clone_json: Value = serde_json::from_slice(&clone_out.stdout).unwrap();
+        assert_eq!(clone_json["disk"]["id"], "disk-a-clone");
+        assert_eq!(clone_json["clone_method"], "REFLINK");
+
+        // Rollback
+        let rb_out = run_pumice(
+            &server.socket_path,
+            &["disk", "rollback", "disk-a", "snap-1", "--json"],
+        )
+        .await;
+        assert!(rb_out.status.success());
+        let rb_json: Value = serde_json::from_slice(&rb_out.stdout).unwrap();
+        assert_eq!(rb_json["disk"]["id"], "disk-a");
+        assert_eq!(rb_json["clone_method"], "REFLINK");
+
+        // List (table + json)
+        let ls_table = run_pumice(&server.socket_path, &["disk", "ls"]).await;
+        assert!(ls_table.status.success());
+        let ls_str = String::from_utf8_lossy(&ls_table.stdout);
+        assert!(
+            ls_str.contains("disk-a")
+                && ls_str.contains("disk-a-clone")
+                && ls_str.contains("disk-b")
+        );
+
+        let ls_json_out = run_pumice(&server.socket_path, &["disk", "ls", "--json"]).await;
+        assert!(ls_json_out.status.success());
+        let ls_json: Value = serde_json::from_slice(&ls_json_out.stdout).unwrap();
+        assert_eq!(ls_json["disks"].as_array().unwrap().len(), 3);
+
+        // Remove
+        let rm_out = run_pumice(
+            &server.socket_path,
+            &["disk", "rm", "disk-a-clone", "--json"],
+        )
+        .await;
+        assert!(rm_out.status.success());
+        let rm_json: Value = serde_json::from_slice(&rm_out.stdout).unwrap();
+        assert_eq!(rm_json["deleted"], true);
+    }
+
+    #[tokio::test]
+    async fn cli_sandbox_run_interactive_stdin_eof_and_exit_code() {
+        let server = MockServer::start().await;
+
+        let created_out = run_pumice(&server.socket_path, &["sandbox", "create", "--json"]).await;
+        let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+        let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+
+        // 1. Piped `-it` with explicit cols/rows/term pumps stdin -> echo -> EOF -> exit code 42.
+        let mut child = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args([
+                "sandbox",
+                "run",
+                "-it",
+                "--cols",
+                "120",
+                "--rows",
+                "40",
+                "--term",
+                "vt100",
+                &sb_id,
+                "--",
+                "exit-after-eof",
+                "42",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive run");
+
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"hello interactive\n").await.unwrap();
+            stdin.flush().await.unwrap();
+            drop(stdin);
+        }
+
+        let out = tokio::time::timeout(Duration::from_secs(5), child.wait_with_output())
+            .await
+            .expect("interactive run timed out")
+            .unwrap();
+        assert_eq!(out.status.code(), Some(42));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello interactive\n");
+        assert!(server.state.last_interactive_eof.load(Ordering::SeqCst));
+        assert_eq!(
+            *server.state.last_interactive_stdin.lock().unwrap(),
+            b"hello interactive\n"
+        );
+        let start_req = server
+            .state
+            .last_interactive_start
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap();
+        let pty = start_req.pty.unwrap();
+        assert!(pty.enabled);
+        assert_eq!(pty.cols, 120);
+        assert_eq!(pty.rows, 40);
+        assert_eq!(pty.term, "vt100");
+
+        // 2. Command that exits immediately even while stdin pipe stays open (must NOT hang!).
+        let mut child2 = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["sandbox", "run", "-i", &sb_id, "--", "exit-code", "7"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn immediate-exit interactive run");
+
+        let _keep_stdin_open = child2.stdin.take().unwrap();
+        let out2 = tokio::time::timeout(Duration::from_secs(5), child2.wait_with_output())
+            .await
+            .expect("immediate-exit interactive run hung on open stdin")
+            .unwrap();
+        assert_eq!(out2.status.code(), Some(7));
+    }
+
+    #[tokio::test]
+    async fn cli_sandbox_run_tty_raw_termios_restore_and_sigwinch_resize() {
+        let server = MockServer::start().await;
+        let created_out = run_pumice(&server.socket_path, &["sandbox", "create", "--json"]).await;
+        let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+        let sb_id = created["sandbox"]["id"].as_str().unwrap().to_string();
+
+        // Allocate a real host PTY pair to test termios raw mode, TIOCGWINSZ, and SIGWINCH.
+        let mut master_fd: libc::c_int = -1;
+        let mut slave_fd: libc::c_int = -1;
+        let initial_ws = libc::winsize {
+            ws_row: 33,
+            ws_col: 111,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: valid pointers for `openpty`; `termios` is null and `winsize` is initialized.
+        let rc = unsafe {
+            libc::openpty(
+                &mut master_fd,
+                &mut slave_fd,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &initial_ws,
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed: {}", std::io::Error::last_os_error());
+        // SAFETY: `openpty` succeeded and returned unique owned fds.
+        let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+        // SAFETY: `openpty` succeeded and returned unique owned fds.
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        // Ensure child does not inherit `master` or extra `slave` handles across exec.
+        for fd in [master.as_raw_fd(), slave.as_raw_fd()] {
+            // SAFETY: `fd` is a valid open file descriptor.
+            let rc_cloexec = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+            assert_eq!(rc_cloexec, 0);
+        }
+
+        let mut before_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `slave` is a valid PTY fd.
+        let rc_before = unsafe { libc::tcgetattr(slave.as_raw_fd(), before_termios.as_mut_ptr()) };
+        assert_eq!(rc_before, 0);
+        // SAFETY: `tcgetattr` succeeded.
+        let before_termios = unsafe { before_termios.assume_init() };
+
+        // Duplicate slave fd for stdin, stdout, stderr of child.
+        let slave_in = slave.try_clone().unwrap();
+        let slave_out = slave.try_clone().unwrap();
+        let slave_err = slave.try_clone().unwrap();
+
+        let mut child = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .env("TERM", "xterm-256color")
+            .args(["sandbox", "run", "-it", &sb_id, "--", "echo-pty"])
+            .stdin(Stdio::from(slave_in))
+            .stdout(Stdio::from(slave_out))
+            .stderr(Stdio::from(slave_err))
+            .spawn()
+            .expect("spawn PTY child");
+
+        let pid = i32::try_from(child.id().expect("child pid")).expect("pid fits i32");
+
+        // Set `O_NONBLOCK` on the test-owned PTY master and wrap in `AsyncFd` for deterministic
+        // close. SAFETY: `master` is a valid PTY master fd owned exclusively by this test.
+        let flags = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_GETFL) };
+        assert!(flags >= 0);
+        // SAFETY: `master` is valid and `flags | O_NONBLOCK` is valid for `F_SETFL`.
+        let rc_nb =
+            unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) };
+        assert_eq!(rc_nb, 0);
+        // SAFETY: `master` is a valid non-blocking fd owned exclusively by `AsyncFd` until dropped.
+        let async_master = unsafe { AsyncFd::register(master) }.unwrap();
+
+        async fn read_master_until(
+            async_master: &AsyncFd<OwnedFd>,
+            collected: &mut Vec<u8>,
+            needle: &str,
+        ) {
+            let mut buf = [0u8; 512];
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !String::from_utf8_lossy(collected).contains(needle) {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                assert!(
+                    !rem.is_zero(),
+                    "timed out waiting for `{needle}` in PTY output: {}",
+                    String::from_utf8_lossy(collected)
+                );
+                let mut guard = tokio::time::timeout(rem, async_master.readable())
+                    .await
+                    .expect("master readable timeout")
+                    .unwrap();
+                match guard.try_io(|inner| {
+                    // SAFETY: `inner` is a valid open fd and `buf` is a writable slice.
+                    let n = unsafe {
+                        libc::read(
+                            inner.get_ref().as_raw_fd(),
+                            buf.as_mut_ptr().cast(),
+                            buf.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                }) {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(n)) => collected.extend_from_slice(&buf[..n]),
+                    Ok(Err(err)) => panic!("master read error: {err}"),
+                    Err(_would_block) => continue,
+                }
+            }
+        }
+
+        // Wait until banner confirms `pumice` entered PTY mode with TIOCGWINSZ (111x33).
+        let mut collected = Vec::new();
+        read_master_until(&async_master, &mut collected, "pty=true cols=111 rows=33").await;
+
+        // Verify slave PTY is currently in raw mode (ECHO and ICANON cleared).
+        let mut during_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `slave` is a valid open PTY fd.
+        let rc_during = unsafe { libc::tcgetattr(slave.as_raw_fd(), during_termios.as_mut_ptr()) };
+        assert_eq!(rc_during, 0);
+        // SAFETY: `tcgetattr` succeeded.
+        let during_termios = unsafe { during_termios.assume_init() };
+        assert_eq!(
+            during_termios.c_lflag & (libc::ICANON | libc::ECHO),
+            0,
+            "expected raw mode while running, got c_lflag={:#x}",
+            during_termios.c_lflag
+        );
+
+        // Resize PTY master and deliver SIGWINCH to `pumice`.
+        let resized_ws = libc::winsize {
+            ws_row: 48,
+            ws_col: 160,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: `async_master` is a valid PTY master fd and `resized_ws` is initialized.
+        let rc_resize = unsafe {
+            libc::ioctl(
+                async_master.get_ref().as_raw_fd(),
+                libc::TIOCSWINSZ,
+                &resized_ws,
+            )
+        };
+        assert_eq!(rc_resize, 0);
+        // SAFETY: `pid` is our spawned child process.
+        let rc_kill = unsafe { libc::kill(pid, libc::SIGWINCH) };
+        assert_eq!(rc_kill, 0);
+
+        read_master_until(&async_master, &mut collected, "[resize:160x48]").await;
+
+        // Also send raw stdin input through the PTY master and confirm echo back.
+        {
+            let mut guard = async_master.writable().await.unwrap();
+            let written = guard
+                .try_io(|inner| {
+                    let payload = b"raw-pty-msg";
+                    // SAFETY: `inner` is valid and `payload` is a readable byte buffer.
+                    let n = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(written, b"raw-pty-msg".len());
+        }
+        read_master_until(&async_master, &mut collected, "raw-pty-msg").await;
+
+        // Ask `echo-pty` to exit while the PTY master is still open so we can verify
+        // `RawTerminalGuard` restored the slave's original termios flags on exit.
+        {
+            let mut guard = async_master.writable().await.unwrap();
+            let written = guard
+                .try_io(|inner| {
+                    let payload = b"__EXIT__";
+                    // SAFETY: `inner` is valid and `payload` is a readable byte buffer.
+                    let n = unsafe {
+                        libc::write(
+                            inner.get_ref().as_raw_fd(),
+                            payload.as_ptr().cast(),
+                            payload.len(),
+                        )
+                    };
+                    if n < 0 {
+                        Err(std::io::Error::last_os_error())
+                    } else {
+                        Ok(usize::try_from(n).unwrap_or(0))
+                    }
+                })
+                .unwrap()
+                .unwrap();
+            assert_eq!(written, b"__EXIT__".len());
+        }
+
+        let status = tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("PTY child did not exit")
+            .unwrap();
+        assert!(status.success(), "child exited with {status}");
+
+        // Verify original termios was restored on exit while master is still open!
+        let mut after_termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `slave` and `async_master` are still open in the test process.
+        let rc_after = unsafe { libc::tcgetattr(slave.as_raw_fd(), after_termios.as_mut_ptr()) };
+        assert_eq!(rc_after, 0);
+        // SAFETY: `tcgetattr` succeeded.
+        let after_termios = unsafe { after_termios.assume_init() };
+        assert_eq!(
+            after_termios.c_lflag, before_termios.c_lflag,
+            "termios c_lflag not restored on exit"
+        );
+        assert_eq!(
+            after_termios.c_iflag, before_termios.c_iflag,
+            "termios c_iflag not restored on exit"
+        );
+        assert_eq!(
+            after_termios.c_oflag, before_termios.c_oflag,
+            "termios c_oflag not restored on exit"
+        );
+        drop(async_master);
+
+        let resizes = server
+            .state
+            .last_interactive_resizes
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(resizes, vec![(160, 48)]);
+        assert_eq!(
+            *server.state.last_interactive_stdin.lock().unwrap(),
+            b"raw-pty-msg__EXIT__"
+        );
+    }
+}
