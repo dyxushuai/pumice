@@ -11,11 +11,26 @@ mod common;
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
+use std::process::{Command as StdCommand, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
+use clap::Parser;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use pumice_daemon::config::{CliArgs, DaemonConfig};
+use pumice_daemon::console_client::ConsoleClient;
+use pumice_daemon::server::DaemonServer;
+use pumice_proto::wire::{
+    CopyAck, CopyDirection, CopyDone, CopyStart, ExecExit, ExecExitStatus, ExecStart, FLAG_EOF,
+    FLAG_NONE, Frame, MsgType,
+};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 use common::MockServer;
@@ -151,7 +166,7 @@ async fn mcp_handshake_tools_list_and_strict_stdout_hygiene() {
     assert_eq!(ping["id"], 2);
     assert_eq!(ping["result"], json!({}));
 
-    // 4. tools/list must advertise all 12 core MVP 1 tools + sandbox_capabilities
+    // 4. tools/list must advertise all core MVP 1 tools + Path B workspace tools
     mcp.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
         .await;
     let listed = mcp.recv().await;
@@ -172,6 +187,14 @@ async fn mcp_handshake_tools_list_and_strict_stdout_hygiene() {
         "checkpoint_remove",
         "sandbox_fork",
         "sandbox_rollback",
+        "workspace_snapshot",
+        "workspace_branches",
+        "workspace_fork",
+        "workspace_remove",
+        "workspace_diff",
+        "workspace_push",
+        "workspace_pull",
+        "workspace_merge_back",
     ] {
         assert!(names.contains(expected), "missing MCP tool `{expected}`");
     }
@@ -490,4 +513,531 @@ async fn mcp_full_dogfood_workflow_end_to_end() {
     assert_eq!(rm_base["removed"], true);
 
     let _ = mcp.finish_and_check_clean().await;
+}
+
+#[tokio::test]
+async fn mcp_checkpoint_tree_recursive_remove_and_path_b_sandbox_options() {
+    let server = MockServer::start().await;
+    let mut mcp = McpHarness::spawn(&server.socket_path);
+
+    // Zero-trust secret collision in sandbox_create must fail cleanly with isError=true.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_create",
+            "arguments": {
+                "env": { "OPENAI_API_KEY": "sk-must-never-pass" },
+                "network": {
+                    "enabled": true,
+                    "secrets": [{
+                        "name": "OPENAI_API_KEY",
+                        "allowed_hosts": ["api.openai.com"],
+                        "host_env_var": "HOST_OPENAI"
+                    }]
+                }
+            }
+        }
+    }))
+    .await;
+    let bad_resp = mcp.recv().await;
+    assert_eq!(bad_resp["result"]["isError"], true);
+
+    // Create sandbox with network + secret placeholder + workspace.
+    let base = mcp
+        .call_tool(
+            2,
+            "sandbox_create",
+            json!({
+                "name": "tree-base",
+                "network": {
+                    "enabled": true,
+                    "allowed_hosts": ["api.openai.com:443"],
+                    "deny_connect": true,
+                    "secrets": [{
+                        "name": "OPENAI_API_KEY",
+                        "allowed_hosts": ["api.openai.com"],
+                        "host_env_var": "HOST_OPENAI"
+                    }]
+                },
+                "workspace": {
+                    "branch": "main",
+                    "mount_path": "/workspace"
+                }
+            }),
+        )
+        .await;
+    let sb0 = base["sandbox"]["id"].as_str().unwrap().to_string();
+    assert_eq!(base["sandbox"]["network"]["enabled"], true);
+    assert_eq!(base["sandbox"]["workspace"]["branch"], "main");
+
+    // Build C0 -> C1 -> C2 checkpoint tree.
+    let c0 = mcp
+        .call_tool(
+            3,
+            "checkpoint_create",
+            json!({ "sandbox_id": sb0, "name": "c0" }),
+        )
+        .await["checkpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sb1 = mcp
+        .call_tool(
+            4,
+            "sandbox_fork",
+            json!({
+                "checkpoint_id": c0,
+                "name": "fork-1",
+                "network": { "enabled": true, "allowed_hosts": ["pypi.org:443"] }
+            }),
+        )
+        .await["sandbox"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c1 = mcp
+        .call_tool(
+            5,
+            "checkpoint_create",
+            json!({ "sandbox_id": sb1, "name": "c1" }),
+        )
+        .await["checkpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sb2 = mcp
+        .call_tool(
+            6,
+            "sandbox_fork",
+            json!({ "checkpoint_id": c1, "name": "fork-2" }),
+        )
+        .await["sandbox"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let c2 = mcp
+        .call_tool(
+            7,
+            "checkpoint_create",
+            json!({ "sandbox_id": sb2, "name": "c2" }),
+        )
+        .await["checkpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let sb3 = mcp
+        .call_tool(
+            8,
+            "sandbox_fork",
+            json!({ "checkpoint_id": c2, "name": "fork-3" }),
+        )
+        .await["sandbox"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Inspect checkpoint tree via `checkpoint_list` with `tree: true`.
+    let listed = mcp
+        .call_tool(
+            9,
+            "checkpoint_list",
+            json!({ "ancestor_checkpoint_id": c0, "tree": true }),
+        )
+        .await;
+    assert_eq!(listed["checkpoints"].as_array().unwrap().len(), 3);
+    assert_eq!(listed["tree"][0]["checkpoint"]["id"], c0);
+    assert_eq!(listed["tree"][0]["children"][0]["checkpoint"]["id"], c1);
+    assert_eq!(
+        listed["tree"][0]["children"][0]["children"][0]["checkpoint"]["id"],
+        c2
+    );
+
+    // Recursive remove must fail while sb3 holds a live ref on descendant C2.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": {
+            "name": "checkpoint_remove",
+            "arguments": { "checkpoint_id": c0, "recursive": true }
+        }
+    }))
+    .await;
+    let blocked = mcp.recv().await;
+    assert_eq!(blocked["result"]["isError"], true);
+
+    for sb in [&sb3, &sb2, &sb1, &sb0] {
+        let _ = mcp
+            .call_tool(
+                11,
+                "sandbox_remove",
+                json!({ "sandbox_id": sb, "force": true }),
+            )
+            .await;
+    }
+
+    let removed = mcp
+        .call_tool(
+            12,
+            "checkpoint_remove",
+            json!({ "checkpoint_id": c0, "recursive": true }),
+        )
+        .await;
+    assert_eq!(removed["removed"], true);
+    assert_eq!(removed["removed_checkpoint_ids"], json!([c2, c1, c0]));
+
+    let _ = mcp.finish_and_check_clean().await;
+}
+
+async fn read_wire_frame(conn: &mut UnixStream, buf: &mut Vec<u8>) -> Option<Frame> {
+    let mut tmp = [0u8; 8192];
+    loop {
+        if let Some((frame, consumed)) = Frame::decode_stream(buf).unwrap() {
+            buf.drain(..consumed);
+            return Some(frame);
+        }
+        let n = conn.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn write_wire_frame(conn: &mut UnixStream, frame: Frame) {
+    conn.write_all(&frame.encode().unwrap()).await.unwrap();
+}
+
+fn pack_dir_tar_gz(dir: &Path) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = tar::Builder::new(&mut enc);
+        tar.append_dir_all(".", dir).unwrap();
+        tar.finish().unwrap();
+    }
+    enc.finish().unwrap()
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> String {
+    let out = StdCommand::new("git")
+        .current_dir(dir)
+        .args(args)
+        .output()
+        .expect("git must be installed");
+    assert!(
+        out.status.success(),
+        "git {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[tokio::test]
+async fn mcp_workspace_end_to_end_real_daemon_and_64k_bounding() {
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--assets-dir",
+        assets.to_str().unwrap(),
+        "--spare-pool-size",
+        "0",
+        "--disable-prewarm",
+    ]);
+    let spawned = DaemonServer::spawn_with_shutdown(DaemonConfig::from_cli(cli)).unwrap();
+    let mgr = Arc::clone(&spawned.manager);
+
+    // Prepare real Git repo on host.
+    let repo_dir = tmp.path().join("repo");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    run_git(&repo_dir, &["config", "user.name", "MCP Tester"]);
+    run_git(&repo_dir, &["config", "user.email", "mcp@example.com"]);
+    fs::write(
+        repo_dir.join("main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    // Attach mock guest VirtioConsole to real `pumiced` for workspace_push / workspace_pull.
+    let ctrl_sock = tmp.path().join("mcp-guest.sock");
+    let listener = UnixListener::bind(&ctrl_sock).unwrap();
+    let guest_root = tmp.path().join("guest-ws");
+    fs::create_dir_all(&guest_root).unwrap();
+    let guest_root_task = guest_root.clone();
+    let mock_guest = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut copy_buf = Vec::new();
+        while let Some(frame) = read_wire_frame(&mut conn, &mut buf).await {
+            let ep = frame.header.epoch_id;
+            let req_id = frame.header.req_id;
+            match frame.header.msg_type {
+                MsgType::CopyStart => {
+                    let start = CopyStart::decode(&frame.payload).unwrap();
+                    match start.direction {
+                        CopyDirection::HostToGuest => {
+                            copy_buf.clear();
+                            let ack = CopyAck {
+                                initial_credit: 1024 * 1024,
+                                accepted_size: 0,
+                                mode: 0o755,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                        CopyDirection::GuestToHost => {
+                            let payload = pack_dir_tar_gz(&guest_root_task);
+                            let ack = CopyAck {
+                                initial_credit: 1024 * 1024,
+                                accepted_size: payload.len() as u64,
+                                mode: 0o755,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(
+                                    MsgType::CopyChunk,
+                                    FLAG_EOF,
+                                    ep,
+                                    req_id,
+                                    payload.clone(),
+                                )
+                                .unwrap(),
+                            )
+                            .await;
+                            let done = CopyDone {
+                                bytes_transferred: payload.len() as u64,
+                                files_transferred: 1,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                MsgType::CopyChunk => {
+                    copy_buf.extend_from_slice(&frame.payload);
+                    if frame.header.is_eof() {
+                        let dec = GzDecoder::new(copy_buf.as_slice());
+                        let mut archive = tar::Archive::new(dec);
+                        archive.unpack(&guest_root_task).unwrap();
+                        let done = CopyDone {
+                            bytes_transferred: copy_buf.len() as u64,
+                            files_transferred: 1,
+                        };
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                .unwrap(),
+                        )
+                        .await;
+                    }
+                }
+                MsgType::ExecStart => {
+                    let _ = ExecStart::decode(&frame.payload).unwrap();
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    let exit = ExecExit {
+                        exit_code: 0,
+                        signal: 0,
+                        status: ExecExitStatus::Exited,
+                        duration_ms: 1,
+                        error_message: String::new(),
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecExit,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            exit.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox("sb-mcp-ws".into(), String::new(), None, Some(console))
+        .unwrap();
+
+    let mut mcp = McpHarness::spawn(&sock);
+
+    // 1. workspace_snapshot
+    let snap = mcp
+        .call_tool(
+            1,
+            "workspace_snapshot",
+            json!({
+                "host_path": repo_dir.to_str().unwrap(),
+                "branch": "main",
+                "message": "init",
+                "git_repo": true
+            }),
+        )
+        .await;
+    assert_eq!(snap["branch"], "main");
+    assert_eq!(snap["file_count"], 1);
+    assert_eq!(snap["git_branch"], "main");
+
+    // 2. workspace_fork & workspace_branches
+    let forked = mcp
+        .call_tool(
+            2,
+            "workspace_fork",
+            json!({ "source_branch": "main", "new_branch": "agent-mcp" }),
+        )
+        .await;
+    assert_eq!(forked["branch"]["name"], "agent-mcp");
+
+    let branches = mcp.call_tool(3, "workspace_branches", json!({})).await;
+    assert_eq!(branches["branches"].as_array().unwrap().len(), 2);
+
+    // 3. workspace_push into mock guest
+    let push = mcp
+        .call_tool(
+            4,
+            "workspace_push",
+            json!({ "sandbox_id": "sb-mcp-ws", "branch": "agent-mcp" }),
+        )
+        .await;
+    assert_eq!(push["incremental"], false);
+    assert_eq!(push["written_entries"], 1);
+    assert!(guest_root.join("main.rs").is_file());
+
+    // 4. Simulate guest edits (>80 KiB file so unified_patch triggers 64 KiB bounding!)
+    let big_content = "line-of-agent-output\n".repeat(4_500);
+    fs::write(guest_root.join("big_output.txt"), &big_content).unwrap();
+    fs::write(guest_root.join("lib.rs"), "pub fn ok() -> bool { true }\n").unwrap();
+
+    let pull = mcp
+        .call_tool(
+            5,
+            "workspace_pull",
+            json!({
+                "sandbox_id": "sb-mcp-ws",
+                "branch": "agent-mcp",
+                "message": "guest output"
+            }),
+        )
+        .await;
+    assert_eq!(pull["file_count"], 3);
+
+    // 5. workspace_diff must bound >64 KiB unified_patch cleanly!
+    let diff = mcp
+        .call_tool(
+            6,
+            "workspace_diff",
+            json!({
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "include_patch": true
+            }),
+        )
+        .await;
+    assert_eq!(diff["stats"]["added"], 2);
+    assert_eq!(diff["patch_truncated"], true);
+    assert_eq!(diff["truncated"], true);
+    assert!(diff["patch_total_bytes"].as_u64().unwrap() > 65_536);
+    assert!(
+        diff["unified_patch"]
+            .as_str()
+            .unwrap()
+            .contains("truncated")
+    );
+
+    // 6. workspace_merge_back (dry_run, then new-branch in real Git repo)
+    let dry = mcp
+        .call_tool(
+            7,
+            "workspace_merge_back",
+            json!({
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "host_dir": repo_dir.to_str().unwrap(),
+                "dry_run": true
+            }),
+        )
+        .await;
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["applied"], false);
+    assert_eq!(dry["patch_truncated"], true);
+
+    let merged = mcp
+        .call_tool(
+            8,
+            "workspace_merge_back",
+            json!({
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "host_dir": repo_dir.to_str().unwrap(),
+                "git_mode": "new_branch",
+                "git_branch": "pumice/mcp-review",
+                "commit_message": "merge via mcp"
+            }),
+        )
+        .await;
+    assert_eq!(merged["applied"], true);
+    assert_eq!(merged["git_branch"], "pumice/mcp-review");
+    assert_eq!(
+        run_git(&repo_dir, &["show", "pumice/mcp-review:lib.rs"]),
+        "pub fn ok() -> bool { true }\n"
+    );
+
+    // 7. workspace_remove
+    let rm = mcp
+        .call_tool(9, "workspace_remove", json!({ "branch": "agent-mcp" }))
+        .await;
+    assert_eq!(rm["branch"], "agent-mcp");
+    assert_eq!(rm["deleted"], true);
+
+    let _ = mcp.finish_and_check_clean().await;
+    drop(mgr);
+    let _ = spawned.shutdown_tx.send(());
+    spawned.task.await.unwrap().unwrap();
+    mock_guest.abort();
 }

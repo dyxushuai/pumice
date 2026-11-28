@@ -1,16 +1,22 @@
 //! MCP tool schemas, dispatch, and bounded stream output truncation.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use pumice_proto::v1::{
-    CommandExit, CommandExitStatus, CreateCheckpointRequest, CreateSandboxRequest,
-    ForkSandboxRequest, GetCapabilitiesRequest, GetSandboxRequest, ListCheckpointsRequest,
-    ListSandboxesRequest, RemoveCheckpointRequest, RemoveSandboxRequest, RollbackSandboxRequest,
-    RunCommandRequest, run_command_event,
+    CheckpointInfo, CommandExit, CommandExitStatus, CreateCheckpointRequest, CreateSandboxRequest,
+    DeleteWorkspaceBranchRequest, DiffWorkspaceRequest, ForkSandboxRequest,
+    ForkWorkspaceBranchRequest, GetCapabilitiesRequest, GetSandboxRequest, ListCheckpointsRequest,
+    ListSandboxesRequest, ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig,
+    RemoveCheckpointRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
+    SecretPlaceholderConfig, SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest,
+    SyncWorkspaceToSandboxRequest, WorkspaceBranchInfo, WorkspaceCommitInfo, WorkspaceConfig,
+    WorkspaceDiffEntry, WorkspaceDiffKind, WorkspaceDiffStats, WorkspaceDriftEntry,
+    WorkspaceDriftPolicy, WorkspaceGitMergeMode, run_command_event,
 };
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
@@ -20,6 +26,7 @@ use crate::archive::{
     copy_to_sandbox,
 };
 use crate::client::connect_uds;
+use crate::commands::resolve_host_path_string;
 use crate::output::{
     CapabilitiesView, CheckpointView, CopyView, CreateCheckpointView, CreateSandboxView,
     ForkSandboxView, RollbackSandboxView, SandboxView, exit_status_name,
@@ -160,7 +167,9 @@ pub fn tool_definitions() -> Value {
                     "assets_dir": { "type": "string" },
                     "env": { "type": "object", "additionalProperties": { "type": "string" } },
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "boot_timeout_ms": { "type": "integer", "minimum": 1 }
+                    "boot_timeout_ms": { "type": "integer", "minimum": 1 },
+                    "network": network_schema(),
+                    "workspace": workspace_schema()
                 },
                 "additionalProperties": false
             }
@@ -276,7 +285,8 @@ pub fn tool_definitions() -> Value {
                     "sandbox_id": { "type": "string" },
                     "parent_checkpoint_id": { "type": "string" },
                     "ancestor_checkpoint_id": { "type": "string" },
-                    "labels": { "type": "object", "additionalProperties": { "type": "string" } }
+                    "labels": { "type": "object", "additionalProperties": { "type": "string" } },
+                    "tree": { "type": "boolean" }
                 },
                 "additionalProperties": false
             }
@@ -304,7 +314,9 @@ pub fn tool_definitions() -> Value {
                     "checkpoint_id": { "type": "string" },
                     "name": { "type": "string" },
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } },
-                    "prewarm_hot_pages": { "type": "boolean" }
+                    "prewarm_hot_pages": { "type": "boolean" },
+                    "network": network_schema(),
+                    "workspace": workspace_schema()
                 },
                 "required": ["checkpoint_id"],
                 "additionalProperties": false
@@ -319,6 +331,133 @@ pub fn tool_definitions() -> Value {
                     "sandbox_id": { "type": "string" }
                 },
                 "required": ["sandbox_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_snapshot",
+            "description": "Snapshot a host directory or Git worktree into a host-side CAS workspace branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "host_path": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "message": { "type": "string" },
+                    "author": { "type": "string" },
+                    "git_repo": { "type": "boolean" }
+                },
+                "required": ["host_path", "branch"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_branches",
+            "description": "List branches stored in the host-side CAS workspace store.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_fork",
+            "description": "Zero-copy fork an existing CAS workspace branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_branch": { "type": "string" },
+                    "new_branch": { "type": "string" }
+                },
+                "required": ["source_branch", "new_branch"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_remove",
+            "description": "Delete a CAS workspace branch reference.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string" }
+                },
+                "required": ["branch"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_diff",
+            "description": "Compute structured diff and bounded unified patch between two workspace refs.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": { "type": "string" },
+                    "target_ref": { "type": "string" },
+                    "include_patch": { "type": "boolean" },
+                    "context_lines": { "type": "integer", "minimum": 0 },
+                    "max_output_bytes": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["base_ref", "target_ref"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_push",
+            "description": "Incrementally sync a CAS workspace branch into a READY sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "guest_path": { "type": "string" },
+                    "full_sync": { "type": "boolean" }
+                },
+                "required": ["sandbox_id", "branch"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_pull",
+            "description": "Pull a workspace directory from a READY sandbox and commit it to a CAS branch.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "branch": { "type": "string" },
+                    "guest_path": { "type": "string" },
+                    "message": { "type": "string" },
+                    "author": { "type": "string" }
+                },
+                "required": ["sandbox_id", "branch"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "workspace_merge_back",
+            "description": "Drift-checked merge-back from a CAS workspace branch to a host directory or Git repo.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "base_ref": { "type": "string" },
+                    "target_ref": { "type": "string" },
+                    "host_dir": { "type": "string" },
+                    "dry_run": { "type": "boolean" },
+                    "drift_policy": {
+                        "type": "string",
+                        "enum": ["fail_on_conflict", "fail_on_any_drift", "force_overwrite"]
+                    },
+                    "git_mode": {
+                        "type": "string",
+                        "enum": ["none", "working_tree", "new_branch"]
+                    },
+                    "git_branch": { "type": "string" },
+                    "git_base_rev": { "type": "string" },
+                    "git_allow_dirty": { "type": "boolean" },
+                    "commit_message": { "type": "string" },
+                    "author_name": { "type": "string" },
+                    "author_email": { "type": "string" },
+                    "max_output_bytes": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["base_ref", "target_ref", "host_dir"],
                 "additionalProperties": false
             }
         }
@@ -345,17 +484,20 @@ pub async fn dispatch_tool_call(
             Ok(serde_json::to_value(CapabilitiesView::from(&resp))?)
         }
         "sandbox_create" => {
+            let env = opt_string_map(&args, "env")?;
+            let network = parse_network_config(&args, Some(&env))?;
+            let workspace = parse_workspace_config(&args)?;
             let resp = client
                 .create_sandbox(CreateSandboxRequest {
                     name: opt_string(&args, "name").unwrap_or_default(),
                     vcpu_count: opt_u32(&args, "vcpus")?.unwrap_or(0),
                     mem_size_mib: opt_u32(&args, "mem_mib")?.unwrap_or(0),
-                    env: opt_string_map(&args, "env")?,
+                    env,
                     labels: opt_string_map(&args, "labels")?,
                     assets_dir: opt_string(&args, "assets_dir").unwrap_or_default(),
                     boot_timeout_ms: opt_u64(&args, "boot_timeout_ms")?.unwrap_or(0),
-                    network: None,
-                    workspace: None,
+                    network,
+                    workspace,
                 })
                 .await
                 .context("CreateSandbox RPC failed")?
@@ -444,6 +586,7 @@ pub async fn dispatch_tool_call(
         }
         "checkpoint_list" => {
             let filter_sb = opt_string(&args, "sandbox_id");
+            let include_tree = args.get("tree").and_then(Value::as_bool).unwrap_or(false);
             let mut resp = client
                 .list_checkpoints(ListCheckpointsRequest {
                     label_selector: opt_string_map(&args, "labels")?,
@@ -460,7 +603,12 @@ pub async fn dispatch_tool_call(
             }
             let views: Vec<CheckpointView> =
                 resp.checkpoints.iter().map(CheckpointView::from).collect();
-            Ok(json!({ "checkpoints": views }))
+            if include_tree {
+                let tree = build_checkpoint_tree_json(&resp.checkpoints);
+                Ok(json!({ "checkpoints": views, "tree": tree }))
+            } else {
+                Ok(json!({ "checkpoints": views }))
+            }
         }
         "checkpoint_remove" => {
             let checkpoint_id = req_string(&args, "checkpoint_id")?;
@@ -495,14 +643,16 @@ pub async fn dispatch_tool_call(
                 .get("prewarm_hot_pages")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let network = parse_network_config(&args, None)?;
+            let workspace = parse_workspace_config(&args)?;
             let resp = client
                 .fork_sandbox(ForkSandboxRequest {
                     checkpoint_id,
                     name: opt_string(&args, "name").unwrap_or_default(),
                     labels: opt_string_map(&args, "labels")?,
                     prewarm_hot_pages: prewarm,
-                    network: None,
-                    workspace: None,
+                    network,
+                    workspace,
                 })
                 .await
                 .context("ForkSandbox RPC failed")?
@@ -517,6 +667,16 @@ pub async fn dispatch_tool_call(
                 .context("RollbackSandbox RPC failed")?
                 .into_inner();
             Ok(serde_json::to_value(RollbackSandboxView::from(&resp))?)
+        }
+        "workspace_snapshot"
+        | "workspace_branches"
+        | "workspace_fork"
+        | "workspace_remove"
+        | "workspace_diff"
+        | "workspace_push"
+        | "workspace_pull"
+        | "workspace_merge_back" => {
+            dispatch_workspace_tool(&mut client, name, args, default_max_output_bytes).await
         }
         other => bail!("unknown MCP tool: {other}"),
     }
@@ -704,6 +864,658 @@ fn opt_string_map(args: &Value, field: &str) -> Result<HashMap<String, String>> 
     }
 }
 
+fn network_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "enabled": { "type": "boolean" },
+            "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+            "deny_connect": { "type": "boolean" },
+            "secrets": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": { "type": "string" },
+                        "allowed_hosts": { "type": "array", "items": { "type": "string" } },
+                        "host_env_var": { "type": "string" },
+                        "host_file_path": { "type": "string" },
+                        "placeholder": { "type": "string" },
+                        "inject_query": { "type": "boolean" },
+                        "inject_body": { "type": "boolean" }
+                    },
+                    "required": ["name", "allowed_hosts"],
+                    "additionalProperties": false
+                }
+            }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn workspace_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "branch": { "type": "string" },
+            "host_repo_path": { "type": "string" },
+            "mount_path": { "type": "string" },
+            "read_only_anchor": { "type": "boolean" },
+            "git_repo": { "type": "boolean" }
+        },
+        "additionalProperties": false
+    })
+}
+
+fn parse_network_config(
+    args: &Value,
+    caller_env: Option<&HashMap<String, String>>,
+) -> Result<Option<NetworkConfig>> {
+    let Some(obj) = args.get("network") else {
+        return Ok(None);
+    };
+    if obj.is_null() {
+        return Ok(None);
+    }
+    if !obj.is_object() {
+        bail!("argument `network` must be an object");
+    }
+
+    let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    let allowed_hosts = if obj.get("allowed_hosts").is_some() {
+        req_string_vec(obj, "allowed_hosts")?
+    } else {
+        Vec::new()
+    };
+    let deny_connect = obj
+        .get("deny_connect")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut secrets = Vec::new();
+    if let Some(raw_secrets) = obj.get("secrets") {
+        let arr = raw_secrets
+            .as_array()
+            .ok_or_else(|| anyhow!("`network.secrets` must be an array"))?;
+        for item in arr {
+            if !item.is_object() {
+                bail!("each entry in `network.secrets` must be an object");
+            }
+            let name = req_string(item, "name")?;
+            if name.trim().is_empty() {
+                bail!("secret placeholder `name` must not be empty");
+            }
+            if matches!(
+                name.to_ascii_uppercase().as_str(),
+                "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+            ) {
+                bail!("secret placeholder `{name}` conflicts with reserved proxy env var");
+            }
+            if caller_env.is_some_and(|env| env.contains_key(&name)) {
+                bail!(
+                    "env var `{name}` conflicts with declared secret placeholder `{name}`; remove it from env"
+                );
+            }
+            let secret_hosts = req_string_vec(item, "allowed_hosts")?;
+            if secret_hosts.is_empty() {
+                bail!("secret `{name}` must declare at least one `allowed_hosts` entry");
+            }
+            let host_env_var = opt_string(item, "host_env_var").unwrap_or_default();
+            let raw_file = opt_string(item, "host_file_path").unwrap_or_default();
+            if host_env_var.is_empty() == raw_file.is_empty() {
+                bail!(
+                    "secret `{name}` must specify exactly one of `host_env_var` or `host_file_path`"
+                );
+            }
+            let host_file_path = if raw_file.is_empty() {
+                String::new()
+            } else {
+                resolve_host_path_string(Path::new(&raw_file))?
+            };
+            secrets.push(SecretPlaceholderConfig {
+                name,
+                allowed_hosts: secret_hosts,
+                host_env_var,
+                host_file_path,
+                placeholder: opt_string(item, "placeholder").unwrap_or_default(),
+                inject_query: item
+                    .get("inject_query")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                inject_body: item
+                    .get("inject_body")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+
+    if !enabled && (!allowed_hosts.is_empty() || !secrets.is_empty() || deny_connect) {
+        bail!(
+            "`network.enabled` must be true when allowed_hosts, secrets, or deny_connect are set"
+        );
+    }
+    if !enabled {
+        return Ok(None);
+    }
+
+    Ok(Some(NetworkConfig {
+        enabled: true,
+        allowed_hosts,
+        secrets,
+        deny_connect,
+    }))
+}
+
+fn parse_workspace_config(args: &Value) -> Result<Option<WorkspaceConfig>> {
+    let Some(obj) = args.get("workspace") else {
+        return Ok(None);
+    };
+    if obj.is_null() {
+        return Ok(None);
+    }
+    if !obj.is_object() {
+        bail!("argument `workspace` must be an object");
+    }
+    let branch = opt_string(obj, "branch").unwrap_or_default();
+    let raw_repo = opt_string(obj, "host_repo_path").unwrap_or_default();
+    if branch.is_empty() && raw_repo.is_empty() {
+        bail!("`workspace` requires at least one of `branch` or `host_repo_path`");
+    }
+    let host_repo_path = if raw_repo.is_empty() {
+        String::new()
+    } else {
+        resolve_host_path_string(Path::new(&raw_repo))?
+    };
+    Ok(Some(WorkspaceConfig {
+        host_repo_path,
+        mount_path: opt_string(obj, "mount_path").unwrap_or_default(),
+        read_only_anchor: obj
+            .get("read_only_anchor")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        branch,
+        git_repo: obj
+            .get("git_repo")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }))
+}
+
+#[derive(Debug, Serialize)]
+struct CheckpointTreeNodeView {
+    checkpoint: CheckpointView,
+    children: Vec<CheckpointTreeNodeView>,
+}
+
+fn build_checkpoint_tree_json(checkpoints: &[CheckpointInfo]) -> Vec<CheckpointTreeNodeView> {
+    let ids: HashSet<&str> = checkpoints.iter().map(|cp| cp.id.as_str()).collect();
+    let mut children: HashMap<&str, Vec<&CheckpointInfo>> = HashMap::new();
+    let mut roots: Vec<&CheckpointInfo> = Vec::new();
+
+    for cp in checkpoints {
+        if !cp.parent_checkpoint_id.is_empty()
+            && cp.parent_checkpoint_id != cp.id
+            && ids.contains(cp.parent_checkpoint_id.as_str())
+        {
+            children
+                .entry(cp.parent_checkpoint_id.as_str())
+                .or_default()
+                .push(cp);
+        } else {
+            roots.push(cp);
+        }
+    }
+
+    let sort_nodes = |list: &mut Vec<&CheckpointInfo>| {
+        list.sort_by(|a, b| {
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    sort_nodes(&mut roots);
+    for kids in children.values_mut() {
+        sort_nodes(kids);
+    }
+
+    fn build_node<'a>(
+        cp: &'a CheckpointInfo,
+        children: &HashMap<&'a str, Vec<&'a CheckpointInfo>>,
+        visited: &mut HashSet<&'a str>,
+    ) -> CheckpointTreeNodeView {
+        let mut kids = Vec::new();
+        if let Some(list) = children.get(cp.id.as_str()) {
+            for kid in list {
+                if visited.insert(kid.id.as_str()) {
+                    kids.push(build_node(kid, children, visited));
+                }
+            }
+        }
+        CheckpointTreeNodeView {
+            checkpoint: CheckpointView::from(cp),
+            children: kids,
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut forest = Vec::new();
+    for root in roots {
+        if visited.insert(root.id.as_str()) {
+            forest.push(build_node(root, &children, &mut visited));
+        }
+    }
+
+    let mut remaining: Vec<&CheckpointInfo> = checkpoints
+        .iter()
+        .filter(|cp| !visited.contains(cp.id.as_str()))
+        .collect();
+    sort_nodes(&mut remaining);
+    for node in remaining {
+        if visited.insert(node.id.as_str()) {
+            forest.push(build_node(node, &children, &mut visited));
+        }
+    }
+    forest
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceCommitView {
+    commit_id: String,
+    tree_id: String,
+    parents: Vec<String>,
+    message: String,
+    author: String,
+    created_at_unix_ms: u64,
+    metadata: BTreeMap<String, String>,
+}
+
+impl From<&WorkspaceCommitInfo> for WorkspaceCommitView {
+    fn from(c: &WorkspaceCommitInfo) -> Self {
+        Self {
+            commit_id: c.commit_id.clone(),
+            tree_id: c.tree_id.clone(),
+            parents: c.parents.clone(),
+            message: c.message.clone(),
+            author: c.author.clone(),
+            created_at_unix_ms: c.created_at_unix_ms,
+            metadata: c
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceBranchView {
+    name: String,
+    head_commit_id: String,
+    tree_id: String,
+    message: String,
+    created_at_unix_ms: u64,
+    metadata: BTreeMap<String, String>,
+}
+
+impl From<&WorkspaceBranchInfo> for WorkspaceBranchView {
+    fn from(b: &WorkspaceBranchInfo) -> Self {
+        Self {
+            name: b.name.clone(),
+            head_commit_id: b.head_commit_id.clone(),
+            tree_id: b.tree_id.clone(),
+            message: b.message.clone(),
+            created_at_unix_ms: b.created_at_unix_ms,
+            metadata: b
+                .metadata
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceDiffStatsView {
+    added: u64,
+    deleted: u64,
+    modified: u64,
+    bytes_added: u64,
+    bytes_deleted: u64,
+}
+
+impl From<&WorkspaceDiffStats> for WorkspaceDiffStatsView {
+    fn from(s: &WorkspaceDiffStats) -> Self {
+        Self {
+            added: s.added,
+            deleted: s.deleted,
+            modified: s.modified,
+            bytes_added: s.bytes_added,
+            bytes_deleted: s.bytes_deleted,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceDiffEntryView {
+    path: String,
+    kind: &'static str,
+    old_kind: String,
+    new_kind: String,
+    old_size: u64,
+    new_size: u64,
+}
+
+impl From<&WorkspaceDiffEntry> for WorkspaceDiffEntryView {
+    fn from(e: &WorkspaceDiffEntry) -> Self {
+        let kind =
+            match WorkspaceDiffKind::try_from(e.kind).unwrap_or(WorkspaceDiffKind::Unspecified) {
+                WorkspaceDiffKind::Added => "ADDED",
+                WorkspaceDiffKind::Deleted => "DELETED",
+                WorkspaceDiffKind::Modified => "MODIFIED",
+                WorkspaceDiffKind::Unspecified => "UNSPECIFIED",
+            };
+        Self {
+            path: e.path.clone(),
+            kind,
+            old_kind: e.old_kind.clone(),
+            new_kind: e.new_kind.clone(),
+            old_size: e.old_size,
+            new_size: e.new_size,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct WorkspaceDriftEntryView {
+    path: String,
+    reason: String,
+}
+
+impl From<&WorkspaceDriftEntry> for WorkspaceDriftEntryView {
+    fn from(d: &WorkspaceDriftEntry) -> Self {
+        Self {
+            path: d.path.clone(),
+            reason: d.reason.clone(),
+        }
+    }
+}
+
+fn bound_text(text: &str, max_bytes: usize) -> (String, u64, bool) {
+    let mut cap = BoundedCapture::new(max_bytes);
+    cap.push(text.as_bytes());
+    let total = cap.total_bytes();
+    let truncated = cap.is_truncated();
+    (cap.into_string_lossy(), total, truncated)
+}
+
+fn bound_diff_entries(
+    raw: &[WorkspaceDiffEntry],
+    max_bytes: usize,
+) -> (Vec<WorkspaceDiffEntryView>, bool) {
+    if raw.is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for entry in raw {
+        let view = WorkspaceDiffEntryView::from(entry);
+        let approx = serde_json::to_string(&view).map_or(128, |s| s.len() + 1);
+        if !out.is_empty() && used.saturating_add(approx) > max_bytes {
+            truncated = true;
+            break;
+        }
+        if max_bytes == 0 {
+            truncated = true;
+            break;
+        }
+        used = used.saturating_add(approx);
+        out.push(view);
+    }
+    (out, truncated)
+}
+
+async fn dispatch_workspace_tool(
+    client: &mut crate::client::RpcClient,
+    name: &str,
+    args: Value,
+    default_max_output_bytes: usize,
+) -> Result<Value> {
+    match name {
+        "workspace_snapshot" => {
+            let host_path = resolve_host_path_string(Path::new(&req_string(&args, "host_path")?))?;
+            let branch = req_string(&args, "branch")?;
+            let resp = client
+                .snapshot_workspace(SnapshotWorkspaceRequest {
+                    host_path,
+                    branch,
+                    message: opt_string(&args, "message").unwrap_or_default(),
+                    author: opt_string(&args, "author").unwrap_or_default(),
+                    git_repo: args
+                        .get("git_repo")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .await
+                .context("SnapshotWorkspace RPC failed")?
+                .into_inner();
+            Ok(json!({
+                "branch": resp.branch,
+                "commit": resp.commit.as_ref().map(WorkspaceCommitView::from),
+                "file_count": resp.file_count,
+                "total_bytes": resp.total_bytes,
+                "new_blobs": resp.new_blobs,
+                "reused_blobs": resp.reused_blobs,
+                "git_head_oid": resp.git_head_oid,
+                "git_branch": resp.git_branch,
+                "git_is_clean": resp.git_is_clean,
+            }))
+        }
+        "workspace_branches" => {
+            let resp = client
+                .list_workspace_branches(ListWorkspaceBranchesRequest {})
+                .await
+                .context("ListWorkspaceBranches RPC failed")?
+                .into_inner();
+            let branches: Vec<WorkspaceBranchView> = resp
+                .branches
+                .iter()
+                .map(WorkspaceBranchView::from)
+                .collect();
+            Ok(json!({ "branches": branches }))
+        }
+        "workspace_fork" => {
+            let resp = client
+                .fork_workspace_branch(ForkWorkspaceBranchRequest {
+                    source_branch: req_string(&args, "source_branch")?,
+                    new_branch: req_string(&args, "new_branch")?,
+                })
+                .await
+                .context("ForkWorkspaceBranch RPC failed")?
+                .into_inner();
+            Ok(json!({
+                "branch": resp.branch.as_ref().map(WorkspaceBranchView::from)
+            }))
+        }
+        "workspace_remove" => {
+            let resp = client
+                .delete_workspace_branch(DeleteWorkspaceBranchRequest {
+                    branch: req_string(&args, "branch")?,
+                })
+                .await
+                .context("DeleteWorkspaceBranch RPC failed")?
+                .into_inner();
+            Ok(json!({ "branch": resp.branch, "deleted": true }))
+        }
+        "workspace_diff" => {
+            let max_output_bytes = match opt_u64(&args, "max_output_bytes")? {
+                Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
+                None => default_max_output_bytes,
+            };
+            let resp = client
+                .diff_workspace(DiffWorkspaceRequest {
+                    base_ref: req_string(&args, "base_ref")?,
+                    target_ref: req_string(&args, "target_ref")?,
+                    include_patch: args
+                        .get("include_patch")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    context_lines: opt_u32(&args, "context_lines")?.unwrap_or(3),
+                })
+                .await
+                .context("DiffWorkspace RPC failed")?
+                .into_inner();
+            let entries_total = resp.entries.len();
+            let (entries, entries_truncated) = bound_diff_entries(&resp.entries, max_output_bytes);
+            let (unified_patch, patch_total_bytes, patch_truncated) =
+                bound_text(&resp.unified_patch, max_output_bytes);
+            Ok(json!({
+                "base_tree": resp.base_tree,
+                "target_tree": resp.target_tree,
+                "entries": entries,
+                "entries_total": entries_total,
+                "entries_truncated": entries_truncated,
+                "stats": resp.stats.as_ref().map(WorkspaceDiffStatsView::from),
+                "unified_patch": unified_patch,
+                "patch_total_bytes": patch_total_bytes,
+                "patch_truncated": patch_truncated,
+                "truncated": entries_truncated || patch_truncated,
+            }))
+        }
+        "workspace_push" => {
+            let resp = client
+                .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
+                    sandbox_id: req_string(&args, "sandbox_id")?,
+                    branch: req_string(&args, "branch")?,
+                    guest_path: opt_string(&args, "guest_path").unwrap_or_default(),
+                    full_sync: args
+                        .get("full_sync")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .await
+                .context("SyncWorkspaceToSandbox RPC failed")?
+                .into_inner();
+            Ok(json!({
+                "branch": resp.branch,
+                "commit_id": resp.commit_id,
+                "tree_id": resp.tree_id,
+                "guest_path": resp.guest_path,
+                "incremental": resp.incremental,
+                "written_entries": resp.written_entries,
+                "deleted_entries": resp.deleted_entries,
+                "unchanged_entries": resp.unchanged_entries,
+                "bytes_transferred": resp.bytes_transferred,
+            }))
+        }
+        "workspace_pull" => {
+            let resp = client
+                .sync_workspace_from_sandbox(SyncWorkspaceFromSandboxRequest {
+                    sandbox_id: req_string(&args, "sandbox_id")?,
+                    branch: req_string(&args, "branch")?,
+                    guest_path: opt_string(&args, "guest_path").unwrap_or_default(),
+                    message: opt_string(&args, "message").unwrap_or_default(),
+                    author: opt_string(&args, "author").unwrap_or_default(),
+                })
+                .await
+                .context("SyncWorkspaceFromSandbox RPC failed")?
+                .into_inner();
+            Ok(json!({
+                "branch": resp.branch,
+                "commit": resp.commit.as_ref().map(WorkspaceCommitView::from),
+                "parent_commit_id": resp.parent_commit_id,
+                "file_count": resp.file_count,
+                "total_bytes": resp.total_bytes,
+                "new_blobs": resp.new_blobs,
+                "reused_blobs": resp.reused_blobs,
+                "diff_from_parent": resp.diff_from_parent.as_ref().map(WorkspaceDiffStatsView::from),
+            }))
+        }
+        "workspace_merge_back" => {
+            let host_dir = resolve_host_path_string(Path::new(&req_string(&args, "host_dir")?))?;
+            let max_output_bytes = match opt_u64(&args, "max_output_bytes")? {
+                Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
+                None => default_max_output_bytes,
+            };
+            let drift_policy = match opt_string(&args, "drift_policy")
+                .unwrap_or_else(|| "fail_on_conflict".to_string())
+                .as_str()
+            {
+                "fail_on_conflict" => WorkspaceDriftPolicy::FailOnConflict,
+                "fail_on_any_drift" => WorkspaceDriftPolicy::FailOnAnyDrift,
+                "force_overwrite" => WorkspaceDriftPolicy::ForceOverwrite,
+                other => bail!("unknown `drift_policy` value `{other}`"),
+            };
+            let git_mode = match opt_string(&args, "git_mode")
+                .unwrap_or_else(|| "none".to_string())
+                .as_str()
+            {
+                "none" => WorkspaceGitMergeMode::None,
+                "working_tree" => WorkspaceGitMergeMode::WorkingTree,
+                "new_branch" => WorkspaceGitMergeMode::NewBranch,
+                other => bail!("unknown `git_mode` value `{other}`"),
+            };
+            let git_branch = opt_string(&args, "git_branch").unwrap_or_default();
+            if git_mode == WorkspaceGitMergeMode::NewBranch && git_branch.is_empty() {
+                bail!("`git_branch` is required when `git_mode` is `new_branch`");
+            }
+            let resp = client
+                .merge_back_workspace(MergeBackWorkspaceRequest {
+                    base_ref: req_string(&args, "base_ref")?,
+                    target_ref: req_string(&args, "target_ref")?,
+                    host_dir,
+                    dry_run: args
+                        .get("dry_run")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    drift_policy: drift_policy as i32,
+                    git_mode: git_mode as i32,
+                    git_branch,
+                    git_base_rev: opt_string(&args, "git_base_rev").unwrap_or_default(),
+                    git_allow_dirty: args
+                        .get("git_allow_dirty")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    commit_message: opt_string(&args, "commit_message").unwrap_or_default(),
+                    author_name: opt_string(&args, "author_name").unwrap_or_default(),
+                    author_email: opt_string(&args, "author_email").unwrap_or_default(),
+                })
+                .await
+                .context("MergeBackWorkspace RPC failed")?
+                .into_inner();
+            let (unified_patch, patch_total_bytes, patch_truncated) =
+                bound_text(&resp.unified_patch, max_output_bytes);
+            let conflicting_drift: Vec<WorkspaceDriftEntryView> = resp
+                .conflicting_drift
+                .iter()
+                .map(WorkspaceDriftEntryView::from)
+                .collect();
+            let non_conflicting_drift: Vec<WorkspaceDriftEntryView> = resp
+                .non_conflicting_drift
+                .iter()
+                .map(WorkspaceDriftEntryView::from)
+                .collect();
+            Ok(json!({
+                "applied": resp.applied,
+                "dry_run": resp.dry_run,
+                "base_tree": resp.base_tree,
+                "target_tree": resp.target_tree,
+                "stats": resp.stats.as_ref().map(WorkspaceDiffStatsView::from),
+                "unified_patch": unified_patch,
+                "patch_total_bytes": patch_total_bytes,
+                "patch_truncated": patch_truncated,
+                "truncated": patch_truncated,
+                "conflicting_drift": conflicting_drift,
+                "non_conflicting_drift": non_conflicting_drift,
+                "git_branch": resp.git_branch,
+                "git_commit_oid": resp.git_commit_oid,
+            }))
+        }
+        other => bail!("unknown workspace MCP tool: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -730,5 +1542,88 @@ mod tests {
         assert!(text.starts_with("0123456789"), "text={text}");
         assert!(text.ends_with("abcdefghij"), "text={text}");
         assert!(text.contains("truncated 10 bytes"), "text={text}");
+    }
+
+    #[test]
+    fn bound_diff_entries_caps_large_lists() {
+        let entries: Vec<WorkspaceDiffEntry> = (0..20)
+            .map(|i| WorkspaceDiffEntry {
+                path: format!("dir/file_{i:02}.rs"),
+                kind: WorkspaceDiffKind::Added as i32,
+                old_kind: String::new(),
+                new_kind: "file".to_string(),
+                old_size: 0,
+                new_size: 100,
+            })
+            .collect();
+        let (bounded, truncated) = bound_diff_entries(&entries, 300);
+        assert!(truncated);
+        assert!(!bounded.is_empty() && bounded.len() < 20);
+
+        let (empty, empty_trunc) = bound_diff_entries(&entries, 0);
+        assert!(empty.is_empty());
+        assert!(empty_trunc);
+    }
+
+    #[test]
+    fn checkpoint_tree_json_orders_roots_children_and_cycles() {
+        let mk = |id: &str, parent: &str, ts: u64| CheckpointInfo {
+            id: id.to_string(),
+            name: id.to_string(),
+            source_sandbox_id: "sb-1".to_string(),
+            vcpu_count: 1,
+            mem_size_mib: 256,
+            memory_file_bytes: 1,
+            created_at_unix_ms: ts,
+            ref_count: 0,
+            labels: HashMap::new(),
+            asset_version: String::new(),
+            parent_checkpoint_id: parent.to_string(),
+            depth: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
+        };
+        let forest = build_checkpoint_tree_json(&[
+            mk("c1", "c0", 20),
+            mk("c0", "", 10),
+            mk("cyc-a", "cyc-b", 30),
+            mk("cyc-b", "cyc-a", 40),
+        ]);
+        assert_eq!(forest.len(), 2);
+        assert_eq!(forest[0].checkpoint.id, "c0");
+        assert_eq!(forest[0].children.len(), 1);
+        assert_eq!(forest[0].children[0].checkpoint.id, "c1");
+        assert_eq!(forest[1].checkpoint.id, "cyc-a");
+        assert_eq!(forest[1].children[0].checkpoint.id, "cyc-b");
+    }
+
+    #[test]
+    fn parse_network_and_workspace_config_validates_zero_trust() {
+        let mut env = HashMap::new();
+        env.insert("OPENAI_API_KEY".to_string(), "sk-leak".to_string());
+        let bad = json!({
+            "network": {
+                "enabled": true,
+                "secrets": [{
+                    "name": "OPENAI_API_KEY",
+                    "allowed_hosts": ["api.openai.com"],
+                    "host_env_var": "HOST_OPENAI"
+                }]
+            }
+        });
+        let _ = parse_network_config(&bad, Some(&env)).unwrap_err();
+
+        let missing_src = json!({
+            "network": {
+                "secrets": [{
+                    "name": "TOKEN",
+                    "allowed_hosts": ["example.com"]
+                }]
+            }
+        });
+        let _ = parse_network_config(&missing_src, None).unwrap_err();
+
+        let empty_ws = json!({ "workspace": {} });
+        let _ = parse_workspace_config(&empty_ws).unwrap_err();
     }
 }
