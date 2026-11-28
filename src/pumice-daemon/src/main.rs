@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_addr};
+use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_addr, validate_http_auth_token};
 use pumice_daemon::doctor::set_default_rootfs_fs;
 use pumice_daemon::http_gateway::HttpGatewayServer;
 use pumice_daemon::metrics::{DaemonMetrics, MetricsServer, validate_metrics_addr};
@@ -62,6 +62,7 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     }
     if let Some(http_addr) = config.http_addr {
         validate_http_addr(http_addr)?;
+        validate_http_auth_token(config.http_auth_token.as_deref())?;
     }
     if config.metrics_addr.is_none() && config.http_addr.is_none() {
         return DaemonServer::run_until_signal(config).await;

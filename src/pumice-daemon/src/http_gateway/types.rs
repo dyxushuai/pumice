@@ -9,10 +9,18 @@ use axum::http::header::CONTENT_TYPE;
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tonic::Code;
 
 use crate::cgroup::CgroupDiagnostics;
+
+pub(super) fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Option::unwrap_or_default)
+}
 
 /// Canonical JSON error envelope returned for all HTTP gateway errors.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,17 +117,27 @@ impl<T: Serialize> IntoResponse for JsonResponse<T> {
                 bytes,
             )
                 .into_response(),
-            Err(err) => (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(
-                    CONTENT_TYPE,
-                    HeaderValue::from_static("application/json; charset=utf-8"),
-                )],
-                format!(
-                    "{{\"error\":{{\"code\":\"internal\",\"message\":\"JSON serialization failed: {err}\"}}}}"
-                ),
-            )
-                .into_response(),
+            Err(err) => {
+                let fallback = ErrorEnvelope {
+                    error: ErrorBody {
+                        code: "internal".to_string(),
+                        message: format!("JSON serialization failed: {err}"),
+                    },
+                };
+                let body = serde_json::to_vec(&fallback).unwrap_or_else(|_| {
+                    br#"{"error":{"code":"internal","message":"JSON serialization failed"}}"#
+                        .to_vec()
+                });
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    [(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/json; charset=utf-8"),
+                    )],
+                    body,
+                )
+                    .into_response()
+            }
         }
     }
 }
@@ -438,65 +456,65 @@ pub enum WorkspaceGitMergeModeJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SecretPlaceholderConfigJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub allowed_hosts: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_env_var: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_file_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub placeholder: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub inject_query: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub inject_body: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct NetworkConfigJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enabled: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub allowed_hosts: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub secrets: Vec<SecretPlaceholderConfigJson>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub deny_connect: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub upstream_tls_mode: ProxyUpstreamTlsModeJson,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub upstream_tls_hosts: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub enable_mitm: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mitm_hosts: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mitm_ca_guest_path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct WorkspaceConfigJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_repo_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mount_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub read_only_anchor: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_repo: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct PersistentDiskConfigJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub disk_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mount_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub read_only: bool,
 }
 

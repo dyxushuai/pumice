@@ -213,6 +213,19 @@ pub fn validate_http_addr(addr: SocketAddr) -> Result<()> {
     Ok(())
 }
 
+/// Validate that an optional HTTP gateway bearer token is non-empty when provided.
+///
+/// # Errors
+/// Returns an error if `token` is `Some("")`.
+pub fn validate_http_auth_token(token: Option<&str>) -> Result<()> {
+    if let Some(t) = token
+        && t.is_empty()
+    {
+        bail!("--http-auth-token must not be empty");
+    }
+    Ok(())
+}
+
 impl DaemonConfig {
     /// Build a resolved [`DaemonConfig`] from parsed [`CliArgs`].
     #[must_use]

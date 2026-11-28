@@ -107,7 +107,14 @@ pub(super) fn insert_core_schemas(s: &mut Map<String, Value>) {
         "CgroupDiagnostics".into(),
         obj_schema(
             vec![
-                ("state", str_s()),
+                (
+                    "state",
+                    enum_s(&[
+                        "writable",
+                        "degraded_read_only_or_restricted",
+                        "unavailable",
+                    ]),
+                ),
                 ("cgroup_mount", str_s()),
                 ("self_cgroup_path", json!({"type": ["string", "null"]})),
                 ("delegation_root", json!({"type": ["string", "null"]})),

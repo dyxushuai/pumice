@@ -17,7 +17,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::HeaderValue;
@@ -35,7 +35,7 @@ use tokio::net::TcpListener;
 use tonic::Request as TonicRequest;
 use tracing::info;
 
-pub use crate::config::validate_http_addr;
+pub use crate::config::{validate_http_addr, validate_http_auth_token};
 use crate::sandbox::SandboxManager;
 use crate::service::SandboxServiceImpl;
 use handlers_resources::{
@@ -62,15 +62,19 @@ pub const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 struct GatewayState {
     service: SandboxServiceImpl,
     manager: Arc<SandboxManager>,
-    auth_token: Option<Arc<String>>,
+    auth_token_digest: Option<([u8; 32], usize)>,
 }
 
 impl std::fmt::Debug for GatewayState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayState")
-            .field("auth_token_configured", &self.auth_token.is_some())
+            .field("auth_token_configured", &self.auth_token_digest.is_some())
             .finish_non_exhaustive()
     }
+}
+
+fn token_digest(token: &str) -> ([u8; 32], usize) {
+    (Sha256::digest(token.as_bytes()).into(), token.len())
 }
 
 /// Loopback-bound HTTP/OpenAPI 3.1.0 gateway server.
@@ -92,11 +96,7 @@ impl HttpGatewayServer {
         auth_token: Option<String>,
     ) -> Result<Self> {
         validate_http_addr(addr)?;
-        if let Some(ref token) = auth_token
-            && token.is_empty()
-        {
-            bail!("--http-auth-token must not be empty");
-        }
+        validate_http_auth_token(auth_token.as_deref())?;
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("failed to bind HTTP gateway listener on {addr}"))?;
@@ -106,7 +106,7 @@ impl HttpGatewayServer {
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
-            auth_token: auth_token.map(Arc::new),
+            auth_token_digest: auth_token.as_deref().map(token_digest),
         };
         Ok(Self {
             listener,
@@ -126,7 +126,7 @@ impl HttpGatewayServer {
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
-            auth_token: auth_token.map(Arc::new),
+            auth_token_digest: auth_token.as_deref().map(token_digest),
         };
         build_router(state)
     }
@@ -141,7 +141,7 @@ impl HttpGatewayServer {
             local_addr,
             state,
         } = self;
-        let auth_enabled = state.auth_token.is_some();
+        let auth_enabled = state.auth_token_digest.is_some();
         info!(
             addr = %local_addr,
             auth_enabled,
@@ -229,14 +229,23 @@ fn build_router(state: GatewayState) -> Router {
 }
 
 /// Constant-time token comparison over SHA-256 digests so neither token bytes nor length leak.
-fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
-    let expected_digest = Sha256::digest(expected.as_bytes());
-    let provided_digest = Sha256::digest(provided.as_bytes());
+fn constant_time_digest_eq(
+    expected_digest: &[u8; 32],
+    expected_len: usize,
+    provided: &str,
+) -> bool {
+    let provided_digest: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
     let mut diff = 0u8;
     for (a, b) in expected_digest.iter().zip(provided_digest.iter()) {
         diff |= a ^ b;
     }
-    std::hint::black_box(diff) == 0 && expected.len() == provided.len()
+    std::hint::black_box(diff) == 0 && expected_len == provided.len()
+}
+
+#[cfg(test)]
+fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
+    let (digest, len) = token_digest(expected);
+    constant_time_digest_eq(&digest, len, provided)
 }
 
 async fn bearer_auth_middleware(
@@ -247,7 +256,7 @@ async fn bearer_auth_middleware(
     if req.uri().path() == "/v1/healthz" {
         return next.run(req).await;
     }
-    let Some(expected) = state.auth_token.as_deref() else {
+    let Some((expected_digest, expected_len)) = state.auth_token_digest else {
         return next.run(req).await;
     };
 
@@ -267,7 +276,7 @@ async fn bearer_auth_middleware(
     };
     if !scheme.eq_ignore_ascii_case("Bearer")
         || provided.is_empty()
-        || !constant_time_token_eq(expected, provided)
+        || !constant_time_digest_eq(&expected_digest, expected_len, provided)
     {
         return HttpGatewayError::unauthenticated("invalid bearer token").into_response();
     }

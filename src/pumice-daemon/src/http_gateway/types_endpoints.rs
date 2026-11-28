@@ -10,23 +10,24 @@ use super::types::{
     SandboxNetworkInfoJson, SecretPlaceholderConfigJson, WorkspaceBranchInfoJson,
     WorkspaceCommitInfoJson, WorkspaceConfigJson, WorkspaceDiffEntryJson, WorkspaceDiffStatsJson,
     WorkspaceDriftEntryJson, WorkspaceDriftPolicyJson, WorkspaceGitMergeModeJson,
+    deserialize_null_default,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateSandboxRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub vcpu_count: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub mem_size_mib: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub assets_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub boot_timeout_ms: u64,
     #[serde(default)]
     pub network: Option<NetworkConfigJson>,
@@ -58,13 +59,13 @@ pub struct DeletedResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RunCommandRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub argv: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub env: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub cwd: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub timeout_ms: u64,
 }
 
@@ -93,9 +94,9 @@ pub struct RollbackResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateCheckpointRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: BTreeMap<String, String>,
 }
 
@@ -112,11 +113,11 @@ pub struct ListCheckpointsResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ForkSandboxRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub labels: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub prewarm_hot_pages: bool,
     #[serde(default)]
     pub network: Option<NetworkConfigJson>,
@@ -152,7 +153,7 @@ pub struct UpdateNetworkResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ReloadSecretsRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub secrets: Vec<SecretPlaceholderConfigJson>,
 }
 
@@ -187,17 +188,17 @@ pub struct DiskEnvelopeJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CreateDiskRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub size_bytes: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub label: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SnapshotDiskRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshot_id: String,
 }
 
@@ -210,9 +211,9 @@ pub struct SnapshotDiskResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct CloneDiskRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_snapshot_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub new_disk_id: String,
 }
 
@@ -224,7 +225,7 @@ pub struct DiskCloneResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct RollbackDiskRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshot_id: String,
 }
 
@@ -235,15 +236,15 @@ pub struct ListWorkspaceBranchesResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SnapshotWorkspaceRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_repo: bool,
 }
 
@@ -262,9 +263,9 @@ pub struct SnapshotWorkspaceResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ForkWorkspaceBranchRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub source_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub new_branch: String,
 }
 
@@ -275,13 +276,13 @@ pub struct ForkWorkspaceBranchResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DiffWorkspaceRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub base_ref: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub target_ref: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub include_patch: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub context_lines: u32,
 }
 
@@ -296,13 +297,13 @@ pub struct DiffWorkspaceResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncWorkspaceToRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sandbox_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub guest_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub full_sync: bool,
 }
 
@@ -321,15 +322,15 @@ pub struct SyncWorkspaceToResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct SyncWorkspaceFromRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub sandbox_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub guest_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author: String,
 }
 
@@ -347,29 +348,29 @@ pub struct SyncWorkspaceFromResponseJson {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MergeBackWorkspaceRequestJson {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub base_ref: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub target_ref: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host_dir: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dry_run: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub drift_policy: WorkspaceDriftPolicyJson,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_mode: WorkspaceGitMergeModeJson,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_branch: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_base_rev: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub git_allow_dirty: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub commit_message: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author_email: String,
 }
 

@@ -134,6 +134,9 @@ fn op(
         ("500", "Internal daemon error"),
         ("504", "Deadline exceeded"),
     ] {
+        if exempt_auth && code == "401" {
+            continue;
+        }
         responses.insert(code.to_string(), json_resp(msg, "ErrorEnvelope"));
     }
 
@@ -193,7 +196,18 @@ fn build_paths() -> Value {
             "get": op("getCapabilities", "Query daemon capabilities and host diagnostics", vec![], None, "200", "CapabilitiesResponse", false)
         },
         "/v1/sandboxes": {
-            "get": op("listSandboxes", "List managed sandboxes", vec![param_query("include_stopped", "boolean", "Include stopped sandboxes")], None, "200", "ListSandboxesResponse", false),
+            "get": op(
+                "listSandboxes",
+                "List managed sandboxes",
+                vec![
+                    param_query("include_stopped", "boolean", "Include stopped sandboxes"),
+                    param_query("parent_checkpoint_id", "string", "Filter by parent checkpoint ID"),
+                ],
+                None,
+                "200",
+                "ListSandboxesResponse",
+                false,
+            ),
             "post": op("createSandbox", "Create and boot a new sandbox", vec![], Some(req_body("CreateSandboxRequest", false)), "201", "SandboxEnvelope", false)
         },
         "/v1/sandboxes/{id}": {
