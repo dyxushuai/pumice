@@ -6,7 +6,9 @@ import io
 import os
 import stat
 import tarfile
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Literal, cast
 
 from pumice._proto.pumice.v1 import sandbox_pb2 as pb
 
@@ -54,7 +56,8 @@ def pack_local_path(local_path: str | os.PathLike[str]) -> tuple[int, int, bytes
                     entry_st = full.lstat()
                     if not (stat.S_ISREG(entry_st.st_mode) or stat.S_ISLNK(entry_st.st_mode)):
                         raise ValueError(
-                            f"unsupported entry in local directory (only regular files, dirs, and symlinks allowed): {full}"
+                            "unsupported entry in local directory "
+                            f"(only regular files, dirs, and symlinks allowed): {full}"
                         )
                     rel = (rel_root / name).as_posix()
                     tf.add(full, arcname=rel, recursive=False)
@@ -68,13 +71,13 @@ def iter_copy_to_requests(
     copy_format: int,
     mode: int,
     payload: bytes,
-):
+) -> Iterator[pb.CopyToSandboxRequest]:
     """Yield a `CopyToSandboxRequest` header followed by bounded byte chunks."""
     yield pb.CopyToSandboxRequest(
         header=pb.CopyToSandboxHeader(
             sandbox_id=sandbox_id,
             guest_path=guest_path,
-            format=copy_format,
+            format=cast(pb.CopyFormat, copy_format),
             mode=mode,
             total_bytes=len(payload),
         )
@@ -103,7 +106,9 @@ def write_downloaded_payload(
         return
 
     if copy_format in (pb.COPY_FORMAT_TAR, pb.COPY_FORMAT_TAR_GZ):
-        tar_mode = "r:gz" if copy_format == pb.COPY_FORMAT_TAR_GZ else "r:"
+        tar_mode: Literal["r:gz", "r:"] = (
+            "r:gz" if copy_format == pb.COPY_FORMAT_TAR_GZ else "r:"
+        )
         extract_tar_safely(
             payload,
             dest,
@@ -120,7 +125,7 @@ def extract_tar_safely(
     payload: bytes,
     dest_dir: Path,
     *,
-    tar_mode: str,
+    tar_mode: Literal["r:gz", "r:"],
     max_bytes: int,
     max_files: int,
 ) -> None:

@@ -6,14 +6,19 @@ import io
 import tarfile
 import threading
 import time
+from collections.abc import Iterator, Sequence
 from concurrent import futures
 from pathlib import Path
+from typing import Any, NoReturn, cast
 
 import grpc
 import pytest
 
 from pumice import (
     AsyncPumiceClient,
+    AsyncSandbox,
+    CheckpointInfo,
+    CheckpointNode,
     CommandExitStatus,
     DiskCloneMethod,
     InvalidArgumentError,
@@ -26,8 +31,8 @@ from pumice import (
     PumiceClient,
     PumiceError,
     ReloadSecretsResult,
+    Sandbox,
     SandboxNotFoundError,
-    SandboxState,
     SecretPlaceholderConfig,
     WorkspaceConfig,
     WorkspaceDiffKind,
@@ -39,6 +44,11 @@ from pumice import (
 from pumice._proto.pumice.v1 import sandbox_pb2 as pb
 from pumice._proto.pumice.v1 import sandbox_pb2_grpc as pb_grpc
 from pumice.archive import extract_tar_safely
+
+
+def _abort(context: grpc.ServicerContext, code: grpc.StatusCode, details: str) -> NoReturn:
+    context.abort(code, details)
+    raise AssertionError("grpc context.abort did not raise")
 
 
 class _MockPtySession:
@@ -150,13 +160,14 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         )
 
     def _attach_disk_locked(
-        self, disk_cfg: pb.PersistentDiskConfig, sb_id: str, context
+        self, disk_cfg: pb.PersistentDiskConfig, sb_id: str, context: grpc.ServicerContext
     ) -> pb.SandboxDiskInfo:
         disk = self.disks.get(disk_cfg.disk_id)
         if disk is None:
-            context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {disk_cfg.disk_id}")
+            _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {disk_cfg.disk_id}")
         if disk.attached_sandbox_id and not disk_cfg.read_only:
-            context.abort(
+            _abort(
+                context,
                 grpc.StatusCode.FAILED_PRECONDITION,
                 f"disk {disk_cfg.disk_id} already attached to {disk.attached_sandbox_id}",
             )
@@ -182,7 +193,9 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             host_repo_path=ws.host_repo_path,
         )
 
-    def GetCapabilities(self, request, context):
+    def GetCapabilities(
+        self, request: pb.GetCapabilitiesRequest, context: grpc.ServicerContext
+    ) -> pb.GetCapabilitiesResponse:
         return pb.GetCapabilitiesResponse(
             daemon_version="0.1.0-mock",
             wire_protocol_version=1,
@@ -207,7 +220,9 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             ),
         )
 
-    def CreateSandbox(self, request, context):
+    def CreateSandbox(
+        self, request: pb.CreateSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.CreateSandboxResponse:
         with self._lock:
             self._next_sb += 1
             sb_id = f"sb-{self._next_sb}"
@@ -237,31 +252,40 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.files[sb_id] = {}
             return pb.CreateSandboxResponse(sandbox=info, boot_us=12_345)
 
-    def GetSandbox(self, request, context):
+    def GetSandbox(
+        self, request: pb.GetSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.GetSandboxResponse:
         with self._lock:
             info = self.sandboxes.get(request.sandbox_id)
             if info is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             return pb.GetSandboxResponse(sandbox=info)
 
-    def ListSandboxes(self, request, context):
+    def ListSandboxes(
+        self, request: pb.ListSandboxesRequest, context: grpc.ServicerContext
+    ) -> pb.ListSandboxesResponse:
         with self._lock:
             out = []
             for info in self.sandboxes.values():
                 if request.states and info.state not in request.states:
                     continue
-                if request.parent_checkpoint_id and info.parent_checkpoint_id != request.parent_checkpoint_id:
+                if (
+                    request.parent_checkpoint_id
+                    and info.parent_checkpoint_id != request.parent_checkpoint_id
+                ):
                     continue
                 if any(info.labels.get(k) != v for k, v in request.label_selector.items()):
                     continue
                 out.append(info)
             return pb.ListSandboxesResponse(sandboxes=out)
 
-    def RemoveSandbox(self, request, context):
+    def RemoveSandbox(
+        self, request: pb.RemoveSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.RemoveSandboxResponse:
         with self._lock:
             sb = self.sandboxes.get(request.sandbox_id)
             if sb is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             del self.sandboxes[request.sandbox_id]
             self.files.pop(request.sandbox_id, None)
             self.pty_sessions.pop(request.sandbox_id, None)
@@ -281,11 +305,13 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                         anc = parent.parent_checkpoint_id
             return pb.RemoveSandboxResponse(sandbox_id=request.sandbox_id)
 
-    def CreateCheckpoint(self, request, context):
+    def CreateCheckpoint(
+        self, request: pb.CreateCheckpointRequest, context: grpc.ServicerContext
+    ) -> pb.CreateCheckpointResponse:
         with self._lock:
             sb = self.sandboxes.get(request.sandbox_id)
             if sb is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             self._next_cp += 1
             cp_id = f"cp-{self._next_cp}"
             parent_id = sb.parent_checkpoint_id
@@ -310,7 +336,9 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.checkpoints[cp_id] = cp
             return pb.CreateCheckpointResponse(checkpoint=cp, checkpoint_us=9_000)
 
-    def ListCheckpoints(self, request, context):
+    def ListCheckpoints(
+        self, request: pb.ListCheckpointsRequest, context: grpc.ServicerContext
+    ) -> pb.ListCheckpointsResponse:
         with self._lock:
             subtree = None
             if request.ancestor_checkpoint_id:
@@ -337,13 +365,20 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             cps.sort(key=lambda c: (c.depth, c.created_at_unix_ms, c.id))
             return pb.ListCheckpointsResponse(checkpoints=cps)
 
-    def RemoveCheckpoint(self, request, context):
+    def RemoveCheckpoint(
+        self, request: pb.RemoveCheckpointRequest, context: grpc.ServicerContext
+    ) -> pb.RemoveCheckpointResponse:
         with self._lock:
             target = self.checkpoints.get(request.checkpoint_id)
             if target is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown checkpoint {request.checkpoint_id}")
+                _abort(
+                    context,
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown checkpoint {request.checkpoint_id}",
+                )
             if target.ref_count > 0:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"checkpoint {request.checkpoint_id} is still in use",
                 )
@@ -365,7 +400,8 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 order.reverse()
                 for cid in order:
                     if self.checkpoints[cid].ref_count > 0:
-                        context.abort(
+                        _abort(
+                            context,
                             grpc.StatusCode.FAILED_PRECONDITION,
                             f"checkpoint {request.checkpoint_id} subtree is still in use",
                         )
@@ -374,7 +410,8 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 removed = order
             else:
                 if target.child_count > 0:
-                    context.abort(
+                    _abort(
+                        context,
                         grpc.StatusCode.FAILED_PRECONDITION,
                         f"checkpoint {request.checkpoint_id} has child checkpoints",
                     )
@@ -389,13 +426,23 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 removed_checkpoint_ids=removed,
             )
 
-    def ForkSandbox(self, request, context):
+    def ForkSandbox(
+        self, request: pb.ForkSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.ForkSandboxResponse:
         with self._lock:
             cp = self.checkpoints.get(request.checkpoint_id)
             if cp is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown checkpoint {request.checkpoint_id}")
+                _abort(
+                    context,
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown checkpoint {request.checkpoint_id}",
+                )
             if self.fail_fork_after is not None and self.fork_count >= self.fail_fork_after:
-                context.abort(grpc.StatusCode.FAILED_PRECONDITION, "simulated fork capacity failure")
+                _abort(
+                    context,
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    "simulated fork capacity failure",
+                )
             cp.ref_count += 1
             anc = cp.parent_checkpoint_id
             while anc and anc in self.checkpoints:
@@ -432,13 +479,16 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.files[sb_id] = {}
             return pb.ForkSandboxResponse(sandbox=info, fork_us=1_500)
 
-    def RollbackSandbox(self, request, context):
+    def RollbackSandbox(
+        self, request: pb.RollbackSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.RollbackSandboxResponse:
         with self._lock:
             info = self.sandboxes.get(request.sandbox_id)
             if info is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             if not info.parent_checkpoint_id:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.FAILED_PRECONDITION,
                     "cannot rollback cold sandbox without parent checkpoint",
                 )
@@ -450,7 +500,9 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.sandboxes[request.sandbox_id] = updated
             self.files[request.sandbox_id] = {}
             self.pty_sessions.pop(request.sandbox_id, None)
-            self.rollback_calls[request.sandbox_id] = self.rollback_calls.get(request.sandbox_id, 0) + 1
+            self.rollback_calls[request.sandbox_id] = (
+                self.rollback_calls.get(request.sandbox_id, 0) + 1
+            )
             return pb.RollbackSandboxResponse(
                 sandbox=updated,
                 epoch_id=updated.epoch_id,
@@ -458,17 +510,22 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 rollback_us=650,
             )
 
-    def RunCommand(self, request, context):
+    def RunCommand(
+        self, request: pb.RunCommandRequest, context: grpc.ServicerContext
+    ) -> Iterator[pb.RunCommandEvent]:
         with self._lock:
             if request.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             if not request.argv:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
             file_count = len(self.files.get(request.sandbox_id, {}))
 
         joined = " ".join(request.argv)
         env_part = ",".join(f"{k}={v}" for k, v in sorted(request.env.items()))
-        out = f"sb={request.sandbox_id};cwd={request.cwd};env={env_part};files={file_count};cmd={joined}\n"
+        out = (
+            f"sb={request.sandbox_id};cwd={request.cwd};env={env_part};"
+            f"files={file_count};cmd={joined}\n"
+        )
         yield pb.RunCommandEvent(seq=1, stdout=out.encode("utf-8"))
         if request.argv[0] == "fail":
             yield pb.RunCommandEvent(seq=2, stderr=b"boom\n")
@@ -490,8 +547,12 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 ),
             )
 
-    def CopyToSandbox(self, request_iterator, context):
-        header = None
+    def CopyToSandbox(
+        self,
+        request_iterator: Iterator[pb.CopyToSandboxRequest],
+        context: grpc.ServicerContext,
+    ) -> pb.CopyToSandboxResponse:
+        header: pb.CopyToSandboxHeader | None = None
         buf = bytearray()
         for msg in request_iterator:
             which = msg.WhichOneof("payload")
@@ -500,10 +561,10 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             elif which == "chunk":
                 buf.extend(msg.chunk)
         if header is None:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "missing header")
+            _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "missing header")
         with self._lock:
             if header.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {header.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {header.sandbox_id}")
             self.files[header.sandbox_id][header.guest_path] = (
                 int(header.format),
                 int(header.mode),
@@ -511,17 +572,23 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             )
         return pb.CopyToSandboxResponse(bytes_transferred=len(buf), files_transferred=1)
 
-    def CopyFromSandbox(self, request, context):
+    def CopyFromSandbox(
+        self, request: pb.CopyFromSandboxRequest, context: grpc.ServicerContext
+    ) -> Iterator[pb.CopyFromSandboxResponse]:
         with self._lock:
             sb_files = self.files.get(request.sandbox_id)
             if sb_files is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             entry = sb_files.get(request.guest_path)
             if entry is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"missing guest file {request.guest_path}")
+                _abort(
+                    context, grpc.StatusCode.NOT_FOUND, f"missing guest file {request.guest_path}"
+                )
             fmt, mode, data = entry
         yield pb.CopyFromSandboxResponse(
-            header=pb.CopyFromSandboxHeader(format=fmt, total_bytes=len(data), mode=mode)
+            header=pb.CopyFromSandboxHeader(
+                format=cast(pb.CopyFormat, fmt), total_bytes=len(data), mode=mode
+            )
         )
         for i in range(0, len(data), 16):
             yield pb.CopyFromSandboxResponse(chunk=data[i : i + 16])
@@ -529,12 +596,18 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             trailer=pb.CopyFromSandboxTrailer(bytes_transferred=len(data), files_transferred=1)
         )
 
-    def SnapshotWorkspace(self, request, context):
+    def SnapshotWorkspace(
+        self, request: pb.SnapshotWorkspaceRequest, context: grpc.ServicerContext
+    ) -> pb.SnapshotWorkspaceResponse:
         host_dir = Path(request.host_path)
         if not host_dir.is_dir():
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"missing host_path {request.host_path}")
+            _abort(
+                context,
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"missing host_path {request.host_path}",
+            )
         if not request.branch:
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "branch must not be empty")
+            _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "branch must not be empty")
         files: dict[str, bytes] = {}
         for p in sorted(host_dir.rglob("*")):
             if p.is_file() and ".git" not in p.parts:
@@ -575,18 +648,30 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 git_is_clean=True if request.git_repo else False,
             )
 
-    def ListWorkspaceBranches(self, request, context):
+    def ListWorkspaceBranches(
+        self, request: pb.ListWorkspaceBranchesRequest, context: grpc.ServicerContext
+    ) -> pb.ListWorkspaceBranchesResponse:
         with self._lock:
             ordered = [self.branches[k] for k in sorted(self.branches)]
             return pb.ListWorkspaceBranchesResponse(branches=ordered)
 
-    def ForkWorkspaceBranch(self, request, context):
+    def ForkWorkspaceBranch(
+        self, request: pb.ForkWorkspaceBranchRequest, context: grpc.ServicerContext
+    ) -> pb.ForkWorkspaceBranchResponse:
         with self._lock:
             src = self.branches.get(request.source_branch)
             if src is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.source_branch}")
+                _abort(
+                    context,
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown branch {request.source_branch}",
+                )
             if request.new_branch in self.branches:
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, f"branch exists {request.new_branch}")
+                _abort(
+                    context,
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    f"branch exists {request.new_branch}",
+                )
             forked = pb.WorkspaceBranchInfo(
                 name=request.new_branch,
                 head_commit_id=src.head_commit_id,
@@ -598,15 +683,19 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.branch_files[request.new_branch] = dict(self.branch_files[request.source_branch])
             return pb.ForkWorkspaceBranchResponse(branch=forked)
 
-    def DeleteWorkspaceBranch(self, request, context):
+    def DeleteWorkspaceBranch(
+        self, request: pb.DeleteWorkspaceBranchRequest, context: grpc.ServicerContext
+    ) -> pb.DeleteWorkspaceBranchResponse:
         with self._lock:
             if request.branch not in self.branches:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
             del self.branches[request.branch]
             self.branch_files.pop(request.branch, None)
             return pb.DeleteWorkspaceBranchResponse(branch=request.branch)
 
-    def _compute_diff(self, base_ref: str, target_ref: str, include_patch: bool):
+    def _compute_diff(
+        self, base_ref: str, target_ref: str, include_patch: bool
+    ) -> tuple[str, str, list[pb.WorkspaceDiffEntry], pb.WorkspaceDiffStats, str] | None:
         base_b = self.branches.get(base_ref)
         target_b = self.branches.get(target_ref)
         if base_b is None or target_b is None:
@@ -674,11 +763,15 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         )
         return base_b.tree_id, target_b.tree_id, entries, stats, "\n".join(patch_lines)
 
-    def DiffWorkspace(self, request, context):
+    def DiffWorkspace(
+        self, request: pb.DiffWorkspaceRequest, context: grpc.ServicerContext
+    ) -> pb.DiffWorkspaceResponse:
         with self._lock:
-            computed = self._compute_diff(request.base_ref, request.target_ref, request.include_patch)
+            computed = self._compute_diff(
+                request.base_ref, request.target_ref, request.include_patch
+            )
             if computed is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
+                _abort(context, grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
             base_tree, target_tree, entries, stats, patch = computed
             return pb.DiffWorkspaceResponse(
                 base_tree=base_tree,
@@ -688,13 +781,15 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 unified_patch=patch,
             )
 
-    def SyncWorkspaceToSandbox(self, request, context):
+    def SyncWorkspaceToSandbox(
+        self, request: pb.SyncWorkspaceToSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.SyncWorkspaceToSandboxResponse:
         with self._lock:
             if request.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             b = self.branches.get(request.branch)
             if b is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown branch {request.branch}")
             guest_path = request.guest_path or "/workspace"
             key = (request.sandbox_id, guest_path)
             incremental = (not request.full_sync) and (key in self.synced_commits)
@@ -712,10 +807,12 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 bytes_transferred=sum(len(v) for v in files.values()),
             )
 
-    def SyncWorkspaceFromSandbox(self, request, context):
+    def SyncWorkspaceFromSandbox(
+        self, request: pb.SyncWorkspaceFromSandboxRequest, context: grpc.ServicerContext
+    ) -> pb.SyncWorkspaceFromSandboxResponse:
         with self._lock:
             if request.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             self._next_ws_seq += 1
             seq = self._next_ws_seq
             prev = self.branches.get(request.branch)
@@ -748,14 +845,18 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 total_bytes=sum(len(v) for v in files.values()),
                 new_blobs=1,
                 reused_blobs=max(0, len(files) - 1),
-                diff_from_parent=pb.WorkspaceDiffStats(added=1, bytes_added=len(files["agent_edit.py"])),
+                diff_from_parent=pb.WorkspaceDiffStats(
+                    added=1, bytes_added=len(files["agent_edit.py"])
+                ),
             )
 
-    def MergeBackWorkspace(self, request, context):
+    def MergeBackWorkspace(
+        self, request: pb.MergeBackWorkspaceRequest, context: grpc.ServicerContext
+    ) -> pb.MergeBackWorkspaceResponse:
         with self._lock:
             computed = self._compute_diff(request.base_ref, request.target_ref, True)
             if computed is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
+                _abort(context, grpc.StatusCode.NOT_FOUND, "unknown workspace ref")
             base_tree, target_tree, _entries, stats, patch = computed
             applied = not request.dry_run
             if applied:
@@ -778,39 +879,44 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             )
 
     @staticmethod
-    def _validate_pty_session_id(session_id: str, context) -> None:
+    def _validate_pty_session_id(session_id: str, context: grpc.ServicerContext) -> None:
         if (
             not session_id
             or len(session_id) > 64
             or session_id in (".", "..")
             or not all(c.isalnum() or c in "-_." for c in session_id)
         ):
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"invalid session_id {session_id!r}")
+            _abort(context, grpc.StatusCode.INVALID_ARGUMENT, f"invalid session_id {session_id!r}")
 
-    def ListPtySessions(self, request, context):
+    def ListPtySessions(
+        self, request: pb.ListPtySessionsRequest, context: grpc.ServicerContext
+    ) -> pb.ListPtySessionsResponse:
         with self._lock:
             if not request.sandbox_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
             if request.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             sessions = list(self.pty_sessions.get(request.sandbox_id, {}).values())
             sessions.sort(key=lambda s: (s.created_at_unix_ms, s.session_id))
             return pb.ListPtySessionsResponse(sessions=[s.to_proto() for s in sessions])
 
-    def ClosePtySession(self, request, context):
+    def ClosePtySession(
+        self, request: pb.ClosePtySessionRequest, context: grpc.ServicerContext
+    ) -> pb.ClosePtySessionResponse:
         with self._lock:
             if not request.sandbox_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
             if not request.session_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "session_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "session_id must not be empty")
             if request.signal < 0:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "signal must be >= 0")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "signal must be >= 0")
             if request.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             sb_sessions = self.pty_sessions.get(request.sandbox_id, {})
             session = sb_sessions.pop(request.session_id, None)
             if session is None:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.NOT_FOUND,
                     f"unknown PTY session {request.session_id}",
                 )
@@ -822,27 +928,33 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 closed=True,
             )
 
-    def RunInteractive(self, request_iterator, context):
+    def RunInteractive(
+        self,
+        request_iterator: Iterator[pb.RunInteractiveRequest],
+        context: grpc.ServicerContext,
+    ) -> Iterator[pb.RunCommandEvent]:
         first = next(request_iterator, None)
         if first is None or first.WhichOneof("input") != "start":
-            context.abort(grpc.StatusCode.INVALID_ARGUMENT, "first message must be start")
+            _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "first message must be start")
         start = first.start
         session: _MockPtySession | None = None
         is_reattach = False
         replay = b""
         with self._lock:
             if start.sandbox_id not in self.sandboxes:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {start.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {start.sandbox_id}")
             pty = start.pty
             if not pty.enabled and (
                 pty.session_id or pty.detach_on_disconnect or pty.replay_bytes > 0
             ):
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.INVALID_ARGUMENT,
                     "named PTY options require pty.enabled = true",
                 )
             if not pty.session_id and (pty.detach_on_disconnect or pty.replay_bytes > 0):
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.INVALID_ARGUMENT,
                     "detach_on_disconnect and replay_bytes require session_id",
                 )
@@ -868,7 +980,8 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                     )
                 else:
                     if not start.argv:
-                        context.abort(
+                        _abort(
+                            context,
                             grpc.StatusCode.NOT_FOUND,
                             f"unknown PTY session {pty.session_id}",
                         )
@@ -885,7 +998,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                     )
                     sb_sessions[pty.session_id] = session
             elif not start.argv:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "argv must not be empty")
 
             self.last_interactive_start = start
             self.interactive_inputs = []
@@ -911,7 +1024,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 banner = (
                     f"pty:{cols}x{rows}:{term}:"
                     f"cwd={start.cwd}:cmd={' '.join(start.argv)}\n"
-                ).encode("utf-8")
+                ).encode()
                 if session is not None:
                     with self._lock:
                         session.scrollback.extend(banner)
@@ -949,7 +1062,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                         return
                 elif which == "resize":
                     seq += 1
-                    out = f"resize:{req.resize.cols}x{req.resize.rows}\n".encode("utf-8")
+                    out = f"resize:{req.resize.cols}x{req.resize.rows}\n".encode()
                     with self._lock:
                         self.interactive_resizes.append((req.resize.cols, req.resize.rows))
                         if session is not None:
@@ -1016,14 +1129,16 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                                 session.session_id, None
                             )
 
-    def CreateDisk(self, request, context):
+    def CreateDisk(
+        self, request: pb.CreateDiskRequest, context: grpc.ServicerContext
+    ) -> pb.CreateDiskResponse:
         with self._lock:
             if not request.id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "disk id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "disk id must not be empty")
             if request.size_bytes == 0:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "size_bytes must be > 0")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "size_bytes must be > 0")
             if request.id in self.disks:
-                context.abort(grpc.StatusCode.ALREADY_EXISTS, f"disk exists {request.id}")
+                _abort(context, grpc.StatusCode.ALREADY_EXISTS, f"disk exists {request.id}")
             self._next_disk_seq += 1
             disk = pb.DiskInfo(
                 id=request.id,
@@ -1036,25 +1151,32 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.disk_snapshots[request.id] = {}
             return pb.CreateDiskResponse(disk=disk)
 
-    def GetDisk(self, request, context):
+    def GetDisk(
+        self, request: pb.GetDiskRequest, context: grpc.ServicerContext
+    ) -> pb.GetDiskResponse:
         with self._lock:
             disk = self.disks.get(request.disk_id)
             if disk is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
             return pb.GetDiskResponse(disk=disk)
 
-    def ListDisks(self, request, context):
+    def ListDisks(
+        self, request: pb.ListDisksRequest, context: grpc.ServicerContext
+    ) -> pb.ListDisksResponse:
         with self._lock:
             ordered = [self.disks[k] for k in sorted(self.disks)]
             return pb.ListDisksResponse(disks=ordered)
 
-    def DeleteDisk(self, request, context):
+    def DeleteDisk(
+        self, request: pb.DeleteDiskRequest, context: grpc.ServicerContext
+    ) -> pb.DeleteDiskResponse:
         with self._lock:
             disk = self.disks.get(request.disk_id)
             if disk is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
             if disk.attached_sandbox_id:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"disk {request.disk_id} is attached to {disk.attached_sandbox_id}",
                 )
@@ -1062,16 +1184,19 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.disk_snapshots.pop(request.disk_id, None)
             return pb.DeleteDiskResponse(disk_id=request.disk_id)
 
-    def SnapshotDisk(self, request, context):
+    def SnapshotDisk(
+        self, request: pb.SnapshotDiskRequest, context: grpc.ServicerContext
+    ) -> pb.SnapshotDiskResponse:
         with self._lock:
             disk = self.disks.get(request.disk_id)
             if disk is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
             if not request.snapshot_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "snapshot_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "snapshot_id must not be empty")
             snaps = self.disk_snapshots[request.disk_id]
             if request.snapshot_id in snaps:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.ALREADY_EXISTS,
                     f"snapshot exists {request.snapshot_id}",
                 )
@@ -1085,22 +1210,29 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 allocated_bytes=disk.allocated_bytes,
             )
 
-    def CloneDisk(self, request, context):
+    def CloneDisk(
+        self, request: pb.CloneDiskRequest, context: grpc.ServicerContext
+    ) -> pb.CloneDiskResponse:
         with self._lock:
             src = self.disks.get(request.source_disk_id)
             if src is None:
-                context.abort(
-                    grpc.StatusCode.NOT_FOUND, f"unknown disk {request.source_disk_id}"
+                _abort(
+                    context,
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown disk {request.source_disk_id}",
                 )
             if request.source_snapshot_id:
                 if request.source_snapshot_id not in self.disk_snapshots[src.id]:
-                    context.abort(
+                    _abort(
+                        context,
                         grpc.StatusCode.NOT_FOUND,
                         f"unknown snapshot {request.source_snapshot_id}",
                     )
             if request.new_disk_id in self.disks:
-                context.abort(
-                    grpc.StatusCode.ALREADY_EXISTS, f"disk exists {request.new_disk_id}"
+                _abort(
+                    context,
+                    grpc.StatusCode.ALREADY_EXISTS,
+                    f"disk exists {request.new_disk_id}",
                 )
             self._next_disk_seq += 1
             cloned = pb.DiskInfo(
@@ -1117,20 +1249,25 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 clone_method=pb.DISK_CLONE_METHOD_REFLINK,
             )
 
-    def RollbackDisk(self, request, context):
+    def RollbackDisk(
+        self, request: pb.RollbackDiskRequest, context: grpc.ServicerContext
+    ) -> pb.RollbackDiskResponse:
         with self._lock:
             disk = self.disks.get(request.disk_id)
             if disk is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {request.disk_id}")
             if disk.attached_sandbox_id:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"disk {request.disk_id} is attached to {disk.attached_sandbox_id}",
                 )
             snaps = self.disk_snapshots[disk.id]
             if request.snapshot_id not in snaps:
-                context.abort(
-                    grpc.StatusCode.NOT_FOUND, f"unknown snapshot {request.snapshot_id}"
+                _abort(
+                    context,
+                    grpc.StatusCode.NOT_FOUND,
+                    f"unknown snapshot {request.snapshot_id}",
                 )
             disk.allocated_bytes = snaps[request.snapshot_id]
             return pb.RollbackDiskResponse(
@@ -1138,19 +1275,21 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 clone_method=pb.DISK_CLONE_METHOD_SPARSE_COPY,
             )
 
-    def UpdateSandboxNetwork(self, request, context):
+    def UpdateSandboxNetwork(
+        self, request: pb.UpdateSandboxNetworkRequest, context: grpc.ServicerContext
+    ) -> pb.UpdateSandboxNetworkResponse:
         with self._lock:
             if not request.sandbox_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
             if not request.HasField("network"):
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "network must be provided")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "network must be provided")
             info = self.sandboxes.get(request.sandbox_id)
             if info is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             net = request.network
             for host in net.allowed_hosts:
                 if host in ("*", "0.0.0.0/0"):
-                    context.abort(grpc.StatusCode.INVALID_ARGUMENT, f"disallowed host {host}")
+                    _abort(context, grpc.StatusCode.INVALID_ARGUMENT, f"disallowed host {host}")
             updated = pb.SandboxInfo()
             updated.CopyFrom(info)
             if not net.enabled:
@@ -1171,15 +1310,18 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             self.sandboxes[request.sandbox_id] = updated
             return pb.UpdateSandboxNetworkResponse(sandbox=updated, network=net_info)
 
-    def ReloadSecrets(self, request, context):
+    def ReloadSecrets(
+        self, request: pb.ReloadSecretsRequest, context: grpc.ServicerContext
+    ) -> pb.ReloadSecretsResponse:
         with self._lock:
             if not request.sandbox_id:
-                context.abort(grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
+                _abort(context, grpc.StatusCode.INVALID_ARGUMENT, "sandbox_id must not be empty")
             info = self.sandboxes.get(request.sandbox_id)
             if info is None:
-                context.abort(grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown sandbox {request.sandbox_id}")
             if not info.HasField("network") or not info.network.enabled:
-                context.abort(
+                _abort(
+                    context,
                     grpc.StatusCode.FAILED_PRECONDITION,
                     f"sandbox {request.sandbox_id} does not have networking enabled",
                 )
@@ -1191,7 +1333,8 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 new_ph: dict[str, str] = {}
                 for sec in request.secrets:
                     if sec.host_file_path and not Path(sec.host_file_path).exists():
-                        context.abort(
+                        _abort(
+                            context,
                             grpc.StatusCode.INVALID_ARGUMENT,
                             f"missing secret file {sec.host_file_path}",
                         )
@@ -1216,12 +1359,15 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
             )
 
 
+MockServer = tuple[Path, MockSandboxServicer]
+
+
 @pytest.fixture()
-def mock_uds_server(tmp_path: Path):
+def mock_uds_server(tmp_path: Path) -> Iterator[MockServer]:
     sock_path = tmp_path / "pumiced.sock"
     servicer = MockSandboxServicer()
     server = grpc.server(futures.ThreadPoolExecutor(max_workers=8))
-    pb_grpc.add_SandboxServiceServicer_to_server(servicer, server)
+    pb_grpc.add_SandboxServiceServicer_to_server(servicer, server)  # type: ignore[no-untyped-call]
     server.add_insecure_port(f"unix://{sock_path}")
     server.start()
     try:
@@ -1230,7 +1376,9 @@ def mock_uds_server(tmp_path: Path):
         server.stop(grace=0)
 
 
-def test_sync_client_full_lifecycle_and_copy(mock_uds_server, tmp_path: Path):
+def test_sync_client_full_lifecycle_and_copy(
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     sock_path, servicer = mock_uds_server
     # Create a fake imported image directory to verify `image=` resolution.
     images_dir = tmp_path / "images"
@@ -1297,7 +1445,7 @@ def test_sync_client_full_lifecycle_and_copy(mock_uds_server, tmp_path: Path):
             client.get("sb-does-not-exist")
 
 
-def test_sync_rollout_pool_and_partial_fork_cleanup(mock_uds_server):
+def test_sync_rollout_pool_and_partial_fork_cleanup(mock_uds_server: MockServer) -> None:
     sock_path, servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         base = client.create(name="base")
@@ -1307,7 +1455,7 @@ def test_sync_rollout_pool_and_partial_fork_cleanup(mock_uds_server):
         with client.rollout_pool(cp.id, size=3) as pool:
             assert len(pool.sandboxes) == 3
 
-            def run_task(sb, idx: int) -> tuple[int, str]:
+            def run_task(sb: Sandbox, idx: int) -> tuple[int, str]:
                 sb.copy_in_bytes(f"item-{idx}".encode(), "/tmp/state")
                 res = sb.run(["task", str(idx)])
                 return idx, res.stdout.strip()
@@ -1330,7 +1478,7 @@ def test_sync_rollout_pool_and_partial_fork_cleanup(mock_uds_server):
 
 
 @pytest.mark.asyncio
-async def test_async_client_and_rollout_pool(mock_uds_server):
+async def test_async_client_and_rollout_pool(mock_uds_server: MockServer) -> None:
     sock_path, servicer = mock_uds_server
     async with AsyncPumiceClient(sock_path) as client:
         caps = await client.capabilities()
@@ -1340,7 +1488,7 @@ async def test_async_client_and_rollout_pool(mock_uds_server):
             cp = await base.checkpoint(name="async-c0")
 
         async with client.rollout_pool(cp.id, size=4) as pool:
-            async def rollout(sb, idx: int) -> tuple[int, str]:
+            async def rollout(sb: AsyncSandbox, idx: int) -> tuple[int, str]:
                 await sb.copy_in_bytes(f"async-{idx}".encode(), "/tmp/in")
                 res = await sb.run(["eval", str(idx)])
                 return idx, res.stdout.strip()
@@ -1353,7 +1501,7 @@ async def test_async_client_and_rollout_pool(mock_uds_server):
         assert await client.list() == []
 
 
-def test_archive_extract_rejects_traversal_and_escaping_symlinks(tmp_path: Path):
+def test_archive_extract_rejects_traversal_and_escaping_symlinks(tmp_path: Path) -> None:
     def build_tar(members: list[tuple[str, bytes | None, str | None]]) -> bytes:
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
@@ -1390,7 +1538,9 @@ def test_archive_extract_rejects_traversal_and_escaping_symlinks(tmp_path: Path)
         )
 
 
-def test_path_resolution_precedence(monkeypatch, tmp_path: Path):
+def test_path_resolution_precedence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     monkeypatch.setenv("PUMICE_SOCKET", str(tmp_path / "env.sock"))
     assert resolve_socket_path() == tmp_path / "env.sock"
     assert resolve_socket_path(tmp_path / "explicit.sock") == tmp_path / "explicit.sock"
@@ -1408,7 +1558,7 @@ def test_path_resolution_precedence(monkeypatch, tmp_path: Path):
         resolve_image_assets_dir("missing", images_dir=images_dir)
 
 
-def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
+def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard() -> None:
     import time
 
     from pumice.client import RolloutPool
@@ -1430,7 +1580,7 @@ def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
         def __init__(self) -> None:
             self.created: list[FaultySB] = []
 
-        def fork_batch(self, cp: str, count: int, **kwargs):
+        def fork_batch(self, cp: str, count: int, **kwargs: Any) -> list[FaultySB]:
             sbs = [FaultySB(i) for i in range(count)]
             self.created.extend(sbs)
             return sbs
@@ -1439,8 +1589,13 @@ def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
     fake = FakeClient()
     pool = RolloutPool(fake, "cp-1", size=2)  # type: ignore[arg-type]
     pool.start()
+
+    def _slow_task(sb: Sandbox, x: int) -> int:
+        time.sleep(0.01)
+        return x
+
     with pytest.raises(RuntimeError, match="vmm crashed"):
-        pool.map(lambda sb, x: time.sleep(0.01) or x, [1, 2, 3, 4], rollback_between=True)
+        pool.map(_slow_task, [1, 2, 3, 4], rollback_between=True)
     assert pool.sandboxes == []
     assert all(sb.removed for sb in fake.created)
 
@@ -1449,7 +1604,7 @@ def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
     pool2 = RolloutPool(fake2, "cp-1", size=1)  # type: ignore[arg-type]
     pool2.start()
 
-    def failing_fn(sb, item):
+    def failing_fn(sb: Sandbox, item: int) -> None:
         raise ValueError(f"bad task {item}")
 
     with pytest.raises(ValueError, match="bad task"):
@@ -1465,7 +1620,7 @@ def test_rollout_pool_fault_handling_no_deadlock_and_closed_guard():
 
 
 @pytest.mark.asyncio
-async def test_async_rollout_pool_fault_handling_no_leaked_tasks():
+async def test_async_rollout_pool_fault_handling_no_leaked_tasks() -> None:
     import asyncio
 
     from pumice.aio import AsyncRolloutPool
@@ -1485,7 +1640,7 @@ async def test_async_rollout_pool_fault_handling_no_leaked_tasks():
         def __init__(self) -> None:
             self.created: list[FaultyAsyncSB] = []
 
-        async def fork_batch(self, cp: str, count: int, **kwargs):
+        async def fork_batch(self, cp: str, count: int, **kwargs: Any) -> list[FaultyAsyncSB]:
             sbs = [FaultyAsyncSB(i) for i in range(count)]
             self.created.extend(sbs)
             return sbs
@@ -1511,7 +1666,7 @@ async def test_async_rollout_pool_fault_handling_no_leaked_tasks():
         await pool.map(lambda sb, x: asyncio.sleep(0), [1])
 
 
-def test_sandbox_remove_retries_after_failed_remove(mock_uds_server):
+def test_sandbox_remove_retries_after_failed_remove(mock_uds_server: MockServer) -> None:
     sock_path, _servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         sb = client.create(name="retry-rm")
@@ -1533,7 +1688,7 @@ def test_sandbox_remove_retries_after_failed_remove(mock_uds_server):
         assert client.list() == []
 
 
-def test_archive_nested_hardlink_and_symlink_dir_packing(tmp_path: Path):
+def test_archive_nested_hardlink_and_symlink_dir_packing(tmp_path: Path) -> None:
     from pumice.archive import pack_local_path
 
     # 1. Nested hardlink (`sub/b.txt` -> `sub/a.txt` relative to archive root) + self-hardlink.
@@ -1566,7 +1721,8 @@ def test_archive_nested_hardlink_and_symlink_dir_packing(tmp_path: Path):
     assert (out_dir / "sub/b.txt").read_bytes() == b"hardlink-body"
     assert (out_dir / "sub/a.txt").stat().st_ino == (out_dir / "sub/b.txt").stat().st_ino
 
-    # 2. Packing a top-level symlink to a file follows it; packing a dir preserves symlinked subdirs.
+    # 2. Packing a top-level symlink to a file follows it;
+    # packing a dir preserves symlinked subdirs.
     real_file = tmp_path / "real.txt"
     real_file.write_bytes(b"followed")
     top_link = tmp_path / "link.txt"
@@ -1593,7 +1749,9 @@ def test_archive_nested_hardlink_and_symlink_dir_packing(tmp_path: Path):
     assert (re_out / "alias_sub" / "x.txt").read_text(encoding="utf-8") == "hi"
 
 
-def test_sync_multilevel_checkpoint_tree_and_recursive_gc(mock_uds_server):
+def test_sync_multilevel_checkpoint_tree_and_recursive_gc(
+    mock_uds_server: MockServer,
+) -> None:
     sock_path, _servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         with client.create(name="base") as sb0:
@@ -1643,7 +1801,9 @@ def test_sync_multilevel_checkpoint_tree_and_recursive_gc(mock_uds_server):
 
 
 @pytest.mark.asyncio
-async def test_async_multilevel_checkpoint_tree_and_recursive_gc(mock_uds_server):
+async def test_async_multilevel_checkpoint_tree_and_recursive_gc(
+    mock_uds_server: MockServer,
+) -> None:
     sock_path, _servicer = mock_uds_server
     async with AsyncPumiceClient(sock_path) as client:
         async with await client.create(name="async-base") as sb0:
@@ -1664,7 +1824,7 @@ async def test_async_multilevel_checkpoint_tree_and_recursive_gc(mock_uds_server
             assert await client.list_checkpoints() == []
 
 
-def test_build_checkpoint_tree_preserves_cycles_and_self_parent():
+def test_build_checkpoint_tree_preserves_cycles_and_self_parent() -> None:
     from pumice import CheckpointInfo, build_checkpoint_tree
 
     def _cp(cp_id: str, parent: str, ts: int) -> CheckpointInfo:
@@ -1690,7 +1850,7 @@ def test_build_checkpoint_tree_preserves_cycles_and_self_parent():
 
     seen: list[str] = []
 
-    def _collect(nodes):
+    def _collect(nodes: Sequence[CheckpointNode]) -> None:
         for n in nodes:
             seen.append(n.id)
             _collect(n.children)
@@ -1699,7 +1859,9 @@ def test_build_checkpoint_tree_preserves_cycles_and_self_parent():
     assert sorted(seen) == ["cp-a", "cp-b", "cp-self"]
 
 
-def test_sync_path_b_network_secrets_and_workspace_create_fork(mock_uds_server, tmp_path: Path):
+def test_sync_path_b_network_secrets_and_workspace_create_fork(
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     sock_path, servicer = mock_uds_server
     secret_file = tmp_path / "openai.key"
     secret_file.write_text("sk-host-only-secret\n", encoding="utf-8")
@@ -1776,7 +1938,9 @@ def test_sync_path_b_network_secrets_and_workspace_create_fork(mock_uds_server, 
                 assert all(s.network is not None and s.network.enabled for s in pool.sandboxes)
 
 
-def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Path):
+def test_path_b_client_side_zero_trust_validation(
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     sock_path, _servicer = mock_uds_server
     with pytest.raises(ValueError, match="name must not be empty"):
         SecretPlaceholderConfig(name="", allowed_hosts=["api.openai.com"], host_env_var="X")
@@ -1797,14 +1961,14 @@ def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Pat
         )
     with pytest.raises(ValueError, match="allowed_hosts"):
         SecretPlaceholderConfig(
-            name="API_KEY", allowed_hosts="api.openai.com", host_env_var="X"  # type: ignore[arg-type]
+            name="API_KEY", allowed_hosts="api.openai.com", host_env_var="X"
         )
     with pytest.raises(ValueError, match="allowed_hosts"):
         SecretPlaceholderConfig(name="API_KEY", allowed_hosts=["  "], host_env_var="X")
     with pytest.raises(ValueError, match="whitespace"):
         SecretPlaceholderConfig(name="API_KEY", allowed_hosts=["api.openai.com"], host_env_var="  ")
     with pytest.raises(ValueError, match="allowed_hosts"):
-        NetworkConfig(allowed_hosts="example.com")  # type: ignore[arg-type]
+        NetworkConfig(allowed_hosts="example.com")
     with pytest.raises(ValueError, match="empty entries"):
         NetworkConfig(allowed_hosts=[""])
     with pytest.raises(ValueError, match="enabled must be True"):
@@ -1854,7 +2018,7 @@ def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Pat
             client.workspace_diff("main", "feat", context_lines=-1)
 
 
-def test_sync_workspace_lifecycle(mock_uds_server, tmp_path: Path):
+def test_sync_workspace_lifecycle(mock_uds_server: MockServer, tmp_path: Path) -> None:
     sock_path, _servicer = mock_uds_server
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
@@ -1921,7 +2085,9 @@ def test_sync_workspace_lifecycle(mock_uds_server, tmp_path: Path):
         assert merged.applied is True
         assert merged.git_branch == "pumice/agent-fix"
         assert len(merged.git_commit_oid) == 40
-        assert (repo_dir / "agent_edit.py").read_text(encoding="utf-8") == "def edited(): return 42\n"
+        assert (
+            repo_dir / "agent_edit.py"
+        ).read_text(encoding="utf-8") == "def edited(): return 42\n"
 
         deleted = client.workspace_delete_branch("agent-branch")
         assert deleted == "agent-branch"
@@ -1930,7 +2096,9 @@ def test_sync_workspace_lifecycle(mock_uds_server, tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_async_path_b_network_and_workspace_lifecycle(mock_uds_server, tmp_path: Path):
+async def test_async_path_b_network_and_workspace_lifecycle(
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     sock_path, _servicer = mock_uds_server
     repo_dir = tmp_path / "async-repo"
     repo_dir.mkdir()
@@ -1995,7 +2163,7 @@ async def test_async_path_b_network_and_workspace_lifecycle(mock_uds_server, tmp
         assert await client.workspace_delete_branch("async-agent") == "async-agent"
 
 
-def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
+def test_wave3_tls_mitm_network_config_serialization(mock_uds_server: MockServer) -> None:
     sock_path, servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         caps = client.capabilities()
@@ -2068,11 +2236,11 @@ def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
 
     # Validation edge cases for Wave 3 config types.
     with pytest.raises(ValueError, match="upstream_tls_hosts"):
-        NetworkConfig(upstream_tls_hosts="api.openai.com")  # type: ignore[arg-type]
+        NetworkConfig(upstream_tls_hosts="api.openai.com")
     with pytest.raises(ValueError, match="empty entries"):
         NetworkConfig(upstream_tls_hosts=[""])
     with pytest.raises(ValueError, match="mitm_hosts"):
-        NetworkConfig(mitm_hosts="api.openai.com")  # type: ignore[arg-type]
+        NetworkConfig(mitm_hosts="api.openai.com")
     with pytest.raises(ValueError, match="empty entries"):
         NetworkConfig(mitm_hosts=["   "])
     with pytest.raises(ValueError, match="whitespace"):
@@ -2090,13 +2258,13 @@ def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
     with pytest.raises(ValueError, match="non-negative"):
         PtyConfig(enabled=True, cols=80, rows=-1)
     with pytest.raises(ValueError, match="not bool"):
-        PtyConfig(enabled=True, cols=True, rows=24)  # type: ignore[arg-type]
+        PtyConfig(enabled=True, cols=True, rows=24)
     with pytest.raises(ValueError, match="replay_bytes"):
         PtyConfig(session_id="dev", replay_bytes=-1)
     with pytest.raises(ValueError, match="not bool"):
-        PtyConfig(session_id="dev", replay_bytes=True)  # type: ignore[arg-type]
+        PtyConfig(session_id="dev", replay_bytes=True)
     with pytest.raises(ValueError, match="not bool"):
-        PtyConfig(session_id="dev", replay_bytes=False)  # type: ignore[arg-type]
+        PtyConfig(session_id="dev", replay_bytes=False)
     with pytest.raises(ValueError, match="non-empty session_id"):
         PtyConfig(detach_on_disconnect=True)
     with pytest.raises(ValueError, match="non-empty session_id"):
@@ -2175,7 +2343,7 @@ def test_wave3_tls_mitm_network_config_serialization(mock_uds_server):
         NetworkConfig(upstream_tls_mode=True)  # type: ignore[arg-type]
 
 
-def test_sync_persistent_disk_lifecycle_and_attachment(mock_uds_server):
+def test_sync_persistent_disk_lifecycle_and_attachment(mock_uds_server: MockServer) -> None:
     sock_path, _servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         with pytest.raises(ValueError, match="disk_id"):
@@ -2248,7 +2416,9 @@ def test_sync_persistent_disk_lifecycle_and_attachment(mock_uds_server):
 
 
 @pytest.mark.asyncio
-async def test_async_persistent_disk_lifecycle_and_attachment(mock_uds_server):
+async def test_async_persistent_disk_lifecycle_and_attachment(
+    mock_uds_server: MockServer,
+) -> None:
     sock_path, _servicer = mock_uds_server
     async with AsyncPumiceClient(sock_path) as client:
         d = await client.create_disk("async-disk-1", size_bytes=64 * 1024 * 1024, label="node")
@@ -2279,7 +2449,7 @@ async def test_async_persistent_disk_lifecycle_and_attachment(mock_uds_server):
         assert await client.list_disks() == []
 
 
-def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server):
+def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server: MockServer) -> None:
     sock_path, servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         with client.create(
@@ -2371,7 +2541,9 @@ def test_sync_interactive_pty_streaming_resize_and_guards(mock_uds_server):
 
 
 @pytest.mark.asyncio
-async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_uds_server):
+async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(
+    mock_uds_server: MockServer,
+) -> None:
     import asyncio
 
     sock_path, servicer = mock_uds_server
@@ -2406,7 +2578,10 @@ async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_u
                 async for ev in pty.events():
                     seen_events.append(ev)
 
-                assert any(e.stdout and b"pty:90x30:xterm-256color:cwd=/app" in e.stdout for e in seen_events)
+                assert any(
+                    e.stdout and b"pty:90x30:xterm-256color:cwd=/app" in e.stdout
+                    for e in seen_events
+                )
                 assert any(e.stdout and b"echo:ls -la\n" in e.stdout for e in seen_events)
                 assert any(e.stdout and b"resize:120x40" in e.stdout for e in seen_events)
                 assert seen_events[-1].exit is not None
@@ -2475,7 +2650,7 @@ async def test_async_interactive_pty_streaming_resize_and_no_leaked_tasks(mock_u
     assert pending == []
 
 
-def test_sync_named_persistent_pty_session_lifecycle(mock_uds_server):
+def test_sync_named_persistent_pty_session_lifecycle(mock_uds_server: MockServer) -> None:
     sock_path, servicer = mock_uds_server
     with PumiceClient(sock_path) as client:
         with client.create(name="named-pty-sb") as sb:
@@ -2490,7 +2665,7 @@ def test_sync_named_persistent_pty_session_lifecycle(mock_uds_server):
             with pytest.raises(ValueError, match="replay_bytes"):
                 sb.open_pty(["/bin/sh"], session_id="py-dev", replay_bytes=-5)
             with pytest.raises(ValueError, match="not bool"):
-                sb.open_pty(["/bin/sh"], session_id="py-dev", replay_bytes=True)  # type: ignore[arg-type]
+                sb.open_pty(["/bin/sh"], session_id="py-dev", replay_bytes=True)
             with pytest.raises(ValueError, match="non-empty session_id"):
                 sb.open_pty(["/bin/sh"], detach_on_disconnect=True)
 
@@ -2640,7 +2815,7 @@ def test_sync_named_persistent_pty_session_lifecycle(mock_uds_server):
 
 
 @pytest.mark.asyncio
-async def test_async_named_persistent_pty_session_lifecycle(mock_uds_server):
+async def test_async_named_persistent_pty_session_lifecycle(mock_uds_server: MockServer) -> None:
     import asyncio
 
     sock_path, _servicer = mock_uds_server
@@ -2745,7 +2920,9 @@ async def test_async_named_persistent_pty_session_lifecycle(mock_uds_server):
     assert pending == []
 
 
-def test_sync_update_sandbox_network_and_reload_secrets_preserve_pty(mock_uds_server, tmp_path: Path):
+def test_sync_update_sandbox_network_and_reload_secrets_preserve_pty(
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     sock_path, _servicer = mock_uds_server
     secret_v1 = tmp_path / "api_key.txt"
     secret_v1.write_text("sk-host-v1", encoding="utf-8")
@@ -2867,8 +3044,8 @@ def test_sync_update_sandbox_network_and_reload_secrets_preserve_pty(mock_uds_se
 
 @pytest.mark.asyncio
 async def test_async_update_sandbox_network_and_reload_secrets_preserve_pty(
-    mock_uds_server, tmp_path: Path
-):
+    mock_uds_server: MockServer, tmp_path: Path
+) -> None:
     import asyncio
 
     sock_path, _servicer = mock_uds_server

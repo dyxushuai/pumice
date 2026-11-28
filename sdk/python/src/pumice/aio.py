@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
+from types import TracebackType
 from typing import TypeVar, cast
 
 import grpc
@@ -125,9 +127,9 @@ class AsyncPtySession:
         self._recv_error: BaseException | None = None
         self._stream_error: BaseException | None = None
         self._last_exit: CommandExit | None = None
-        self._call: grpc.aio.StreamStreamCall[pb.RunInteractiveRequest, pb.RunCommandEvent] | None = (
-            None
-        )
+        self._call: (
+            grpc.aio.StreamStreamCall[pb.RunInteractiveRequest, pb.RunCommandEvent] | None
+        ) = None
         self._reader_task: asyncio.Task[None] | None = None
 
     async def start(self) -> AsyncPtySession:
@@ -304,7 +306,12 @@ class AsyncPtySession:
     async def __aenter__(self) -> AsyncPtySession:
         return await self.start()
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
 
@@ -557,7 +564,12 @@ class AsyncSandbox:
     async def __aenter__(self) -> AsyncSandbox:
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.remove(force=True)
 
 
@@ -715,7 +727,12 @@ class AsyncRolloutPool:
     async def __aenter__(self) -> AsyncRolloutPool:
         return await self.start()
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
 
@@ -740,7 +757,7 @@ class AsyncPumiceClient:
                 options=_DEFAULT_CHANNEL_OPTIONS,
             )
             self._owns_channel = True
-        self._stub = pb_grpc.SandboxServiceStub(self._channel)
+        self._stub = pb_grpc.SandboxServiceStub(self._channel)  # type: ignore[no-untyped-call]
 
     async def close(self) -> None:
         if self._owns_channel:
@@ -749,7 +766,12 @@ class AsyncPumiceClient:
     async def __aenter__(self) -> AsyncPumiceClient:
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         await self.close()
 
     async def capabilities(self) -> Capabilities:
@@ -830,11 +852,11 @@ class AsyncPumiceClient:
         states: Sequence[SandboxState] | None = None,
         labels: Mapping[str, str] | None = None,
         parent_checkpoint_id: str = "",
-    ) -> list[SandboxInfo]:
+    ) -> builtins.list[SandboxInfo]:
         try:
             resp = await self._stub.ListSandboxes(
                 pb.ListSandboxesRequest(
-                    states=[int(s) for s in states] if states else [],
+                    states=[cast(pb.SandboxState, int(s)) for s in states] if states else [],
                     label_selector=dict(labels) if labels else {},
                     parent_checkpoint_id=parent_checkpoint_id,
                 ),
@@ -900,7 +922,7 @@ class AsyncPumiceClient:
         network: NetworkConfig | None = None,
         secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
         workspace: WorkspaceConfig | None = None,
-    ) -> list[AsyncSandbox]:
+    ) -> builtins.list[AsyncSandbox]:
         """Concurrently fork `count` isolated sibling sandboxes from `checkpoint_id`."""
         if count < 0:
             raise ValueError(f"count must be >= 0, got {count}")
@@ -918,9 +940,9 @@ class AsyncPumiceClient:
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
         created: list[AsyncSandbox] = []
-        first_err: Exception | None = None
+        first_err: BaseException | None = None
         for item in results:
-            if isinstance(item, Exception):
+            if isinstance(item, BaseException):
                 if first_err is None:
                     first_err = item
             else:
@@ -995,7 +1017,7 @@ class AsyncPumiceClient:
         labels: Mapping[str, str] | None = None,
         parent_checkpoint_id: str = "",
         ancestor_checkpoint_id: str = "",
-    ) -> list[CheckpointInfo]:
+    ) -> builtins.list[CheckpointInfo]:
         try:
             resp = await self._stub.ListCheckpoints(
                 pb.ListCheckpointsRequest(
@@ -1014,7 +1036,7 @@ class AsyncPumiceClient:
         *,
         labels: Mapping[str, str] | None = None,
         ancestor_checkpoint_id: str = "",
-    ) -> list[CheckpointNode]:
+    ) -> builtins.list[CheckpointNode]:
         """Fetch checkpoints and assemble them into a hierarchical forest (`C0 -> C1 -> C2`)."""
         return build_checkpoint_tree(
             await self.list_checkpoints(
@@ -1029,7 +1051,7 @@ class AsyncPumiceClient:
         *,
         force: bool = False,
         recursive: bool = False,
-    ) -> list[str]:
+    ) -> builtins.list[str]:
         try:
             resp = await self._stub.RemoveCheckpoint(
                 pb.RemoveCheckpointRequest(
@@ -1179,7 +1201,7 @@ class AsyncPumiceClient:
             rpc_timeout=rpc_timeout,
         )
 
-    async def list_pty_sessions(self, sandbox_id: str) -> list[PtySessionInfo]:
+    async def list_pty_sessions(self, sandbox_id: str) -> builtins.list[PtySessionInfo]:
         try:
             resp = await self._stub.ListPtySessions(
                 pb.ListPtySessionsRequest(sandbox_id=sandbox_id),
@@ -1246,7 +1268,7 @@ class AsyncPumiceClient:
         mode: int,
         payload: bytes,
     ) -> CopyResult:
-        async def _req_iter():
+        async def _req_iter() -> AsyncIterator[pb.CopyToSandboxRequest]:
             for req in iter_copy_to_requests(
                 sandbox_id, guest_path, copy_format, mode, payload
             ):
@@ -1297,7 +1319,8 @@ class AsyncPumiceClient:
         )
         if fmt != pb.COPY_FORMAT_SINGLE_FILE:
             raise PumiceError(
-                f"copy_out_bytes expected a single file, but guest path {guest_path!r} returned archive format {fmt}"
+                "copy_out_bytes expected a single file, "
+                f"but guest path {guest_path!r} returned archive format {fmt}"
             )
         return payload
 
@@ -1372,7 +1395,7 @@ class AsyncPumiceClient:
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
-    async def workspace_list_branches(self) -> list[WorkspaceBranchInfo]:
+    async def workspace_list_branches(self) -> builtins.list[WorkspaceBranchInfo]:
         try:
             resp = await self._stub.ListWorkspaceBranches(
                 pb.ListWorkspaceBranchesRequest(),
@@ -1403,7 +1426,7 @@ class AsyncPumiceClient:
                 pb.DeleteWorkspaceBranchRequest(branch=branch),
                 timeout=self.timeout,
             )
-            return resp.branch
+            return str(resp.branch)
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
@@ -1503,8 +1526,8 @@ class AsyncPumiceClient:
                     target_ref=target_ref,
                     host_dir=resolved_dir,
                     dry_run=dry_run,
-                    drift_policy=int(drift_policy),
-                    git_mode=int(git_mode),
+                    drift_policy=cast(pb.WorkspaceDriftPolicy, int(drift_policy)),
+                    git_mode=cast(pb.WorkspaceGitMergeMode, int(git_mode)),
                     git_branch=git_branch,
                     git_base_rev=git_base_rev,
                     git_allow_dirty=git_allow_dirty,
@@ -1554,7 +1577,7 @@ class AsyncPumiceClient:
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
-    async def list_disks(self) -> list[DiskInfo]:
+    async def list_disks(self) -> builtins.list[DiskInfo]:
         try:
             resp = await self._stub.ListDisks(pb.ListDisksRequest(), timeout=self.timeout)
             return [DiskInfo.from_proto(d) for d in resp.disks]

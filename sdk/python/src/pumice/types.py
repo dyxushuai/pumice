@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
+from typing import cast
 
 from pumice._proto.pumice.v1 import sandbox_pb2 as pb
 
@@ -92,17 +93,20 @@ class SecretPlaceholderConfig:
             )
         if isinstance(self.allowed_hosts, (str, bytes)):
             raise ValueError(
-                "SecretPlaceholderConfig.allowed_hosts must be a sequence of host strings, not a bare string"
+                "SecretPlaceholderConfig.allowed_hosts must be a sequence of host strings, "
+                "not a bare string"
             )
         if not self.allowed_hosts or any(not h or not h.strip() for h in self.allowed_hosts):
             raise ValueError(
-                f"SecretPlaceholderConfig {self.name!r} must declare at least one non-empty allowed_hosts entry"
+                f"SecretPlaceholderConfig {self.name!r} must declare at least one "
+                "non-empty allowed_hosts entry"
             )
         has_env = bool(self.host_env_var and self.host_env_var.strip())
         has_file = bool(self.host_file_path and self.host_file_path.strip())
         if (self.host_env_var and not has_env) or (self.host_file_path and not has_file):
             raise ValueError(
-                f"SecretPlaceholderConfig {self.name!r} host_env_var / host_file_path must not be whitespace"
+                f"SecretPlaceholderConfig {self.name!r} host_env_var / host_file_path "
+                "must not be whitespace"
             )
         if has_env == has_file:
             raise ValueError(
@@ -149,7 +153,8 @@ class NetworkConfig:
             raise ValueError("NetworkConfig.allowed_hosts must not contain empty entries")
         if isinstance(self.upstream_tls_hosts, (str, bytes)):
             raise ValueError(
-                "NetworkConfig.upstream_tls_hosts must be a sequence of host strings, not a bare string"
+                "NetworkConfig.upstream_tls_hosts must be a sequence of host strings, "
+                "not a bare string"
             )
         if any(not h or not h.strip() for h in self.upstream_tls_hosts):
             raise ValueError("NetworkConfig.upstream_tls_hosts must not contain empty entries")
@@ -172,7 +177,8 @@ class NetworkConfig:
             or self.mitm_ca_guest_path
         ):
             raise ValueError(
-                "NetworkConfig.enabled must be True when proxy rules, secrets, TLS, or MITM options are set"
+                "NetworkConfig.enabled must be True when proxy rules, secrets, TLS, "
+                "or MITM options are set"
             )
         seen: set[str] = set()
         for secret in self.secrets:
@@ -186,7 +192,7 @@ class NetworkConfig:
             allowed_hosts=list(self.allowed_hosts),
             secrets=[secret.to_proto() for secret in self.secrets],
             deny_connect=self.deny_connect,
-            upstream_tls_mode=int(self.upstream_tls_mode),
+            upstream_tls_mode=cast(pb.ProxyUpstreamTlsMode, int(self.upstream_tls_mode)),
             upstream_tls_hosts=list(self.upstream_tls_hosts),
             enable_mitm=self.enable_mitm,
             mitm_hosts=list(self.mitm_hosts),
@@ -322,7 +328,9 @@ class PtySessionInfo:
         )
 
 
-def resolve_non_empty_host_path(path: str | os.PathLike[str], *, field_name: str = "host_path") -> str:
+def resolve_non_empty_host_path(
+    path: str | os.PathLike[str], *, field_name: str = "host_path"
+) -> str:
     """Convert a host path-like argument to an absolute path, rejecting empty/whitespace strings."""
     raw = os.fspath(path)
     if not raw or not raw.strip():

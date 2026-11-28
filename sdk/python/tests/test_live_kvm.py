@@ -12,10 +12,12 @@ import pytest
 
 from pumice import (
     AsyncPumiceClient,
+    AsyncSandbox,
     NetworkConfig,
     PersistentDiskConfig,
     PumiceClient,
     PumiceError,
+    Sandbox,
     SecretPlaceholderConfig,
     WorkspaceConfig,
     WorkspaceDriftPolicy,
@@ -34,7 +36,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_live_kvm_sync_oci_metadata_copy_and_rollout_pool(tmp_path: Path):
+def test_live_kvm_sync_oci_metadata_copy_and_rollout_pool(tmp_path: Path) -> None:
     with PumiceClient(LIVE_SOCKET) as client:
         caps = client.capabilities()
         assert caps.kvm_available is True
@@ -67,19 +69,27 @@ def test_live_kvm_sync_oci_metadata_copy_and_rollout_pool(tmp_path: Path):
 
             dst_dir = tmp_path / "dir-out"
             sb.copy_out("/tmp/sdk-dir", dst_dir)
-            assert (dst_dir / "nested" / "note.txt").read_text(encoding="utf-8") == "dir-roundtrip-ok\n"
+            assert (dst_dir / "nested" / "note.txt").read_text(
+                encoding="utf-8"
+            ) == "dir-roundtrip-ok\n"
             assert (dst_dir / "link.txt").is_symlink()
 
             rb = sb.rollback()
             assert rb.epoch_id >= 1
-            check = sb.run(["/bin/sh", "-c", "test ! -e /tmp/sdk-test.txt && test ! -e /tmp/sdk-dir && echo clean"])
+            check = sb.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "test ! -e /tmp/sdk-test.txt && test ! -e /tmp/sdk-dir && echo clean",
+                ]
+            )
             assert check.ok, check.stderr
             assert check.stdout.strip() == "clean"
 
         # Sync RolloutPool: 2 siblings running 6 tasks with rollback between tasks.
         with client.rollout_pool(LIVE_CHECKPOINT, size=2) as pool:
-            def eval_task(sb, task_id: int) -> tuple[int, str]:
-                marker = f"/tmp/task-marker"
+            def eval_task(sb: Sandbox, task_id: int) -> tuple[int, str]:
+                marker = "/tmp/task-marker"
                 res = sb.run(
                     [
                         "/bin/sh",
@@ -95,15 +105,16 @@ def test_live_kvm_sync_oci_metadata_copy_and_rollout_pool(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_live_kvm_async_rollout_pool():
+async def test_live_kvm_async_rollout_pool() -> None:
     async with AsyncPumiceClient(LIVE_SOCKET) as client:
         async with client.rollout_pool(LIVE_CHECKPOINT, size=3) as pool:
-            async def rollout(sb, idx: int) -> tuple[int, str]:
+            async def rollout(sb: AsyncSandbox, idx: int) -> tuple[int, str]:
                 res = await sb.run(
                     [
                         "/bin/sh",
                         "-c",
-                        f"test ! -e /tmp/async-dirty && echo a-{idx} > /tmp/async-dirty && cat /tmp/async-dirty",
+                        "test ! -e /tmp/async-dirty && "
+                        f"echo a-{idx} > /tmp/async-dirty && cat /tmp/async-dirty",
                     ]
                 )
                 assert res.ok, f"async rollout {idx} failed: {res.stderr}"
@@ -113,7 +124,7 @@ async def test_live_kvm_async_rollout_pool():
             assert results == [(i, f"a-{i}") for i in range(9)]
 
 
-def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
+def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2() -> None:
     """Verify live KVM C0 -> C1 -> C2 tree checkpoints, rollback invariance, and safe GC."""
     from pumice import PreconditionError
 
@@ -131,7 +142,11 @@ def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
             assert r1b.ok
             sb1.rollback()
             check_sb1 = sb1.run(
-                ["/bin/sh", "-c", "test ! -e /tmp/layer1.txt && test ! -e /tmp/post_c1.txt && echo c0-clean"]
+                [
+                    "/bin/sh",
+                    "-c",
+                    "test ! -e /tmp/layer1.txt && test ! -e /tmp/post_c1.txt && echo c0-clean",
+                ]
             )
             assert check_sb1.ok and check_sb1.stdout.strip() == "c0-clean"
 
@@ -157,7 +172,11 @@ def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
             # Verify rolling sb2 back to C1 keeps layer1 and removes layer2!
             sb2.rollback()
             check_sb2 = sb2.run(
-                ["/bin/sh", "-c", "cat /tmp/layer1.txt && test ! -e /tmp/layer2.txt && echo c1-clean"]
+                [
+                    "/bin/sh",
+                    "-c",
+                    "cat /tmp/layer1.txt && test ! -e /tmp/layer2.txt && echo c1-clean",
+                ]
             )
             assert check_sb2.ok and check_sb2.stdout.splitlines() == ["layer1", "c1-clean"]
 
@@ -187,10 +206,15 @@ def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
                 [
                     "/bin/sh",
                     "-c",
-                    "cat /tmp/layer1.txt && cat /tmp/layer2.txt && test ! -e /tmp/layer3.txt && echo c2-clean",
+                    "cat /tmp/layer1.txt && cat /tmp/layer2.txt && "
+                    "test ! -e /tmp/layer3.txt && echo c2-clean",
                 ]
             )
-            assert check_sb3.ok and check_sb3.stdout.splitlines() == ["layer1", "layer2", "c2-clean"]
+            assert check_sb3.ok and check_sb3.stdout.splitlines() == [
+                "layer1",
+                "layer2",
+                "c2-clean",
+            ]
 
         # After all sandboxes exit, non-recursive rm on C1 fails, recursive rm cleans [C2, C1].
         with pytest.raises(PreconditionError):
@@ -199,7 +223,7 @@ def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
         assert removed == [c2.id, c1.id]
 
 
-def test_live_kvm_path_b_network_secrets_and_workspace(tmp_path: Path):
+def test_live_kvm_path_b_network_secrets_and_workspace(tmp_path: Path) -> None:
     """Verify Path B network/secret placeholder isolation and CAS workspace sync on live KVM."""
     import uuid
 
@@ -278,7 +302,7 @@ def test_live_kvm_path_b_network_secrets_and_workspace(tmp_path: Path):
                     pass
 
 
-def test_live_kvm_persistent_disk_lifecycle():
+def test_live_kvm_persistent_disk_lifecycle() -> None:
     """Verify persistent CoW disk attach -> write -> persist across replacement -> rollback."""
     import uuid
 
@@ -316,7 +340,9 @@ def test_live_kvm_persistent_disk_lifecycle():
                     [
                         "/bin/sh",
                         "-c",
-                        "cat /mnt/persist/state.txt && echo v2-dirty > /mnt/persist/state.txt && echo extra > /mnt/persist/extra.txt",
+                        "cat /mnt/persist/state.txt && "
+                        "echo v2-dirty > /mnt/persist/state.txt && "
+                        "echo extra > /mnt/persist/extra.txt",
                     ]
                 )
                 assert r.ok, r.stderr
@@ -329,7 +355,8 @@ def test_live_kvm_persistent_disk_lifecycle():
                     [
                         "/bin/sh",
                         "-c",
-                        "cat /mnt/persist/state.txt && test ! -e /mnt/persist/extra.txt && echo rolled-back",
+                        "cat /mnt/persist/state.txt && "
+                        "test ! -e /mnt/persist/extra.txt && echo rolled-back",
                     ]
                 )
                 assert check.ok, check.stderr
@@ -341,7 +368,7 @@ def test_live_kvm_persistent_disk_lifecycle():
                 pass
 
 
-def test_live_kvm_interactive_pty_and_resize():
+def test_live_kvm_interactive_pty_and_resize() -> None:
     """Verify live KVM interactive PTY streaming and TIOCSWINSZ resize (`stty size`)."""
     with PumiceClient(LIVE_SOCKET) as client:
         caps = client.capabilities()
@@ -370,7 +397,7 @@ def test_live_kvm_interactive_pty_and_resize():
                 assert "35 100" in output
 
 
-def test_live_kvm_named_persistent_pty_session():
+def test_live_kvm_named_persistent_pty_session() -> None:
     """Verify live KVM named persistent PTY detach, list, scrollback replay, reattach, and close."""
     import time
 
@@ -451,7 +478,7 @@ def test_live_kvm_named_persistent_pty_session():
             assert sb.list_pty_sessions() == []
 
 
-def test_live_kvm_update_network_and_reload_secrets_with_active_pty(tmp_path: Path):
+def test_live_kvm_update_network_and_reload_secrets_with_active_pty(tmp_path: Path) -> None:
     """Verify live KVM runtime network policy & secret hot-reload without dropping active PTY."""
     import grpc
 

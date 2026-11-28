@@ -27,7 +27,9 @@ class SandboxNotFoundError(PumiceError):
 
 
 class PreconditionError(PumiceError):
-    """Raised when host prerequisites or sandbox state disallow an operation (`FAILED_PRECONDITION`)."""
+    """Raised when host prerequisites or sandbox state disallow an operation
+    (`FAILED_PRECONDITION`).
+    """
 
 
 class InvalidArgumentError(PumiceError):

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import builtins
 import os
 import queue
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from types import TracebackType
 from typing import TypeVar, cast
 
 import grpc
@@ -28,7 +30,6 @@ from pumice.types import (
     CheckpointInfo,
     CheckpointNode,
     CommandExit,
-    CommandExitStatus,
     CopyResult,
     DiskCloneResult,
     DiskInfo,
@@ -289,7 +290,12 @@ class PtySession:
     def __enter__(self) -> PtySession:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 
@@ -551,7 +557,12 @@ class Sandbox:
     def __enter__(self) -> Sandbox:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.remove(force=True)
 
 
@@ -708,7 +719,12 @@ class RolloutPool:
     def __enter__(self) -> RolloutPool:
         return self.start()
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
 
@@ -733,7 +749,7 @@ class PumiceClient:
                 options=_DEFAULT_CHANNEL_OPTIONS,
             )
             self._owns_channel = True
-        self._stub = pb_grpc.SandboxServiceStub(self._channel)
+        self._stub = pb_grpc.SandboxServiceStub(self._channel)  # type: ignore[no-untyped-call]
 
     def close(self) -> None:
         if self._owns_channel:
@@ -742,7 +758,12 @@ class PumiceClient:
     def __enter__(self) -> PumiceClient:
         return self
 
-    def __exit__(self, exc_type, exc, tb) -> None:
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
         self.close()
 
     def capabilities(self) -> Capabilities:
@@ -823,11 +844,11 @@ class PumiceClient:
         states: Sequence[SandboxState] | None = None,
         labels: Mapping[str, str] | None = None,
         parent_checkpoint_id: str = "",
-    ) -> list[SandboxInfo]:
+    ) -> builtins.list[SandboxInfo]:
         try:
             resp = self._stub.ListSandboxes(
                 pb.ListSandboxesRequest(
-                    states=[int(s) for s in states] if states else [],
+                    states=[cast(pb.SandboxState, int(s)) for s in states] if states else [],
                     label_selector=dict(labels) if labels else {},
                     parent_checkpoint_id=parent_checkpoint_id,
                 ),
@@ -893,7 +914,7 @@ class PumiceClient:
         network: NetworkConfig | None = None,
         secret_placeholders: Sequence[SecretPlaceholderConfig] | None = None,
         workspace: WorkspaceConfig | None = None,
-    ) -> list[Sandbox]:
+    ) -> builtins.list[Sandbox]:
         """Fork `count` isolated sibling sandboxes from `checkpoint_id`.
 
         If any fork fails, already-created siblings are removed before re-raising.
@@ -985,7 +1006,7 @@ class PumiceClient:
         labels: Mapping[str, str] | None = None,
         parent_checkpoint_id: str = "",
         ancestor_checkpoint_id: str = "",
-    ) -> list[CheckpointInfo]:
+    ) -> builtins.list[CheckpointInfo]:
         try:
             resp = self._stub.ListCheckpoints(
                 pb.ListCheckpointsRequest(
@@ -1004,7 +1025,7 @@ class PumiceClient:
         *,
         labels: Mapping[str, str] | None = None,
         ancestor_checkpoint_id: str = "",
-    ) -> list[CheckpointNode]:
+    ) -> builtins.list[CheckpointNode]:
         """Fetch checkpoints and assemble them into a hierarchical forest (`C0 -> C1 -> C2`)."""
         return build_checkpoint_tree(
             self.list_checkpoints(
@@ -1019,7 +1040,7 @@ class PumiceClient:
         *,
         force: bool = False,
         recursive: bool = False,
-    ) -> list[str]:
+    ) -> builtins.list[str]:
         try:
             resp = self._stub.RemoveCheckpoint(
                 pb.RemoveCheckpointRequest(
@@ -1169,7 +1190,7 @@ class PumiceClient:
             rpc_timeout=rpc_timeout,
         )
 
-    def list_pty_sessions(self, sandbox_id: str) -> list[PtySessionInfo]:
+    def list_pty_sessions(self, sandbox_id: str) -> builtins.list[PtySessionInfo]:
         try:
             resp = self._stub.ListPtySessions(
                 pb.ListPtySessionsRequest(sandbox_id=sandbox_id),
@@ -1283,7 +1304,8 @@ class PumiceClient:
         )
         if fmt != pb.COPY_FORMAT_SINGLE_FILE:
             raise PumiceError(
-                f"copy_out_bytes expected a single file, but guest path {guest_path!r} returned archive format {fmt}"
+                "copy_out_bytes expected a single file, "
+                f"but guest path {guest_path!r} returned archive format {fmt}"
             )
         return payload
 
@@ -1358,7 +1380,7 @@ class PumiceClient:
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
-    def workspace_list_branches(self) -> list[WorkspaceBranchInfo]:
+    def workspace_list_branches(self) -> builtins.list[WorkspaceBranchInfo]:
         try:
             resp = self._stub.ListWorkspaceBranches(
                 pb.ListWorkspaceBranchesRequest(),
@@ -1387,7 +1409,7 @@ class PumiceClient:
                 pb.DeleteWorkspaceBranchRequest(branch=branch),
                 timeout=self.timeout,
             )
-            return resp.branch
+            return str(resp.branch)
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
@@ -1487,8 +1509,8 @@ class PumiceClient:
                     target_ref=target_ref,
                     host_dir=resolved_dir,
                     dry_run=dry_run,
-                    drift_policy=int(drift_policy),
-                    git_mode=int(git_mode),
+                    drift_policy=cast(pb.WorkspaceDriftPolicy, int(drift_policy)),
+                    git_mode=cast(pb.WorkspaceGitMergeMode, int(git_mode)),
                     git_branch=git_branch,
                     git_base_rev=git_base_rev,
                     git_allow_dirty=git_allow_dirty,
@@ -1538,7 +1560,7 @@ class PumiceClient:
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
-    def list_disks(self) -> list[DiskInfo]:
+    def list_disks(self) -> builtins.list[DiskInfo]:
         try:
             resp = self._stub.ListDisks(pb.ListDisksRequest(), timeout=self.timeout)
             return [DiskInfo.from_proto(d) for d in resp.disks]
