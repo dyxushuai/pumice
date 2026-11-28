@@ -1,12 +1,12 @@
 //! Entrypoint for the `pumiced` local sandbox daemon binary.
 
-use std::net::SocketAddr;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use pumice_daemon::config::{CliArgs, DaemonConfig};
+use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_addr};
 use pumice_daemon::doctor::set_default_rootfs_fs;
+use pumice_daemon::http_gateway::HttpGatewayServer;
 use pumice_daemon::metrics::{DaemonMetrics, MetricsServer, validate_metrics_addr};
 use pumice_daemon::server::DaemonServer;
 use pumice_daemon::vmm_proc::pin_process_to_perf_cores;
@@ -45,10 +45,7 @@ fn main() -> ExitCode {
     };
 
     runtime.block_on(async move {
-        let res = match config.metrics_addr {
-            None => DaemonServer::run_until_signal(config).await,
-            Some(metrics_addr) => run_with_metrics(config, metrics_addr).await,
-        };
+        let res = run_daemon(config).await;
         match res {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -59,29 +56,79 @@ fn main() -> ExitCode {
     })
 }
 
-async fn run_with_metrics(config: DaemonConfig, metrics_addr: SocketAddr) -> anyhow::Result<()> {
-    validate_metrics_addr(metrics_addr)?;
+async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
+    if let Some(metrics_addr) = config.metrics_addr {
+        validate_metrics_addr(metrics_addr)?;
+    }
+    if let Some(http_addr) = config.http_addr {
+        validate_http_addr(http_addr)?;
+    }
+    if config.metrics_addr.is_none() && config.http_addr.is_none() {
+        return DaemonServer::run_until_signal(config).await;
+    }
+
+    let metrics_addr = config.metrics_addr;
+    let http_addr = config.http_addr;
+    let http_auth_token = config.http_auth_token.clone();
+
     let bound = DaemonServer::bind(config)?;
-    let metrics_server = MetricsServer::bind(
-        metrics_addr,
-        Some(Arc::clone(bound.manager())),
-        DaemonMetrics::global().clone(),
-    )
-    .await?;
-    let (metrics_shutdown_tx, metrics_shutdown_rx) = oneshot::channel::<()>();
-    let metrics_task = tokio::spawn(async move {
-        metrics_server
-            .serve_with_shutdown(async {
-                let _ = metrics_shutdown_rx.await;
-            })
-            .await
+    let metrics_server = match metrics_addr {
+        Some(addr) => Some(
+            MetricsServer::bind(
+                addr,
+                Some(Arc::clone(bound.manager())),
+                DaemonMetrics::global().clone(),
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let http_server = match http_addr {
+        Some(addr) => {
+            Some(HttpGatewayServer::bind(addr, Arc::clone(bound.manager()), http_auth_token).await?)
+        }
+        None => None,
+    };
+
+    let metrics_handle = metrics_server.map(|server| {
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            server
+                .serve_with_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        (tx, task)
+    });
+
+    let http_handle = http_server.map(|server| {
+        let (tx, rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            server
+                .serve_with_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await
+        });
+        (tx, task)
     });
 
     let serve_res = bound.serve_with_shutdown(wait_for_shutdown_signal()).await;
-    let _ = metrics_shutdown_tx.send(());
-    if let Ok(Err(err)) = metrics_task.await {
-        warn!(error = %err, "pumiced metrics HTTP listener exited with error");
+
+    if let Some((tx, task)) = http_handle {
+        let _ = tx.send(());
+        if let Ok(Err(err)) = task.await {
+            warn!(error = %err, "pumiced HTTP gateway listener exited with error");
+        }
     }
+    if let Some((tx, task)) = metrics_handle {
+        let _ = tx.send(());
+        if let Ok(Err(err)) = task.await {
+            warn!(error = %err, "pumiced metrics HTTP listener exited with error");
+        }
+    }
+
     serve_res
 }
 

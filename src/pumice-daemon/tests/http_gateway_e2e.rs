@@ -1,0 +1,1245 @@
+#![allow(clippy::tests_outside_test_module)]
+
+//! End-to-end tests for `pumiced`'s loopback HTTP/OpenAPI 3.1.0 gateway.
+//!
+//! Covers:
+//! - Loopback-only address enforcement (`validate_http_addr` and `HttpGatewayServer::bind`)
+//! - Empty bearer token rejection
+//! - Bearer authentication (`401 unauthenticated` vs `200`, `/v1/healthz` exempt)
+//! - OpenAPI 3.1.0 specification validity and route coverage at `/openapi.json`
+//! - 4 MiB body limit, malformed JSON, query parsing, and `tonic::Code` -> JSON error envelope mapping
+//! - Persistent disk CRUD/snapshot/clone/rollback and CAS workspace HTTP roundtrips
+//! - Auto-detecting live `/dev/kvm` HTTP E2E flow (`create -> run -> checkpoint -> fork ->
+//!   rollback -> update-network -> reload-secrets -> pty-sessions -> workspace -> disk -> delete`)
+
+use std::collections::HashMap;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use clap::Parser;
+use pumice_daemon::config::{
+    CliArgs, DaemonConfig, resolve_assets_dir, resolve_firecracker_bin, validate_http_addr,
+};
+use pumice_daemon::doctor::{check_kvm_available, verify_assets};
+use pumice_daemon::http_gateway::{HttpGatewayServer, MAX_HTTP_BODY_BYTES};
+use pumice_daemon::server::DaemonServer;
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+
+fn make_test_config(tmp: &tempfile::TempDir) -> DaemonConfig {
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--assets-dir",
+        assets.to_str().unwrap(),
+        "--spare-pool-size",
+        "0",
+        "--disable-prewarm",
+    ]);
+    DaemonConfig::from_cli(cli)
+}
+
+#[derive(Debug)]
+struct HttpResp {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl HttpResp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_else(|err| {
+            panic!(
+                "response status={} is not valid JSON ({err}): {}",
+                self.status,
+                String::from_utf8_lossy(&self.body)
+            )
+        })
+    }
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+        let len_str = std::str::from_utf8(&data[..pos]).unwrap().trim();
+        let len_hex = len_str.split(';').next().unwrap().trim();
+        let size = usize::from_str_radix(len_hex, 16).unwrap();
+        data = &data[pos + 2..];
+        if size == 0 {
+            break;
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    out
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> HttpResp {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or(&[]);
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if body.is_some() {
+        req.push_str("Content-Type: application/json\r\n");
+    }
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !payload.is_empty() {
+        stream.write_all(payload).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("HTTP response missing header terminator");
+    let head_str = std::str::from_utf8(&raw[..sep]).unwrap();
+    let mut lines = head_str.split("\r\n");
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    let body_raw = &raw[sep + 4..];
+    let decoded = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+
+    HttpResp {
+        status,
+        headers,
+        body: decoded,
+    }
+}
+
+async fn send_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    json_body: Option<Value>,
+) -> HttpResp {
+    let bytes = json_body.map(|v| serde_json::to_vec(&v).unwrap());
+    send_http(addr, method, path, bearer, bytes.as_deref()).await
+}
+
+async fn spawn_gateway(
+    cfg: DaemonConfig,
+    auth_token: Option<String>,
+) -> (
+    SocketAddr,
+    Arc<pumice_daemon::sandbox::SandboxManager>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let bound = DaemonServer::bind(cfg).unwrap();
+    let mgr = Arc::clone(bound.manager());
+    let server =
+        HttpGatewayServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&mgr), auth_token)
+            .await
+            .unwrap();
+    let http_addr = server.local_addr();
+    let (http_tx, http_rx) = oneshot::channel::<()>();
+    let (grpc_tx, grpc_rx) = oneshot::channel::<()>();
+
+    let http_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(async {
+                let _ = http_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let grpc_task = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async {
+                let _ = grpc_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        let _ = shutdown_rx.await;
+        let _ = http_tx.send(());
+        let _ = grpc_tx.send(());
+        http_task.await.unwrap();
+        grpc_task.await.unwrap();
+    });
+
+    (http_addr, mgr, shutdown_tx, join)
+}
+
+#[tokio::test]
+async fn rejects_non_loopback_addr_and_empty_auth_token() {
+    for bad in [
+        "0.0.0.0:8080",
+        "[::]:8080",
+        "192.168.1.50:8080",
+        "10.0.0.1:0",
+    ] {
+        let addr: SocketAddr = bad.parse().unwrap();
+        let err = validate_http_addr(addr).unwrap_err();
+        assert!(err.to_string().contains("loopback"), "bad={bad}, err={err}");
+    }
+    validate_http_addr("127.0.0.1:0".parse().unwrap()).unwrap();
+    validate_http_addr("[::1]:0".parse().unwrap()).unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let bound = DaemonServer::bind(make_test_config(&tmp)).unwrap();
+    let mgr = Arc::clone(bound.manager());
+
+    let bind_err = HttpGatewayServer::bind("0.0.0.0:0".parse().unwrap(), Arc::clone(&mgr), None)
+        .await
+        .unwrap_err();
+    assert!(bind_err.to_string().contains("loopback"));
+
+    let token_err = HttpGatewayServer::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&mgr),
+        Some(String::new()),
+    )
+    .await
+    .unwrap_err();
+    assert!(token_err.to_string().contains("empty"));
+
+    let v6_srv = HttpGatewayServer::bind("[::1]:0".parse().unwrap(), mgr, None)
+        .await
+        .unwrap();
+    assert!(v6_srv.local_addr().ip().is_loopback());
+}
+
+#[tokio::test]
+async fn bearer_auth_exempts_healthz_and_protects_openapi_and_v1_routes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let token = "pumice-test-bearer-token-987654";
+    let (addr, _mgr, shutdown_tx, join) =
+        spawn_gateway(make_test_config(&tmp), Some(token.to_string())).await;
+
+    // /v1/healthz is always exempt (both without auth and with wrong auth).
+    let health_no_auth = send_json(addr, "GET", "/v1/healthz", None, None).await;
+    assert_eq!(health_no_auth.status, 200);
+    assert_eq!(health_no_auth.json(), json!({"status": "ok"}));
+
+    let health_bad_auth = send_json(addr, "GET", "/v1/healthz", Some("wrong"), None).await;
+    assert_eq!(health_bad_auth.status, 200);
+    assert_eq!(health_bad_auth.json(), json!({"status": "ok"}));
+
+    // /openapi.json and /v1/* require valid bearer token.
+    for path in [
+        "/openapi.json",
+        "/v1/capabilities",
+        "/v1/sandboxes",
+        "/v1/disks",
+    ] {
+        let missing = send_json(addr, "GET", path, None, None).await;
+        assert_eq!(missing.status, 401, "path={path}");
+        assert_eq!(missing.json()["error"]["code"], "unauthenticated");
+
+        let wrong = send_json(addr, "GET", path, Some("wrong-token"), None).await;
+        assert_eq!(wrong.status, 401, "path={path}");
+        assert_eq!(wrong.json()["error"]["code"], "unauthenticated");
+    }
+
+    // Valid token succeeds on /v1/capabilities and /openapi.json.
+    let caps = send_json(addr, "GET", "/v1/capabilities", Some(token), None).await;
+    assert_eq!(caps.status, 200);
+    let caps_json = caps.json();
+    for key in [
+        "kvm_available",
+        "kvm_device_path",
+        "firecracker_bin",
+        "assets_dir",
+        "assets_valid",
+        "daemon_version",
+        "api_version",
+        "capability_flags",
+        "active_sandboxes",
+        "stored_checkpoints",
+        "spare_pool_warm",
+        "rootfs_fs_mode",
+        "host",
+    ] {
+        assert!(
+            caps_json.get(key).is_some(),
+            "missing key {key} in {caps_json}"
+        );
+    }
+
+    let spec_resp = send_json(addr, "GET", "/openapi.json", Some(token), None).await;
+    assert_eq!(spec_resp.status, 200);
+    assert!(
+        spec_resp
+            .headers
+            .get("content-type")
+            .is_some_and(|v| v.contains("application/json"))
+    );
+    let spec = spec_resp.json();
+    assert_eq!(spec["openapi"], "3.1.0");
+    assert_eq!(
+        spec["components"]["securitySchemes"]["bearerAuth"]["scheme"],
+        "bearer"
+    );
+    let paths = spec["paths"].as_object().unwrap();
+    for expected_path in [
+        "/v1/healthz",
+        "/openapi.json",
+        "/v1/capabilities",
+        "/v1/sandboxes",
+        "/v1/sandboxes/{id}",
+        "/v1/sandboxes/{id}/run",
+        "/v1/sandboxes/{id}/rollback",
+        "/v1/sandboxes/{id}/checkpoints",
+        "/v1/sandboxes/{id}/network",
+        "/v1/sandboxes/{id}/reload-secrets",
+        "/v1/sandboxes/{id}/pty-sessions",
+        "/v1/sandboxes/{id}/pty-sessions/{session_id}",
+        "/v1/checkpoints",
+        "/v1/checkpoints/{id}/fork",
+        "/v1/checkpoints/{id}",
+        "/v1/disks",
+        "/v1/disks/{id}",
+        "/v1/disks/{id}/snapshot",
+        "/v1/disks/{id}/clone",
+        "/v1/disks/{id}/rollback",
+        "/v1/workspaces/branches",
+        "/v1/workspaces/snapshot",
+        "/v1/workspaces/fork",
+        "/v1/workspaces/branches/{branch}",
+        "/v1/workspaces/diff",
+        "/v1/workspaces/sync-to",
+        "/v1/workspaces/sync-from",
+        "/v1/workspaces/merge-back",
+    ] {
+        assert!(
+            paths.contains_key(expected_path),
+            "missing OpenAPI path {expected_path}"
+        );
+    }
+
+    let _ = shutdown_tx.send(());
+    join.await.unwrap();
+}
+
+#[tokio::test]
+async fn error_envelopes_body_limit_network_reload_disk_and_workspace_http_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (addr, mgr, shutdown_tx, join) = spawn_gateway(make_test_config(&tmp), None).await;
+
+    // 1. Body limit > 4 MiB rejected with 413 + invalid_argument envelope.
+    let oversized = vec![b' '; MAX_HTTP_BODY_BYTES + 64];
+    let too_big = send_http(addr, "POST", "/v1/sandboxes", None, Some(&oversized)).await;
+    assert_eq!(too_big.status, 413);
+    assert_eq!(too_big.json()["error"]["code"], "invalid_argument");
+
+    // 2. Malformed JSON and invalid query params -> 400 invalid_argument.
+    let bad_json = send_http(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-1/run",
+        None,
+        Some(b"{not-json"),
+    )
+    .await;
+    assert_eq!(bad_json.status, 400);
+    assert_eq!(bad_json.json()["error"]["code"], "invalid_argument");
+
+    let bad_query = send_json(
+        addr,
+        "GET",
+        "/v1/sandboxes?include_stopped=maybe",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bad_query.status, 400);
+    assert_eq!(bad_query.json()["error"]["code"], "invalid_argument");
+
+    let bad_sig = send_json(
+        addr,
+        "DELETE",
+        "/v1/sandboxes/sb-1/pty-sessions/s-1?signal=abc",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(bad_sig.status, 400);
+    assert_eq!(bad_sig.json()["error"]["code"], "invalid_argument");
+
+    let empty_argv = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-1/run",
+        None,
+        Some(json!({ "argv": [] })),
+    )
+    .await;
+    assert_eq!(empty_argv.status, 400);
+    assert_eq!(empty_argv.json()["error"]["code"], "invalid_argument");
+
+    let missing_pty = send_json(
+        addr,
+        "DELETE",
+        "/v1/sandboxes/sb-1/pty-sessions/missing?signal=15",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(missing_pty.status, 404);
+    assert_eq!(missing_pty.json()["error"]["code"], "not_found");
+
+    // 3. Not found + method not allowed envelopes.
+    let missing_sb = send_json(addr, "GET", "/v1/sandboxes/sb-missing", None, None).await;
+    assert_eq!(missing_sb.status, 404);
+    assert_eq!(missing_sb.json()["error"]["code"], "not_found");
+
+    let unknown_route = send_json(addr, "GET", "/v1/does-not-exist", None, None).await;
+    assert_eq!(unknown_route.status, 404);
+    assert_eq!(unknown_route.json()["error"]["code"], "not_found");
+
+    let bad_method = send_json(addr, "PATCH", "/v1/healthz", None, None).await;
+    assert_eq!(bad_method.status, 405);
+    assert_eq!(bad_method.json()["error"]["code"], "invalid_argument");
+
+    // 4. Registered sandbox: FailedPrecondition on cold rollback + network update/disable + reload_secrets.
+    mgr.register_managed_sandbox("sb-http-reg".to_string(), String::new(), None, None)
+        .unwrap();
+
+    let cold_rb = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-http-reg/rollback",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(cold_rb.status, 412);
+    assert_eq!(cold_rb.json()["error"]["code"], "failed_precondition");
+
+    // Missing `network` key -> 400 invalid_argument.
+    let missing_net = send_json(
+        addr,
+        "PUT",
+        "/v1/sandboxes/sb-http-reg/network",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(missing_net.status, 400);
+    assert_eq!(missing_net.json()["error"]["code"], "invalid_argument");
+
+    // Enable network with secret placeholder, reload secrets, then disable via `{"network": null}`.
+    let secret_file = tmp.path().join("api-key.txt");
+    fs::write(&secret_file, "real-secret-v1\n").unwrap();
+
+    let net_on = send_json(
+        addr,
+        "PUT",
+        "/v1/sandboxes/sb-http-reg/network",
+        None,
+        Some(json!({
+            "network": {
+                "enabled": true,
+                "allowed_hosts": ["api.example.com"],
+                "secrets": [{
+                    "name": "API_KEY",
+                    "allowed_hosts": ["api.example.com"],
+                    "host_file_path": secret_file.to_str().unwrap()
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        net_on.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&net_on.body)
+    );
+    let net_on_json = net_on.json();
+    assert_eq!(net_on_json["network"]["enabled"], true);
+    assert_eq!(net_on_json["network"]["secret_names"], json!(["API_KEY"]));
+
+    fs::write(&secret_file, "real-secret-v2\n").unwrap();
+    let reload = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-http-reg/reload-secrets",
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reload.status, 200);
+    assert_eq!(reload.json()["reloaded_secret_names"], json!(["API_KEY"]));
+
+    let net_off = send_json(
+        addr,
+        "PUT",
+        "/v1/sandboxes/sb-http-reg/network",
+        None,
+        Some(json!({ "network": null })),
+    )
+    .await;
+    assert_eq!(net_off.status, 200);
+    assert!(net_off.json()["network"].is_null());
+
+    let del_sb = send_json(addr, "DELETE", "/v1/sandboxes/sb-http-reg", None, None).await;
+    assert_eq!(del_sb.status, 200);
+    assert_eq!(del_sb.json(), json!({"removed": true}));
+
+    // 5. Disk CRUD + snapshot + clone + rollback + duplicate error + delete.
+    let create_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks",
+        None,
+        Some(json!({
+            "id": "disk-http-1",
+            "size_bytes": 16 * 1024 * 1024,
+            "label": "http-test"
+        })),
+    )
+    .await;
+    assert_eq!(
+        create_disk.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&create_disk.body)
+    );
+    assert_eq!(create_disk.json()["disk"]["id"], "disk-http-1");
+
+    let dup_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks",
+        None,
+        Some(json!({
+            "id": "disk-http-1",
+            "size_bytes": 16 * 1024 * 1024
+        })),
+    )
+    .await;
+    assert!(matches!(dup_disk.status, 409 | 412));
+
+    let list_disks = send_json(addr, "GET", "/v1/disks", None, None).await;
+    assert_eq!(list_disks.status, 200);
+    assert_eq!(list_disks.json()["disks"].as_array().unwrap().len(), 1);
+
+    let snap_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks/disk-http-1/snapshot",
+        None,
+        Some(json!({ "snapshot_id": "snap-1" })),
+    )
+    .await;
+    assert_eq!(snap_disk.status, 201);
+    assert_eq!(snap_disk.json()["snapshot_id"], "snap-1");
+    assert_eq!(snap_disk.json()["disk"]["snapshots"], json!(["snap-1"]));
+
+    let clone_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks/disk-http-1/clone",
+        None,
+        Some(json!({ "source_snapshot_id": "snap-1", "new_disk_id": "disk-http-2" })),
+    )
+    .await;
+    assert_eq!(clone_disk.status, 201);
+    assert_eq!(clone_disk.json()["disk"]["id"], "disk-http-2");
+
+    let rb_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks/disk-http-1/rollback",
+        None,
+        Some(json!({ "snapshot_id": "snap-1" })),
+    )
+    .await;
+    assert_eq!(rb_disk.status, 200);
+
+    for d_id in ["disk-http-2", "disk-http-1"] {
+        let del = send_json(addr, "DELETE", &format!("/v1/disks/{d_id}"), None, None).await;
+        assert_eq!(del.status, 200);
+        assert_eq!(del.json(), json!({"deleted": true}));
+    }
+
+    // 6. Workspace CAS snapshot -> list -> fork (with '/') -> diff -> merge-back dry_run -> delete.
+    let host_ws = tmp.path().join("host-ws");
+    fs::create_dir_all(&host_ws).unwrap();
+    fs::write(host_ws.join("README.md"), "hello http gateway\n").unwrap();
+
+    let ws_snap = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/snapshot",
+        None,
+        Some(json!({
+            "host_path": host_ws.to_str().unwrap(),
+            "branch": "main",
+            "message": "initial"
+        })),
+    )
+    .await;
+    assert_eq!(
+        ws_snap.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&ws_snap.body)
+    );
+    assert_eq!(ws_snap.json()["branch"], "main");
+
+    let ws_fork = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/fork",
+        None,
+        Some(json!({
+            "source_branch": "main",
+            "new_branch": "feature/http-test"
+        })),
+    )
+    .await;
+    assert_eq!(ws_fork.status, 201);
+    assert_eq!(ws_fork.json()["branch"]["name"], "feature/http-test");
+
+    let ws_branches = send_json(addr, "GET", "/v1/workspaces/branches", None, None).await;
+    assert_eq!(ws_branches.status, 200);
+    assert_eq!(ws_branches.json()["branches"].as_array().unwrap().len(), 2);
+
+    let ws_diff = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/diff",
+        None,
+        Some(json!({
+            "base_ref": "main",
+            "target_ref": "feature/http-test",
+            "include_patch": true
+        })),
+    )
+    .await;
+    assert_eq!(ws_diff.status, 200);
+
+    let ws_merge = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/merge-back",
+        None,
+        Some(json!({
+            "base_ref": "main",
+            "target_ref": "feature/http-test",
+            "host_dir": host_ws.to_str().unwrap(),
+            "dry_run": true
+        })),
+    )
+    .await;
+    assert_eq!(ws_merge.status, 200);
+    assert_eq!(ws_merge.json()["dry_run"], true);
+
+    let ws_del = send_json(
+        addr,
+        "DELETE",
+        "/v1/workspaces/branches/feature/http-test",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ws_del.status, 200);
+    assert_eq!(ws_del.json(), json!({"deleted": true}));
+
+    let _ = shutdown_tx.send(());
+    join.await.unwrap();
+}
+
+fn binary_supports_pumice_apis(bin: &Path) -> bool {
+    let Ok(bytes) = fs::read(bin) else {
+        return false;
+    };
+    bytes.windows(8).any(|w| w == b"rollback") && bytes.windows(7).any(|w| w == b"console")
+}
+
+#[tokio::test]
+async fn kvm_e2e_http_gateway_full_lifecycle() {
+    if let Err(err) = check_kvm_available(Path::new("/dev/kvm")) {
+        eprintln!("skipping kvm_e2e_http_gateway: /dev/kvm unavailable ({err})");
+        return;
+    }
+    let assets_dir = resolve_assets_dir(None);
+    if let Err(err) = verify_assets(&assets_dir) {
+        eprintln!(
+            "skipping kvm_e2e_http_gateway: offline assets not ready at {} ({err})",
+            assets_dir.display()
+        );
+        return;
+    }
+    let Some(fc_bin): Option<PathBuf> = resolve_firecracker_bin(None) else {
+        eprintln!("skipping kvm_e2e_http_gateway: firecracker binary not found");
+        return;
+    };
+    if !binary_supports_pumice_apis(&fc_bin) {
+        eprintln!(
+            "skipping kvm_e2e_http_gateway: firecracker binary {} lacks /console + /vm/rollback",
+            fc_bin.display()
+        );
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state_dir = tmp.path().join("state");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--assets-dir",
+        assets_dir.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--firecracker-bin",
+        fc_bin.to_str().unwrap(),
+        "--spare-pool-size",
+        "1",
+        "--disable-prewarm",
+    ]);
+    let token = "kvm-e2e-http-token";
+    let (addr, _mgr, shutdown_tx, join) =
+        spawn_gateway(DaemonConfig::from_cli(cli), Some(token.to_string())).await;
+
+    // 1. Capabilities + Create sandbox
+    let caps = send_json(addr, "GET", "/v1/capabilities", Some(token), None).await;
+    assert_eq!(caps.status, 200);
+    assert_eq!(caps.json()["kvm_available"], true);
+    assert_eq!(caps.json()["assets_valid"], true);
+
+    let created = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        Some(token),
+        Some(json!({
+            "name": "http-kvm-cold",
+            "vcpu_count": 1,
+            "mem_size_mib": 256,
+            "boot_timeout_ms": 15000
+        })),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let sb_id = created.json()["sandbox"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(created.json()["sandbox"]["state"], "ready");
+
+    // 2. Get/list sandbox + Run command + check stdout_b64 / stderr / non-zero exit / timeout
+    let listed_sbs = send_json(addr, "GET", "/v1/sandboxes", Some(token), None).await;
+    assert_eq!(listed_sbs.status, 200);
+    assert!(
+        listed_sbs.json()["sandboxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == sb_id)
+    );
+    let got_sb = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(got_sb.status, 200);
+    assert_eq!(got_sb.json()["sandbox"]["id"], sb_id);
+
+    let run1 = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "echo http-kvm-ok"],
+            "cwd": "/",
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(run1.status, 200, "{}", String::from_utf8_lossy(&run1.body));
+    let run1_json = run1.json();
+    assert_eq!(run1_json["exit_code"], 0);
+    assert_eq!(run1_json["status"], "exited");
+    assert!(
+        run1_json["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("http-kvm-ok")
+    );
+    assert!(!run1_json["stdout_b64"].as_str().unwrap().is_empty());
+
+    let run_bin_err = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "printf '\\377\\000\\376'; echo err-out >&2; exit 7"],
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(run_bin_err.status, 200);
+    let rbe = run_bin_err.json();
+    assert_eq!(rbe["exit_code"], 7);
+    assert_eq!(rbe["stdout_b64"], "/wD+");
+    assert!(rbe["stderr"].as_str().unwrap().contains("err-out"));
+    assert!(!rbe["stderr_b64"].as_str().unwrap().is_empty());
+
+    let run_to = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "sleep 5"],
+            "timeout_ms": 200
+        })),
+    )
+    .await;
+    assert_eq!(run_to.status, 200);
+    let rto = run_to.json();
+    assert_eq!(rto["timed_out"], true);
+    assert_eq!(rto["status"], "timed_out");
+
+    // 3. Create checkpoint C0
+    let cp_resp = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/checkpoints"),
+        Some(token),
+        Some(json!({ "name": "http-kvm-c0" })),
+    )
+    .await;
+    assert_eq!(
+        cp_resp.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&cp_resp.body)
+    );
+    let cp_id = cp_resp.json()["checkpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let cps = send_json(
+        addr,
+        "GET",
+        &format!("/v1/checkpoints?sandbox_id={sb_id}"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(cps.status, 200);
+    assert_eq!(cps.json()["checkpoints"].as_array().unwrap().len(), 1);
+
+    // 4. Fork from C0, mutate tmpfs, rollback, verify mutation discarded
+    let forked = send_json(
+        addr,
+        "POST",
+        &format!("/v1/checkpoints/{cp_id}/fork"),
+        Some(token),
+        Some(json!({ "name": "http-kvm-fork" })),
+    )
+    .await;
+    assert_eq!(
+        forked.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&forked.body)
+    );
+    let fork_id = forked.json()["sandbox"]["id"].as_str().unwrap().to_string();
+
+    let mutate = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{fork_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "echo dirty > /tmp/http_dirty && cat /tmp/http_dirty"],
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(mutate.status, 200);
+    assert!(mutate.json()["stdout"].as_str().unwrap().contains("dirty"));
+
+    let rb = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{fork_id}/rollback"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(rb.status, 200, "{}", String::from_utf8_lossy(&rb.body));
+    assert!(rb.json()["epoch_id"].as_u64().unwrap() >= 1);
+
+    let check_clean = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{fork_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "test ! -e /tmp/http_dirty && echo clean"],
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(check_clean.status, 200);
+    assert!(
+        check_clean.json()["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("clean")
+    );
+
+    // 5. Update network + reload-secrets on live forked VM
+    let secret_file = tmp.path().join("live-secret.txt");
+    fs::write(&secret_file, "live-tok-1\n").unwrap();
+    let net_upd = send_json(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{fork_id}/network"),
+        Some(token),
+        Some(json!({
+            "network": {
+                "enabled": true,
+                "allowed_hosts": ["example.com"],
+                "secrets": [{
+                    "name": "LIVE_TOK",
+                    "allowed_hosts": ["example.com"],
+                    "host_file_path": secret_file.to_str().unwrap()
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        net_upd.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&net_upd.body)
+    );
+    assert_eq!(net_upd.json()["network"]["enabled"], true);
+
+    fs::write(&secret_file, "live-tok-2\n").unwrap();
+    let reload = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{fork_id}/reload-secrets"),
+        Some(token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(reload.status, 200);
+    assert_eq!(reload.json()["reloaded_secret_names"], json!(["LIVE_TOK"]));
+
+    // 6. PTY sessions listing
+    let ptys = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{fork_id}/pty-sessions"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(ptys.status, 200);
+    assert!(ptys.json()["sessions"].is_array());
+
+    // 7. Workspace snapshot -> sync-to -> run inside VM -> sync-from
+    let host_ws = tmp.path().join("kvm-ws");
+    fs::create_dir_all(&host_ws).unwrap();
+    fs::write(host_ws.join("input.txt"), "from-host\n").unwrap();
+
+    let snap_ws = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/snapshot",
+        Some(token),
+        Some(json!({
+            "host_path": host_ws.to_str().unwrap(),
+            "branch": "work",
+            "message": "init"
+        })),
+    )
+    .await;
+    assert_eq!(snap_ws.status, 201);
+
+    let sync_to = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/sync-to",
+        Some(token),
+        Some(json!({
+            "sandbox_id": fork_id,
+            "branch": "work",
+            "guest_path": "/tmp/ws"
+        })),
+    )
+    .await;
+    assert_eq!(
+        sync_to.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&sync_to.body)
+    );
+
+    let edit_in_vm = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{fork_id}/run"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "echo from-vm > /tmp/ws/output.txt"],
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(edit_in_vm.status, 200);
+    assert_eq!(edit_in_vm.json()["exit_code"], 0);
+
+    let sync_from = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/sync-from",
+        Some(token),
+        Some(json!({
+            "sandbox_id": fork_id,
+            "branch": "work",
+            "guest_path": "/tmp/ws",
+            "message": "vm update"
+        })),
+    )
+    .await;
+    assert_eq!(
+        sync_from.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&sync_from.body)
+    );
+    assert!(sync_from.json()["file_count"].as_u64().unwrap() >= 2);
+
+    // 8. Disk CRUD
+    let create_disk = send_json(
+        addr,
+        "POST",
+        "/v1/disks",
+        Some(token),
+        Some(json!({ "id": "kvm-http-disk", "size_bytes": 16 * 1024 * 1024 })),
+    )
+    .await;
+    assert_eq!(create_disk.status, 201);
+    let del_disk = send_json(addr, "DELETE", "/v1/disks/kvm-http-disk", Some(token), None).await;
+    assert_eq!(del_disk.status, 200);
+
+    // 9. Cleanup sandboxes and checkpoint
+    assert_eq!(
+        send_json(
+            addr,
+            "DELETE",
+            &format!("/v1/sandboxes/{fork_id}"),
+            Some(token),
+            None
+        )
+        .await
+        .status,
+        200
+    );
+    assert_eq!(
+        send_json(
+            addr,
+            "DELETE",
+            &format!("/v1/sandboxes/{sb_id}"),
+            Some(token),
+            None
+        )
+        .await
+        .status,
+        200
+    );
+    let del_cp = send_json(
+        addr,
+        "DELETE",
+        &format!("/v1/checkpoints/{cp_id}?force=true"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(del_cp.status, 200);
+    assert_eq!(del_cp.json()["removed"], true);
+
+    let _ = shutdown_tx.send(());
+    join.await.unwrap();
+}
+
+fn free_loopback_port() -> SocketAddr {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn pumiced_binary_wires_http_and_metrics_and_rejects_non_loopback() {
+    let bin = env!("CARGO_BIN_EXE_pumiced");
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+
+    // 1. Non-loopback --http-addr exits with failure before serving.
+    let bad = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--assets-dir",
+            assets.to_str().unwrap(),
+            "--http-addr",
+            "0.0.0.0:8080",
+            "--spare-pool-size",
+            "0",
+            "--disable-prewarm",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let bad_stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_stderr.contains("loopback"),
+        "expected loopback error in stderr, got: {bad_stderr}"
+    );
+
+    // 2. Start pumiced with both --http-addr (+ --http-auth-token) and --metrics-addr.
+    let http_addr = free_loopback_port();
+    let metrics_addr = free_loopback_port();
+    let token = "binary-e2e-secret-token";
+    let child = std::process::Command::new(bin)
+        .args([
+            "--socket",
+            sock.to_str().unwrap(),
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--assets-dir",
+            assets.to_str().unwrap(),
+            "--http-addr",
+            &http_addr.to_string(),
+            "--http-auth-token",
+            token,
+            "--metrics-addr",
+            &metrics_addr.to_string(),
+            "--spare-pool-size",
+            "0",
+            "--disable-prewarm",
+        ])
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Poll /v1/healthz until ready (up to 5s).
+    let mut ready = false;
+    for _ in 0..50 {
+        if TcpStream::connect(http_addr).await.is_ok()
+            && TcpStream::connect(metrics_addr).await.is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert!(
+        ready,
+        "pumiced HTTP and metrics listeners did not bind in time"
+    );
+
+    let health = send_json(http_addr, "GET", "/v1/healthz", None, None).await;
+    assert_eq!(health.status, 200);
+    assert_eq!(health.json(), json!({"status": "ok"}));
+
+    let unauth = send_json(http_addr, "GET", "/v1/capabilities", None, None).await;
+    assert_eq!(unauth.status, 401);
+
+    let caps = send_json(http_addr, "GET", "/v1/capabilities", Some(token), None).await;
+    assert_eq!(caps.status, 200);
+
+    let metrics_resp = send_http(metrics_addr, "GET", "/metrics", None, None).await;
+    assert_eq!(metrics_resp.status, 200);
+    assert!(
+        String::from_utf8_lossy(&metrics_resp.body).contains("pumice_sandboxes_active"),
+        "unexpected /metrics body"
+    );
+
+    // Graceful SIGTERM shutdown.
+    let pid = i32::try_from(child.id()).unwrap();
+    // SAFETY: sending SIGTERM to the child process we spawned above.
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    let exit_status = tokio::task::spawn_blocking(move || child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        exit_status.status.success(),
+        "pumiced exited with {:?}: {}",
+        exit_status.status,
+        String::from_utf8_lossy(&exit_status.stderr)
+    );
+    let stderr_str = String::from_utf8_lossy(&exit_status.stderr);
+    assert!(
+        !stderr_str.contains(token),
+        "auth token leaked into stderr logs!"
+    );
+}

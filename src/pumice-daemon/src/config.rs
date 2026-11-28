@@ -1,6 +1,7 @@
 //! CLI configuration, runtime path resolution, and single-instance `flock` locking for `pumiced`.
 
 use std::env;
+use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::net::SocketAddr;
@@ -30,7 +31,7 @@ pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_SPARE_POOL_SIZE: usize = 2;
 
 /// Command-line flags for the `pumiced` binary.
-#[derive(Debug, Clone, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "pumiced",
     version,
@@ -107,10 +108,50 @@ pub struct CliArgs {
     /// (disabled by default; e.g. `127.0.0.1:9090`).
     #[arg(long, env = "PUMICE_METRICS_ADDR")]
     pub metrics_addr: Option<SocketAddr>,
+
+    /// Optional loopback bind address for the HTTP/OpenAPI 3.1.0 gateway
+    /// (disabled by default; e.g. `127.0.0.1:8080`).
+    #[arg(long, env = "PUMICE_HTTP_ADDR")]
+    pub http_addr: Option<SocketAddr>,
+
+    /// Optional static bearer token required by the HTTP gateway (`Authorization: Bearer <token>`).
+    /// Never logged.
+    #[arg(long, env = "PUMICE_HTTP_AUTH_TOKEN")]
+    pub http_auth_token: Option<String>,
+}
+
+impl fmt::Debug for CliArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CliArgs")
+            .field("socket", &self.socket)
+            .field("assets_dir", &self.assets_dir)
+            .field("state_dir", &self.state_dir)
+            .field("firecracker_bin", &self.firecracker_bin)
+            .field("spare_pool_size", &self.spare_pool_size)
+            .field("default_vcpu_count", &self.default_vcpu_count)
+            .field("default_mem_size_mib", &self.default_mem_size_mib)
+            .field(
+                "default_command_timeout_ms",
+                &self.default_command_timeout_ms,
+            )
+            .field("warm_create", &self.warm_create)
+            .field("disable_prewarm", &self.disable_prewarm)
+            .field("kvm_path", &self.kvm_path)
+            .field("proxy_bind_addr", &self.proxy_bind_addr)
+            .field("proxy_advertise_host", &self.proxy_advertise_host)
+            .field("rootfs_fs", &self.rootfs_fs)
+            .field("metrics_addr", &self.metrics_addr)
+            .field("http_addr", &self.http_addr)
+            .field(
+                "http_auth_token",
+                &self.http_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
 }
 
 /// Resolved runtime configuration for `pumiced`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonConfig {
     pub socket_path: PathBuf,
     pub assets_dir: PathBuf,
@@ -127,6 +168,49 @@ pub struct DaemonConfig {
     pub proxy_advertise_host: Option<String>,
     pub rootfs_fs: RootfsFsMode,
     pub metrics_addr: Option<SocketAddr>,
+    pub http_addr: Option<SocketAddr>,
+    pub http_auth_token: Option<String>,
+}
+
+impl fmt::Debug for DaemonConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonConfig")
+            .field("socket_path", &self.socket_path)
+            .field("assets_dir", &self.assets_dir)
+            .field("state_dir", &self.state_dir)
+            .field("firecracker_bin", &self.firecracker_bin)
+            .field("spare_pool_size", &self.spare_pool_size)
+            .field("default_vcpu_count", &self.default_vcpu_count)
+            .field("default_mem_size_mib", &self.default_mem_size_mib)
+            .field(
+                "default_command_timeout_ms",
+                &self.default_command_timeout_ms,
+            )
+            .field("warm_create", &self.warm_create)
+            .field("disable_prewarm", &self.disable_prewarm)
+            .field("kvm_path", &self.kvm_path)
+            .field("proxy_bind_addr", &self.proxy_bind_addr)
+            .field("proxy_advertise_host", &self.proxy_advertise_host)
+            .field("rootfs_fs", &self.rootfs_fs)
+            .field("metrics_addr", &self.metrics_addr)
+            .field("http_addr", &self.http_addr)
+            .field(
+                "http_auth_token",
+                &self.http_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+/// Validate that an HTTP gateway bind address is loopback-bound (`127.0.0.1` or `::1`).
+///
+/// # Errors
+/// Returns an error if `addr` is not a loopback IP address.
+pub fn validate_http_addr(addr: SocketAddr) -> Result<()> {
+    if !addr.ip().is_loopback() {
+        bail!("--http-addr must be loopback-bound (127.0.0.1 or ::1), got {addr}");
+    }
+    Ok(())
 }
 
 impl DaemonConfig {
@@ -153,6 +237,8 @@ impl DaemonConfig {
             proxy_advertise_host: args.proxy_advertise_host,
             rootfs_fs: args.rootfs_fs,
             metrics_addr: args.metrics_addr,
+            http_addr: args.http_addr,
+            http_auth_token: args.http_auth_token,
         }
     }
 
@@ -532,6 +618,36 @@ mod tests {
         assert_eq!(
             metrics_args.metrics_addr,
             Some("127.0.0.1:9090".parse().unwrap())
+        );
+        assert!(default_args.http_addr.is_none());
+        assert!(default_args.http_auth_token.is_none());
+
+        let http_args = CliArgs::parse_from([
+            "pumiced",
+            "--http-addr",
+            "127.0.0.1:8080",
+            "--http-auth-token",
+            "super-secret-token",
+        ]);
+        assert_eq!(http_args.http_addr, Some("127.0.0.1:8080".parse().unwrap()));
+        assert!(!format!("{http_args:?}").contains("super-secret-token"));
+        let http_cfg = DaemonConfig::from_cli(http_args);
+        assert!(!format!("{http_cfg:?}").contains("super-secret-token"));
+    }
+
+    #[test]
+    fn validate_http_addr_accepts_loopback_and_rejects_non_loopback() {
+        validate_http_addr("127.0.0.1:8080".parse().unwrap()).unwrap();
+        validate_http_addr("[::1]:0".parse().unwrap()).unwrap();
+        let err = validate_http_addr("0.0.0.0:8080".parse().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("loopback"),
+            "unexpected err: {err}"
+        );
+        let err_v6 = validate_http_addr("[::]:8080".parse().unwrap()).unwrap_err();
+        assert!(
+            err_v6.to_string().contains("loopback"),
+            "unexpected err: {err_v6}"
         );
     }
 }
