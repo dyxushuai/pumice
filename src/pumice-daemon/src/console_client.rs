@@ -1157,4 +1157,125 @@ mod tests {
             .unwrap();
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn tunnel_delivers_early_error_response_when_proxy_closes_before_body_drains() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("ctrl.sock");
+        let console_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let (mut s, _) = proxy_listener.accept().await.unwrap();
+            let mut hdr = [0u8; 64];
+            let _ = s.read(&mut hdr).await.unwrap();
+            s.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nforbidden")
+                .await
+                .unwrap();
+            let _ = s.shutdown().await;
+            drop(s);
+            let _ = closed_tx.send(());
+        });
+
+        let accept_task = tokio::spawn(async move {
+            let (conn, _) = console_listener.accept().await.unwrap();
+            conn
+        });
+
+        let client = ConsoleClient::connect_with_retry(&sock_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        client.set_net_open_handler(Some(Arc::new(move || Some(proxy_addr))));
+        let mut guest_conn = accept_task.await.unwrap();
+        let mut rx_buf = Vec::new();
+
+        write_frame(
+            &mut guest_conn,
+            Frame::new(
+                MsgType::NetOpen,
+                FLAG_NONE,
+                0,
+                1,
+                NetOpen {
+                    conn_id: 1,
+                    dst_port: 3128,
+                    initial_credit: 64 * 1024,
+                }
+                .encode(),
+            )
+            .unwrap(),
+        )
+        .await;
+        let ack = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+        assert_eq!(ack.header.msg_type, MsgType::NetOpenAck);
+
+        // Send initial headers so mock proxy writes 403 and closes.
+        write_frame(
+            &mut guest_conn,
+            Frame::new(
+                MsgType::NetData,
+                FLAG_NONE,
+                0,
+                1,
+                NetData {
+                    conn_id: 1,
+                    credit_bytes: 0,
+                    data: b"POST http://forbidden.test/ HTTP/1.1\r\n\r\n".to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap(),
+        )
+        .await;
+        closed_rx.await.unwrap();
+
+        // Send extra body chunks AFTER proxy closed its socket; host must still deliver the 403.
+        for _ in 0..3 {
+            write_frame(
+                &mut guest_conn,
+                Frame::new(
+                    MsgType::NetData,
+                    FLAG_NONE,
+                    0,
+                    1,
+                    NetData {
+                        conn_id: 1,
+                        credit_bytes: 0,
+                        data: vec![b'X'; 16 * 1024],
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+        }
+
+        let mut resp = Vec::new();
+        loop {
+            let f = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+            match f.header.msg_type {
+                MsgType::NetData => {
+                    let nd = NetData::decode(&f.payload).unwrap();
+                    resp.extend_from_slice(&nd.data);
+                    if f.header.is_eof() {
+                        break;
+                    }
+                }
+                MsgType::NetClose => {
+                    let nc = NetClose::decode(&f.payload).unwrap();
+                    panic!("unexpected NetClose before EOF: {nc:?}");
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert_eq!(
+            String::from_utf8_lossy(&resp),
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 9\r\n\r\nforbidden"
+        );
+        server_task.await.unwrap();
+    }
 }

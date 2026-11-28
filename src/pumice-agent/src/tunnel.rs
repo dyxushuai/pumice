@@ -365,6 +365,7 @@ impl TunnelManager {
     pub fn handle_net_close(
         &mut self,
         epoll_fd: RawFd,
+        data: &PortChannel,
         current_epoch: u64,
         frame_epoch: u64,
         msg: NetClose,
@@ -385,6 +386,7 @@ impl TunnelManager {
             conn.peer_closed = true;
             conn.rx_eof = true;
             conn.tx_eof = true;
+            sync_conn_epoll(epoll_fd, conn, data);
             return;
         }
 
@@ -456,10 +458,14 @@ impl TunnelManager {
                 return;
             }
 
-            if !conn.tx_eof {
+            let mut read_blocked =
+                conn.tx_eof || conn.tx_credit == 0 || data.queued_tx_bytes() >= DATA_TX_HIGH_WATER;
+
+            if !read_blocked {
                 let mut buf = [0u8; MAX_NET_DATA_CHUNK];
                 for _ in 0..2 {
                     if conn.tx_credit == 0 || data.queued_tx_bytes() >= DATA_TX_HIGH_WATER {
+                        read_blocked = true;
                         break;
                     }
                     let max_read = usize::try_from(conn.tx_credit)
@@ -496,6 +502,7 @@ impl TunnelManager {
                         }
                     } else if n == 0 {
                         conn.tx_eof = true;
+                        read_blocked = true;
                         let credit_bytes = std::mem::take(&mut conn.rx_uncredited);
                         let payload = NetData {
                             conn_id,
@@ -517,7 +524,10 @@ impl TunnelManager {
                     } else {
                         let err = io::Error::last_os_error();
                         match err.raw_os_error() {
-                            Some(libc::EAGAIN) => break,
+                            Some(libc::EAGAIN) => {
+                                read_blocked = true;
+                                break;
+                            }
                             Some(libc::EINTR) => continue,
                             _ => {
                                 let epoch = conn.epoch_id;
@@ -534,14 +544,29 @@ impl TunnelManager {
                         }
                     }
                 }
-            } else if (events & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0
+            }
+
+            // Reap EPOLLERR/EPOLLHUP whenever no further reads can proceed (including when
+            // `tx_credit == 0` or `DATA_TX_HIGH_WATER` is reached) so epoll never spins.
+            if (events & ((libc::EPOLLERR | libc::EPOLLHUP) as u32)) != 0
                 && conn.rx_queue.is_empty()
+                && (conn.tx_eof || read_blocked)
             {
                 let epoch = conn.epoch_id;
                 let already_peer_closed = conn.peer_closed;
+                let reason = if (events & (libc::EPOLLERR as u32)) != 0 || !conn.tx_eof {
+                    NetCloseReason::Reset
+                } else {
+                    NetCloseReason::Normal
+                };
+                let msg = if reason == NetCloseReason::Reset {
+                    "guest socket closed or reset"
+                } else {
+                    ""
+                };
                 self.remove_conn(epoll_fd, conn_id);
                 if !already_peer_closed {
-                    send_net_close(data, epoch, conn_id, NetCloseReason::Normal, "");
+                    send_net_close(data, epoch, conn_id, reason, msg);
                 }
                 return;
             }

@@ -357,6 +357,9 @@ async fn dispatch_frame(
 
                 let (tx, rx) = mpsc::channel(TUNNEL_EVENT_QUEUE_CAP);
                 let mut tunnels = shared.tunnels.lock().expect("tunnels lock poisoned");
+                if shared.epoch_id.load(Ordering::Acquire) > frame_epoch {
+                    return;
+                }
                 if conn_id == 0 || tunnels.contains_key(&conn_id) {
                     drop(tunnels);
                     send_net_close_try(
@@ -531,7 +534,7 @@ async fn run_host_tunnel(
     let mut peer_credit: u32 = if guest_initial_credit == 0 {
         DEFAULT_NET_CREDIT
     } else {
-        guest_initial_credit.min(1024 * 1024)
+        guest_initial_credit.min(DEFAULT_NET_CREDIT.saturating_mul(2))
     };
     let mut host_uncredited: u32 = 0;
     let mut tcp_read_eof = false;
@@ -561,16 +564,13 @@ async fn run_host_tunnel(
                         peer_credit = peer_credit.saturating_add(credit_bytes);
                         if !guest_write_eof && !data.is_empty() {
                             let len_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
-                            if let Err(err) = tcp_write.write_all(&data).await {
-                                let _ = send_net_close_async(
-                                    &data_tx,
-                                    epoch_id,
-                                    conn_id,
-                                    NetCloseReason::Reset,
-                                    &err.to_string(),
-                                )
-                                .await;
-                                break;
+                            if tcp_write.write_all(&data).await.is_err() {
+                                // Peer (e.g. pumice-proxy) closed write side early after sending an
+                                // error response like 403 Forbidden; keep draining `tcp_read` so
+                                // the guest still receives the full response.
+                                guest_write_eof = true;
+                                let _ = tcp_write.shutdown().await;
+                                continue;
                             }
                             host_uncredited = host_uncredited.saturating_add(len_u32);
                             if !eof && host_uncredited >= CREDIT_REPLENISH_THRESHOLD {
@@ -747,7 +747,16 @@ fn send_net_close_try(
         )
         && let Ok(raw) = frame.encode()
     {
-        let _ = data_tx.try_send(raw);
+        match data_tx.try_send(raw) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(raw)) => {
+                let tx = data_tx.clone();
+                tokio::spawn(async move {
+                    let _ = tx.send(raw).await;
+                });
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {}
+        }
     }
 }
 

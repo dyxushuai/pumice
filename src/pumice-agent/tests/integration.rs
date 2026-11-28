@@ -1033,3 +1033,142 @@ fn proxy_tunnel_multiplexes_tcp_enforces_credit_and_fail_closed() {
     let c3_res = c3.read(&mut tmp);
     assert!(matches!(c3_res, Ok(0) | Err(_)));
 }
+
+#[test]
+fn proxy_tunnel_handles_rst_at_zero_credit_without_spinning_and_streams_upload() {
+    use std::os::fd::AsRawFd;
+
+    let (mut h, proxy_port) = TestHarness::spawn_with_proxy("tunnel-rst-upload");
+
+    // 1. Open c1 with tiny 16-byte tx credit, exhaust tx_credit to 0, then trigger TCP RST via
+    //    SO_LINGER=0 and assert agent sends NetClose(Reset) without spinning and stays responsive.
+    let c1 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    let f1 = h.try_recv_data(Duration::from_secs(2)).unwrap();
+    let open1 = NetOpen::decode(&f1.payload).unwrap();
+    h.send_data(
+        &Frame::new(
+            MsgType::NetOpenAck,
+            FLAG_NONE,
+            0,
+            u64::from(open1.conn_id),
+            NetOpenAck {
+                conn_id: open1.conn_id,
+                initial_credit: 16,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let mut c1 = c1;
+    c1.write_all(&[b'A'; 64]).unwrap();
+
+    let first_data = h.try_recv_data(Duration::from_secs(2)).unwrap();
+    assert_eq!(first_data.header.msg_type, MsgType::NetData);
+    let nd1 = NetData::decode(&first_data.payload).unwrap();
+    assert_eq!(nd1.data.len(), 16);
+
+    // Trigger immediate RST on c1 while agent's tx_credit == 0.
+    let linger = libc::linger {
+        l_onoff: 1,
+        l_linger: 0,
+    };
+    // SAFETY: valid TCP socket FD and initialized linger struct.
+    unsafe {
+        libc::setsockopt(
+            c1.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            (&raw const linger).cast::<libc::c_void>(),
+            libc::socklen_t::try_from(std::mem::size_of::<libc::linger>()).unwrap(),
+        );
+    }
+    drop(c1);
+
+    let close_frame = h
+        .try_recv_data(Duration::from_secs(2))
+        .expect("expected NetClose after RST at zero tx_credit");
+    assert_eq!(close_frame.header.msg_type, MsgType::NetClose);
+    let close_msg = NetClose::decode(&close_frame.payload).unwrap();
+    assert_eq!(close_msg.conn_id, open1.conn_id);
+    assert_eq!(close_msg.reason, NetCloseReason::Reset);
+
+    // Port 0 Ping must still respond promptly (zero busy-spin).
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            0,
+            99,
+            Ping { nonce: 777 }.encode(),
+        )
+        .unwrap(),
+    );
+    let pong = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(Pong::decode(&pong.payload).unwrap().nonce, 777);
+
+    // 2. Stream a >300 KiB upload from guest -> host with incremental credit replenishment.
+    let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    let f2 = h.try_recv_data(Duration::from_secs(2)).unwrap();
+    let open2 = NetOpen::decode(&f2.payload).unwrap();
+    h.send_data(
+        &Frame::new(
+            MsgType::NetOpenAck,
+            FLAG_NONE,
+            0,
+            u64::from(open2.conn_id),
+            NetOpenAck {
+                conn_id: open2.conn_id,
+                initial_credit: 64 * 1024,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+
+    let upload: Vec<u8> = (0usize..(320 * 1024))
+        .map(|i| u8::try_from((i * 7) % 251).unwrap())
+        .collect();
+    let upload_clone = upload.clone();
+    let writer = std::thread::spawn(move || {
+        c2.write_all(&upload_clone).unwrap();
+        c2.shutdown(std::net::Shutdown::Write).unwrap();
+    });
+
+    let mut received = Vec::new();
+    let mut uncredited = 0usize;
+    let mut saw_eof = false;
+    while !saw_eof {
+        let f = h
+            .try_recv_data(Duration::from_secs(2))
+            .expect("expected upload NetData");
+        assert_eq!(f.header.msg_type, MsgType::NetData);
+        let nd = NetData::decode(&f.payload).unwrap();
+        assert_eq!(nd.conn_id, open2.conn_id);
+        received.extend_from_slice(&nd.data);
+        uncredited += nd.data.len();
+        if f.header.is_eof() {
+            saw_eof = true;
+        } else if uncredited >= 32 * 1024 {
+            let grant = u32::try_from(uncredited).unwrap();
+            uncredited = 0;
+            h.send_data(
+                &Frame::new(
+                    MsgType::NetData,
+                    FLAG_NONE,
+                    0,
+                    u64::from(open2.conn_id),
+                    NetData {
+                        conn_id: open2.conn_id,
+                        credit_bytes: grant,
+                        data: Vec::new(),
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap(),
+            );
+        }
+    }
+    writer.join().unwrap();
+    assert_eq!(received, upload);
+}

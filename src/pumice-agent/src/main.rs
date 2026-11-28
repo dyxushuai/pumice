@@ -509,7 +509,7 @@ fn dispatch_data_frame(
         },
         MsgType::NetClose => match NetClose::decode(&frame.payload) {
             Ok(msg) => {
-                tunnel_mgr.handle_net_close(epoll_fd, current_epoch, epoch_id, msg);
+                tunnel_mgr.handle_net_close(epoll_fd, data, current_epoch, epoch_id, msg);
             }
             Err(e) => send_wire_error(
                 ctrl,
