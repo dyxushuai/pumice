@@ -2389,4 +2389,595 @@ mod tests {
         handle.shutdown().await;
         upstream_task.abort();
     }
+
+    async fn spawn_encoding_mock_https_upstream(
+        server_config: Arc<ServerConfig>,
+        real_secret: String,
+    ) -> MockHttpsUpstream {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind encoding mock HTTPS upstream");
+        let addr = listener.local_addr().expect("local addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let acceptor = TlsAcceptor::from(server_config);
+
+        let hits_bg = Arc::clone(&hits);
+        let reqs_bg = Arc::clone(&requests);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor_c = acceptor.clone();
+                let hits_c = Arc::clone(&hits_bg);
+                let reqs_c = Arc::clone(&reqs_bg);
+                let secret_c = real_secret.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor_c.accept(tcp).await else {
+                        return;
+                    };
+                    let sni = tls.get_ref().1.server_name().map(ToOwned::to_owned);
+                    let io = TokioIo::new(tls);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hits_r = Arc::clone(&hits_c);
+                        let reqs_r = Arc::clone(&reqs_c);
+                        let sni_r = sni.clone();
+                        let secret_r = secret_c.clone();
+                        async move {
+                            hits_r.fetch_add(1, Ordering::SeqCst);
+                            let method = req.method().to_string();
+                            let uri = req.uri().to_string();
+                            let mut headers = Vec::new();
+                            for (k, v) in req.headers() {
+                                headers.push((
+                                    k.as_str().to_owned(),
+                                    v.to_str().unwrap_or("<bin>").to_owned(),
+                                ));
+                            }
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("read body")
+                                .to_bytes();
+                            let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                            reqs_r.lock().await.push(RecordedHttpsRequest {
+                                sni: sni_r,
+                                method,
+                                uri: uri.clone(),
+                                headers,
+                                body: body_str,
+                            });
+
+                            let mut builder = Response::builder().status(StatusCode::OK);
+                            let resp_body = match uri.as_str() {
+                                "/gzip" => {
+                                    builder = builder.header("content-encoding", "gzip");
+                                    Bytes::from(format!("compressed-payload:{secret_r}"))
+                                }
+                                "/deflate" => {
+                                    builder = builder.header("content-encoding", "deflate");
+                                    Bytes::from(format!("compressed-payload:{secret_r}"))
+                                }
+                                "/br" => {
+                                    builder = builder.header("content-encoding", "br");
+                                    Bytes::from(format!("compressed-payload:{secret_r}"))
+                                }
+                                "/zstd" => {
+                                    builder = builder.header("content-encoding", "zstd");
+                                    Bytes::from(format!("compressed-payload:{secret_r}"))
+                                }
+                                "/multi-ce" => {
+                                    builder = builder
+                                        .header("content-encoding", "identity")
+                                        .header("content-encoding", "gzip, br");
+                                    Bytes::from(format!("compressed-payload:{secret_r}"))
+                                }
+                                "/ce-secret-leak" => {
+                                    builder = builder
+                                        .header("content-encoding", format!("gzip, {secret_r}"));
+                                    Bytes::from_static(b"compressed-secret-header")
+                                }
+                                "/identity" => {
+                                    builder = builder.header("content-encoding", "identity");
+                                    Bytes::from(format!("echo:{secret_r}"))
+                                }
+                                _ => Bytes::from(format!("plain:{secret_r}")),
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                builder.body(Full::new(resp_body)).expect("valid resp"),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        MockHttpsUpstream {
+            addr,
+            hits,
+            requests,
+            task,
+        }
+    }
+
+    #[tokio::test]
+    async fn plain_http_compressed_response_fails_closed_on_secret_request_and_allows_identity_and_non_secret()
+     {
+        let real_secret = "sk-plain-compressed-secret-987654".to_owned();
+        let placeholder = PlaceholderToken::try_new("pumice_secret_plain_ce_01").expect("ph");
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind plain http upstream");
+        let port = listener.local_addr().expect("addr").port();
+        let secret_bg = real_secret.clone();
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let sec = secret_bg.clone();
+                tokio::spawn(async move {
+                    let io = TokioIo::new(tcp);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let sec_r = sec.clone();
+                        let path = req.uri().path().to_owned();
+                        async move {
+                            let mut builder = Response::builder().status(StatusCode::OK);
+                            let body = match path.as_str() {
+                                "/gzip" => {
+                                    builder = builder.header("content-encoding", "gzip");
+                                    Bytes::from(format!("gzip-secret:{sec_r}"))
+                                }
+                                "/deflate" => {
+                                    builder = builder.header("content-encoding", "deflate");
+                                    Bytes::from(format!("deflate-secret:{sec_r}"))
+                                }
+                                "/br" => {
+                                    builder = builder.header("content-encoding", "br");
+                                    Bytes::from(format!("br-secret:{sec_r}"))
+                                }
+                                "/zstd" => {
+                                    builder = builder.header("content-encoding", "zstd");
+                                    Bytes::from(format!("zstd-secret:{sec_r}"))
+                                }
+                                "/multi-ce" => {
+                                    builder = builder
+                                        .header("content-encoding", "identity")
+                                        .header("content-encoding", "gzip");
+                                    Bytes::from(format!("multi-secret:{sec_r}"))
+                                }
+                                "/ce-secret-leak" => {
+                                    builder = builder
+                                        .header("content-encoding", format!("gzip, {sec_r}"));
+                                    Bytes::from_static(b"header-secret")
+                                }
+                                "/identity" => {
+                                    builder = builder.header("content-encoding", "identity");
+                                    Bytes::from(format!("echo:{sec_r}"))
+                                }
+                                _ => {
+                                    builder = builder.header("content-encoding", "gzip");
+                                    Bytes::from_static(b"cdn-gzip-ok")
+                                }
+                            };
+                            Ok::<_, std::convert::Infallible>(
+                                builder.body(Full::new(body)).expect("resp"),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.add_binding(
+            SecretBinding::try_new(
+                "OPENAI_API_KEY",
+                placeholder.clone(),
+                SecretValue::try_new("OPENAI_API_KEY", &real_secret).expect("secret"),
+                vec!["api.openai.com".parse().expect("host")],
+                InjectionTargets::headers_only(),
+            )
+            .expect("binding"),
+        );
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let audit = Arc::new(MemoryAuditSink::with_capacity(32));
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-plain-ce").expect("id"),
+            SandboxProfile::new(
+                policy_builder.build(),
+                vault_builder.build().expect("vault"),
+            ),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        // All compressed Content-Encodings on injected secret requests must fail closed with 502.
+        for path in [
+            "/gzip",
+            "/deflate",
+            "/br",
+            "/zstd",
+            "/multi-ce",
+            "/ce-secret-leak",
+        ] {
+            let req = format!(
+                "GET http://api.openai.com:{port}{path} HTTP/1.1\r\nHost: \
+                 api.openai.com:{port}\r\nAuthorization: Bearer {placeholder}\r\nConnection: \
+                 close\r\n\r\n"
+            );
+            let resp = send_raw_http_tcp(handle.local_addr(), &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+                "{path}: {resp}"
+            );
+            assert!(
+                !resp.contains(&real_secret),
+                "real secret leaked on {path}: {resp}"
+            );
+        }
+
+        // Request to secret-bound host WITHOUT placeholder must still fail closed with 502.
+        let host_only_req = format!(
+            "GET http://api.openai.com:{port}/gzip HTTP/1.1\r\nHost: \
+             api.openai.com:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let host_only_resp = send_raw_http_tcp(handle.local_addr(), &host_only_req).await;
+        assert!(
+            host_only_resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "{host_only_resp}"
+        );
+        assert!(!host_only_resp.contains(&real_secret));
+
+        // Explicit Content-Encoding: identity on secret-bound request succeeds and scrubs.
+        let id_req = format!(
+            "GET http://api.openai.com:{port}/identity HTTP/1.1\r\nHost: \
+             api.openai.com:{port}\r\nAuthorization: Bearer {placeholder}\r\nConnection: \
+             close\r\n\r\n"
+        );
+        let id_resp = send_raw_http_tcp(handle.local_addr(), &id_req).await;
+        assert!(id_resp.starts_with("HTTP/1.1 200 OK"), "{id_resp}");
+        assert!(!id_resp.contains(&real_secret), "{id_resp}");
+        assert!(id_resp.contains(placeholder.as_str()), "{id_resp}");
+
+        // Non-secret allowlisted host returning Content-Encoding: gzip passes through cleanly.
+        let cdn_req = format!(
+            "GET http://cdn.example.com:{port}/archive.tgz HTTP/1.1\r\nHost: \
+             cdn.example.com:{port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        );
+        let cdn_resp = send_raw_http_tcp(handle.local_addr(), &cdn_req).await;
+        assert!(cdn_resp.starts_with("HTTP/1.1 200 OK"), "{cdn_resp}");
+        assert!(cdn_resp.contains("cdn-gzip-ok"), "{cdn_resp}");
+
+        let metrics = handle.metrics();
+        assert_eq!(metrics.upstream_errors, 7);
+        assert_eq!(metrics.http_allowed, 2);
+
+        let events = audit.snapshot();
+        let upstream_err_reasons: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.decision {
+                AuditDecision::UpstreamError { reason } => Some(reason.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upstream_err_reasons.len(), 7);
+        for reason in upstream_err_reasons {
+            assert!(reason.contains("Content-Encoding"), "reason: {reason}");
+            assert!(
+                !reason.contains(&real_secret),
+                "audit reason leaked secret: {reason}"
+            );
+        }
+
+        handle.shutdown().await;
+        upstream_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mode1_compressed_response_fails_closed_on_secret_request_and_allows_identity_and_non_secret()
+     {
+        let pki = TestPki::new("Mode1 Compressed Fail-Closed CA");
+        let real_secret = "sk-mode1-compressed-secret-123456".to_owned();
+        let placeholder = PlaceholderToken::try_new("pumice_secret_mode1_ce_01").expect("ph");
+
+        let upstream = spawn_encoding_mock_https_upstream(
+            pki.server_config_for_hosts(&["api.openai.com", "cdn.example.com"]),
+            real_secret.clone(),
+        )
+        .await;
+        let port = upstream.port();
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.add_binding(
+            SecretBinding::try_new(
+                "OPENAI_API_KEY",
+                placeholder.clone(),
+                SecretValue::try_new("OPENAI_API_KEY", &real_secret).expect("secret"),
+                vec!["api.openai.com".parse().expect("host")],
+                InjectionTargets::headers_only(),
+            )
+            .expect("binding"),
+        );
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::MatchedHosts {
+                rules: vec![
+                    UpstreamTlsRule::with_port("api.openai.com".parse().expect("host"), port)
+                        .expect("port"),
+                    UpstreamTlsRule::with_port("cdn.example.com".parse().expect("host"), port)
+                        .expect("port"),
+                ],
+            },
+            MitmPolicy::Disabled,
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let audit = Arc::new(MemoryAuditSink::with_capacity(32));
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode1-ce").expect("id"),
+            SandboxProfile::with_tls(
+                policy_builder.build(),
+                vault_builder.build().expect("vault"),
+                tls_policy,
+            ),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>)
+            .upstream_tls(pki.upstream_tls_custom_only());
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        for path in ["/gzip", "/deflate", "/br", "/zstd", "/multi-ce"] {
+            let req = format!(
+                "GET http://api.openai.com{path} HTTP/1.1\r\nHost: \
+                 api.openai.com\r\nAuthorization: Bearer {placeholder}\r\nConnection: close\r\n\r\n"
+            );
+            let resp = send_raw_http_tcp(handle.local_addr(), &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+                "{path}: {resp}"
+            );
+            assert!(!resp.contains(&real_secret), "{path}: {resp}");
+        }
+
+        // Secret-bound host without placeholder still fails closed on gzip.
+        let host_only = "GET http://api.openai.com/gzip HTTP/1.1\r\nHost: \
+                         api.openai.com\r\nConnection: close\r\n\r\n";
+        let host_only_resp = send_raw_http_tcp(handle.local_addr(), host_only).await;
+        assert!(
+            host_only_resp.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "{host_only_resp}"
+        );
+
+        // Content-Encoding: identity succeeds and scrubs.
+        let id_req = format!(
+            "GET http://api.openai.com/identity HTTP/1.1\r\nHost: \
+             api.openai.com\r\nAuthorization: Bearer {placeholder}\r\nConnection: close\r\n\r\n"
+        );
+        let id_resp = send_raw_http_tcp(handle.local_addr(), &id_req).await;
+        assert!(id_resp.starts_with("HTTP/1.1 200 OK"), "{id_resp}");
+        assert!(!id_resp.contains(&real_secret), "{id_resp}");
+        assert!(id_resp.contains(placeholder.as_str()), "{id_resp}");
+
+        // Non-secret allowlisted host returning gzip passes through cleanly.
+        let cdn_req = "GET http://cdn.example.com/gzip HTTP/1.1\r\nHost: \
+                       cdn.example.com\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n";
+        let cdn_resp = send_raw_http_tcp(handle.local_addr(), cdn_req).await;
+        assert!(cdn_resp.starts_with("HTTP/1.1 200 OK"), "{cdn_resp}");
+        assert!(cdn_resp.contains("compressed-payload:"), "{cdn_resp}");
+
+        let metrics = handle.metrics();
+        assert_eq!(metrics.upstream_errors, 6);
+        assert_eq!(metrics.http_allowed, 2);
+        assert_eq!(metrics.tls_upgrades, 2);
+
+        let events = audit.snapshot();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.decision, AuditDecision::UpstreamError { .. }))
+                .count(),
+            6
+        );
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mode2_mitm_compressed_response_fails_closed_on_secret_request_and_allows_identity_and_non_secret()
+     {
+        let pki = TestPki::new("Mode2 MITM Compressed Fail-Closed CA");
+        let real_secret = "sk-mode2-compressed-secret-654321".to_owned();
+        let placeholder = PlaceholderToken::try_new("pumice_secret_mode2_ce_01").expect("ph");
+
+        let upstream = spawn_encoding_mock_https_upstream(
+            pki.server_config_for_hosts(&["api.openai.com", "cdn.example.com"]),
+            real_secret.clone(),
+        )
+        .await;
+        let port = upstream.port();
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.add_binding(
+            SecretBinding::try_new(
+                "OPENAI_API_KEY",
+                placeholder.clone(),
+                SecretValue::try_new("OPENAI_API_KEY", &real_secret).expect("secret"),
+                vec!["api.openai.com".parse().expect("host")],
+                InjectionTargets::headers_only(),
+            )
+            .expect("binding"),
+        );
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![
+                    AllowRule::with_ports(
+                        "api.openai.com".parse().expect("host"),
+                        PortFilter::exact(port).expect("port"),
+                    ),
+                    AllowRule::with_ports(
+                        "cdn.example.com".parse().expect("host"),
+                        PortFilter::exact(port).expect("port"),
+                    ),
+                ],
+            },
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let audit = Arc::new(MemoryAuditSink::with_capacity(32));
+        let mitm_ca = EphemeralMitmCa::generate_default().expect("mitm ca");
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode2-ce").expect("id"),
+            SandboxProfile::with_tls(
+                policy_builder.build(),
+                vault_builder.build().expect("vault"),
+                tls_policy,
+            ),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>)
+            .upstream_tls(pki.upstream_tls_custom_only())
+            .mitm_ca(mitm_ca);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        let mitm_der = handle
+            .tls_inspector()
+            .mitm_root_cert_der()
+            .expect("mitm root")
+            .to_vec();
+        let connector = client_tls_connector_for_der(&mitm_der);
+
+        // Keep-alive MITM tunnel: Request 1 gets compressed gzip (502), Request 2 gets zstd (502),
+        // Request 3 gets identity (200 scrubbed).
+        let (hdr1, tcp1) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "{hdr1}");
+        let mut tls1 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp1)
+            .await
+            .expect("tls1");
+        let reqs = format!(
+            "GET /gzip HTTP/1.1\r\nHost: api.openai.com:{port}\r\nAuthorization: Bearer \
+             {placeholder}\r\n\r\n\
+             GET /zstd HTTP/1.1\r\nHost: api.openai.com:{port}\r\n\r\n\
+             GET /identity HTTP/1.1\r\nHost: api.openai.com:{port}\r\nAuthorization: Bearer \
+             {placeholder}\r\nConnection: close\r\n\r\n"
+        );
+        tls1.write_all(reqs.as_bytes()).await.expect("write reqs");
+        tls1.flush().await.expect("flush reqs");
+        let mut resp_bytes = Vec::new();
+        tls1.read_to_end(&mut resp_bytes).await.expect("read resps");
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert_eq!(
+            resp_str.matches("HTTP/1.1 502 Bad Gateway").count(),
+            2,
+            "expected two 502 responses in keep-alive MITM stream: {resp_str}"
+        );
+        assert!(resp_str.contains("HTTP/1.1 200 OK"), "{resp_str}");
+        assert!(!resp_str.contains(&real_secret), "{resp_str}");
+        assert!(resp_str.contains(placeholder.as_str()), "{resp_str}");
+
+        // Non-secret MITM host with Content-Encoding: br passes through with 200 OK.
+        let (hdr2, tcp2) =
+            open_connect_tunnel(handle.local_addr(), &format!("cdn.example.com:{port}")).await;
+        assert!(hdr2.starts_with("HTTP/1.1 200 OK"), "{hdr2}");
+        let mut tls2 = connector
+            .connect(ServerName::try_from("cdn.example.com").expect("sni"), tcp2)
+            .await
+            .expect("tls2");
+        let cdn_req = format!(
+            "GET /br HTTP/1.1\r\nHost: cdn.example.com:{port}\r\nAccept-Encoding: \
+             br\r\nConnection: close\r\n\r\n"
+        );
+        tls2.write_all(cdn_req.as_bytes()).await.expect("write cdn");
+        tls2.flush().await.expect("flush cdn");
+        let mut cdn_resp = Vec::new();
+        tls2.read_to_end(&mut cdn_resp).await.expect("read cdn");
+        let cdn_str = String::from_utf8_lossy(&cdn_resp);
+        assert!(cdn_str.starts_with("HTTP/1.1 200 OK"), "{cdn_str}");
+        assert!(cdn_str.contains("compressed-payload:"), "{cdn_str}");
+
+        let metrics = handle.metrics();
+        assert_eq!(metrics.upstream_errors, 2);
+        assert_eq!(metrics.mitm_requests, 2);
+        assert_eq!(metrics.http_allowed, 2);
+
+        let events = audit.snapshot();
+        let err_events: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e.decision, AuditDecision::UpstreamError { .. }))
+            .collect();
+        assert_eq!(err_events.len(), 2);
+
+        handle.shutdown().await;
+    }
 }

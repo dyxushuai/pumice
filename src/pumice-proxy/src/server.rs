@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http::header::{
-    ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+    ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName,
+    HeaderValue,
 };
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
@@ -1233,9 +1234,9 @@ async fn execute_upstream_http_exchange(
 
     // Prevent compressed upstream responses (gzip/br/zstd) from bypassing Aho-Corasick
     // response secret scrubbing on secret-scrubbing hosts or injected requests.
-    if !injection_report.injected_secret_names.is_empty()
-        || profile.vault().has_secrets_for_host(&host)
-    {
+    let force_identity_encoding = !injection_report.injected_secret_names.is_empty()
+        || profile.vault().has_secrets_for_host(&host);
+    if force_identity_encoding {
         headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
 
@@ -1299,6 +1300,35 @@ async fn execute_upstream_http_exchange(
 
     let (status, mut resp_headers, mut resp_body) = upstream_resp;
     strip_hop_by_hop_headers(&mut resp_headers);
+
+    // Fail closed if upstream ignores `Accept-Encoding: identity` on a secret-bound request and
+    // returns a compressed `Content-Encoding` (`gzip`, `deflate`, `br`, `zstd`, etc.) that would
+    // bypass Aho-Corasick response secret scrubbing.
+    if force_identity_encoding
+        && let Some(compressed_encoding) = compressed_content_encoding(&resp_headers)
+    {
+        let reason = format!(
+            "upstream ignored Accept-Encoding: identity and returned compressed Content-Encoding \
+             `{compressed_encoding}` on secret-bound request"
+        );
+        let scrubbed_reason = profile.vault().scrub_text(&injection_report, &reason);
+        state
+            .metrics
+            .upstream_errors
+            .fetch_add(1, Ordering::Relaxed);
+        state.record_audit(
+            &method,
+            &host,
+            port,
+            AuditDecision::UpstreamError {
+                reason: scrubbed_reason,
+            },
+        );
+        return text_response(
+            StatusCode::BAD_GATEWAY,
+            "upstream returned compressed response on secret-bound request",
+        );
+    }
 
     // Defense-in-depth: scrub any echoed real secret bytes (including derived Basic base64
     // encodings sent on this request) back to opaque placeholders.
@@ -1968,6 +1998,29 @@ fn strip_hop_by_hop_headers(headers: &mut HeaderMap) {
     }
 }
 
+fn compressed_content_encoding(headers: &HeaderMap) -> Option<String> {
+    let mut encodings = Vec::new();
+    for value in headers.get_all(CONTENT_ENCODING) {
+        let Ok(raw) = value.to_str() else {
+            return Some("<non-ascii>".to_owned());
+        };
+        for token in raw.split(',') {
+            let trimmed = token.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !trimmed.eq_ignore_ascii_case("identity") {
+                encodings.push(trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+    if encodings.is_empty() {
+        None
+    } else {
+        Some(encodings.join(", "))
+    }
+}
+
 fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
@@ -1975,4 +2028,48 @@ fn text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>
         .header(CONTENT_LENGTH, body.len().to_string())
         .body(Full::new(Bytes::from_static(body.as_bytes())))
         .expect("valid static error response")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_content_encoding_detects_codings_and_allows_identity() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(compressed_content_encoding(&headers), None);
+
+        headers.insert(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        assert_eq!(compressed_content_encoding(&headers), None);
+
+        headers.append(CONTENT_ENCODING, HeaderValue::from_static("Identity, "));
+        assert_eq!(compressed_content_encoding(&headers), None);
+
+        for coding in ["gzip", "DEFLATE", "br", "zstd", "x-gzip"] {
+            let mut h = HeaderMap::new();
+            h.insert(CONTENT_ENCODING, HeaderValue::from_static(coding));
+            assert_eq!(
+                compressed_content_encoding(&h),
+                Some(coding.to_ascii_lowercase())
+            );
+        }
+
+        let mut stacked = HeaderMap::new();
+        stacked.append(CONTENT_ENCODING, HeaderValue::from_static("identity"));
+        stacked.append(CONTENT_ENCODING, HeaderValue::from_static("gzip, br"));
+        assert_eq!(
+            compressed_content_encoding(&stacked),
+            Some("gzip, br".to_owned())
+        );
+
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            CONTENT_ENCODING,
+            HeaderValue::from_bytes(b"gzip\x80").expect("header bytes"),
+        );
+        assert_eq!(
+            compressed_content_encoding(&non_ascii),
+            Some("<non-ascii>".to_owned())
+        );
+    }
 }
