@@ -974,6 +974,7 @@ impl SandboxManager {
                         env: HashMap::new(),
                         cwd: String::new(),
                         timeout_ms: 30_000,
+                        pty: None,
                     })
                     .await
                 {

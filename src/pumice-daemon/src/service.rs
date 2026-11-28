@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
-    CapabilityFlags, CloneDiskRequest, CloneDiskResponse, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader,
-    CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
-    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest,
-    CreateCheckpointResponse, CreateDiskRequest, CreateDiskResponse, CreateSandboxRequest,
-    CreateSandboxResponse, DeleteDiskRequest, DeleteDiskResponse, DeleteWorkspaceBranchRequest,
+    CapabilityFlags, CloneDiskRequest, CloneDiskResponse, CopyFormat as ProtoCopyFormat,
+    CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
+    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse,
+    CreateDiskRequest, CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse,
+    DeleteDiskRequest, DeleteDiskResponse, DeleteWorkspaceBranchRequest,
     DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
     ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
@@ -86,7 +86,7 @@ impl SandboxService for SandboxServiceImpl {
                 file_copy: true,
                 mcp_server: false,
                 user_space_network: true,
-                interactive_pty: false,
+                interactive_pty: true,
                 workspace_cow: true,
             }),
         }))
@@ -110,6 +110,7 @@ impl SandboxService for SandboxServiceImpl {
                 boot_timeout_ms: req.boot_timeout_ms,
                 network: req.network,
                 workspace: req.workspace,
+                disk: req.disk,
             })
             .await
             .map_err(map_sandbox_error)?;
@@ -174,11 +175,6 @@ impl SandboxService for SandboxServiceImpl {
         if req.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id must not be empty"));
         }
-        if req.pty.as_ref().is_some_and(|p| p.enabled) {
-            return Err(Status::unimplemented(
-                "interactive PTY sessions are reserved for MVP 2",
-            ));
-        }
 
         let rx = self
             .manager
@@ -188,6 +184,7 @@ impl SandboxService for SandboxServiceImpl {
                 env: req.env,
                 cwd: req.cwd,
                 timeout_ms: req.timeout_ms,
+                pty: req.pty,
             })
             .await
             .map_err(map_sandbox_error)?;
@@ -423,6 +420,7 @@ impl SandboxService for SandboxServiceImpl {
                 prewarm_hot_pages: req.prewarm_hot_pages,
                 network: req.network,
                 workspace: req.workspace,
+                disk: req.disk,
             })
             .await
             .map_err(map_sandbox_error)?;
@@ -528,7 +526,13 @@ impl SandboxService for SandboxServiceImpl {
         }
         let resp = self
             .manager
-            .sync_workspace_to_sandbox(&req.sandbox_id, &req.branch, &req.guest_path, req.full_sync, None)
+            .sync_workspace_to_sandbox(
+                &req.sandbox_id,
+                &req.branch,
+                &req.guest_path,
+                req.full_sync,
+                None,
+            )
             .await
             .map_err(map_sandbox_error)?;
         Ok(Response::new(resp))
@@ -571,62 +575,150 @@ impl SandboxService for SandboxServiceImpl {
 
     async fn run_interactive(
         &self,
-        _request: Request<Streaming<RunInteractiveRequest>>,
+        request: Request<Streaming<RunInteractiveRequest>>,
     ) -> Result<Response<Self::RunInteractiveStream>, Status> {
-        Err(Status::unimplemented("RunInteractive is not wired yet"))
+        let mut inbound = request.into_inner();
+        let first = inbound
+            .next()
+            .await
+            .ok_or_else(|| {
+                Status::invalid_argument("RunInteractive stream ended before `start` frame")
+            })?
+            .map_err(|e| Status::aborted(format!("RunInteractive stream error: {e}")))?;
+        let start = match first.input {
+            Some(pumice_proto::v1::run_interactive_request::Input::Start(req)) => req,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "first RunInteractive frame must be `start`",
+                ));
+            }
+        };
+        if start.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+
+        let rx = self
+            .manager
+            .run_interactive(
+                RunCommandParams {
+                    sandbox_id: start.sandbox_id,
+                    argv: start.argv,
+                    env: start.env,
+                    cwd: start.cwd,
+                    timeout_ms: start.timeout_ms,
+                    pty: start.pty,
+                },
+                inbound,
+            )
+            .await
+            .map_err(map_sandbox_error)?;
+
+        Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
 
     async fn create_disk(
         &self,
-        _request: Request<CreateDiskRequest>,
+        request: Request<CreateDiskRequest>,
     ) -> Result<Response<CreateDiskResponse>, Status> {
-        Err(Status::unimplemented("CreateDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .create_disk(&req.id, req.size_bytes, req.label)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn get_disk(
         &self,
-        _request: Request<GetDiskRequest>,
+        request: Request<GetDiskRequest>,
     ) -> Result<Response<GetDiskResponse>, Status> {
-        Err(Status::unimplemented("GetDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .get_disk(&req.disk_id)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn list_disks(
         &self,
         _request: Request<ListDisksRequest>,
     ) -> Result<Response<ListDisksResponse>, Status> {
-        Err(Status::unimplemented("ListDisks is not wired yet"))
+        let resp = self
+            .manager
+            .disks()
+            .list_disks()
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn delete_disk(
         &self,
-        _request: Request<DeleteDiskRequest>,
+        request: Request<DeleteDiskRequest>,
     ) -> Result<Response<DeleteDiskResponse>, Status> {
-        Err(Status::unimplemented("DeleteDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .delete_disk(&req.disk_id)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn snapshot_disk(
         &self,
-        _request: Request<SnapshotDiskRequest>,
+        request: Request<SnapshotDiskRequest>,
     ) -> Result<Response<SnapshotDiskResponse>, Status> {
-        Err(Status::unimplemented("SnapshotDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .snapshot_disk(&req.disk_id, &req.snapshot_id)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn clone_disk(
         &self,
-        _request: Request<CloneDiskRequest>,
+        request: Request<CloneDiskRequest>,
     ) -> Result<Response<CloneDiskResponse>, Status> {
-        Err(Status::unimplemented("CloneDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .clone_disk(
+                &req.source_disk_id,
+                &req.source_snapshot_id,
+                &req.new_disk_id,
+            )
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 
     async fn rollback_disk(
         &self,
-        _request: Request<RollbackDiskRequest>,
+        request: Request<RollbackDiskRequest>,
     ) -> Result<Response<RollbackDiskResponse>, Status> {
-        Err(Status::unimplemented("RollbackDisk is not wired yet"))
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .rollback_disk(&req.disk_id, &req.snapshot_id)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
 }
 
-fn map_sandbox_error(err: SandboxError) -> Status {
+pub(crate) fn map_sandbox_error(err: SandboxError) -> Status {
     match err {
         SandboxError::NotFound(m) => Status::not_found(m),
         SandboxError::FailedPrecondition(m) => Status::failed_precondition(m),
@@ -643,16 +735,16 @@ fn map_sandbox_error(err: SandboxError) -> Status {
             )),
             CheckpointError::HasChildren { id, child_count } => {
                 Status::failed_precondition(format!(
-                    "checkpoint '{id}' has {child_count} child checkpoint(s) \
-                     (remove children first or pass recursive=true)"
+                    "checkpoint '{id}' has {child_count} child checkpoint(s) (remove children \
+                     first or pass recursive=true)"
                 ))
             }
             CheckpointError::SubtreeInUse {
                 id,
                 descendant_ref_count,
             } => Status::failed_precondition(format!(
-                "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) \
-                 referencing descendant checkpoint(s)"
+                "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) referencing \
+                 descendant checkpoint(s)"
             )),
             CheckpointError::ActiveBaseline(id) => Status::failed_precondition(format!(
                 "checkpoint '{id}' is the active warm baseline C0 (pass force=true to remove)"

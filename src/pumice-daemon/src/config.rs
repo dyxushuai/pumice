@@ -167,6 +167,12 @@ impl DaemonConfig {
     pub fn workspaces_dir(&self) -> PathBuf {
         self.state_dir.join("workspaces")
     }
+
+    /// Directory under `state_dir` holding persistent CoW workspace disks (`pumice-disk`).
+    #[must_use]
+    pub fn disks_dir(&self) -> PathBuf {
+        self.state_dir.join("disks")
+    }
 }
 
 /// Resolve the default UDS socket path:

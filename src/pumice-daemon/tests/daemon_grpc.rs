@@ -153,7 +153,7 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
     assert!(flags.file_copy);
     assert!(flags.user_space_network);
     assert!(flags.workspace_cow);
-    assert!(!flags.interactive_pty);
+    assert!(flags.interactive_pty);
 
     // 4. Verify gRPC reflection v1 advertises `pumice.v1.SandboxService`.
     let mut refl = ServerReflectionClient::new(channel);
@@ -220,7 +220,23 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
         })
         .await
         .unwrap_err();
-    assert_eq!(pty_err.code(), Code::Unimplemented);
+    assert_eq!(pty_err.code(), Code::NotFound);
+
+    let bad_pty_err = client
+        .run_command(RunCommandRequest {
+            sandbox_id: "sb-1".into(),
+            argv: vec!["sh".into()],
+            pty: Some(PtyConfig {
+                enabled: true,
+                rows: 24,
+                cols: u32::from(u16::MAX) + 1,
+                term: "xterm".into(),
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(bad_pty_err.code(), Code::InvalidArgument);
 
     // 6. Graceful shutdown removes socket + PID file.
     let _ = shutdown_tx.send(());
@@ -266,6 +282,8 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
             default_env: HashMap::new(),
             default_cwd: String::new(),
             is_default_baseline: false,
+            has_data_drive: false,
+            data_drive_read_only: false,
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
@@ -717,6 +735,8 @@ async fn grpc_multilevel_checkpoint_tree_filters_refcounts_and_recursive_gc() {
                 default_env: HashMap::new(),
                 default_cwd: String::new(),
                 is_default_baseline: false,
+                has_data_drive: false,
+                data_drive_read_only: false,
                 snapshot_path: snap,
                 mem_file_path: mem,
                 ref_count: 0,

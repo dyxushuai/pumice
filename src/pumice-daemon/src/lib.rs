@@ -6,6 +6,7 @@ pub mod baseline;
 pub mod config;
 pub mod console_client;
 mod console_transport;
+pub mod disk_manager;
 pub mod doctor;
 pub mod proxy_manager;
 pub mod sandbox;

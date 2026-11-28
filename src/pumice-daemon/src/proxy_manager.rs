@@ -11,15 +11,19 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
-use pumice_proto::v1::{NetworkConfig, SandboxNetworkInfo, SecretPlaceholderConfig};
+use pumice_proto::v1::{
+    NetworkConfig, ProxyUpstreamTlsMode, SandboxNetworkInfo, SecretPlaceholderConfig,
+};
 use pumice_proxy::{
-    ConnectMode, DnsResolver, EgressPolicy, HostPattern, InjectionTargets,
-    PlaceholderMismatchAction, PlaceholderToken, PrivateIpPolicy, ProxyLimits, ProxyServer,
-    SandboxId, SandboxProfile, SandboxRegistry, SecretBinding, SecretSource, SecretVault,
-    SystemResolver, TcpProxyHandle,
+    AllowRule, ConnectMode, DnsResolver, EgressPolicy, EphemeralMitmCa, HostPattern,
+    InjectionTargets, MitmCaConfig, MitmPolicy, PlaceholderMismatchAction, PlaceholderToken,
+    PrivateIpPolicy, ProxyLimits, ProxyServer, SandboxId, SandboxProfile, SandboxRegistry,
+    SandboxTlsPolicy, SecretBinding, SecretSource, SecretVault, SystemResolver, TcpProxyHandle,
+    UpstreamTlsConfig, UpstreamTlsPolicy, UpstreamTlsRule,
 };
 use tracing::{debug, info};
 
+use crate::archive::validate_guest_path;
 use crate::sandbox_state::SandboxError;
 
 /// Default loopback address with ephemeral port for per-sandbox host egress proxies.
@@ -28,6 +32,18 @@ pub const DEFAULT_PROXY_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4A
 /// Guest-side loopback proxy URL multiplexed over `VirtioConsole` Port 1 (ADR-0004).
 pub const GUEST_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:3128";
 
+/// Default guest path where an ephemeral Mode 2 MITM root CA certificate PEM is installed.
+pub const DEFAULT_MITM_CA_GUEST_PATH: &str = "/etc/pumice/mitm-ca.pem";
+
+/// Environment variables injected when Mode 2 MITM is active so common TLS stacks trust the
+/// sandbox's ephemeral root CA certificate.
+pub const MITM_CA_ENV_KEYS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "CURL_CA_BUNDLE",
+];
+
 /// Default `NO_PROXY` list injected alongside proxy URLs.
 const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
@@ -35,6 +51,7 @@ const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 ///
 /// Holding a `ValidatedNetworkSpec` guarantees:
 /// - All egress allowlist specs and secret host patterns parsed cleanly (no bare `*` or `/0`).
+/// - All Mode 1 TLS upgrade and Mode 2 MITM policies and guest CA path validated cleanly.
 /// - All declared host secrets were loaded into zeroizing [`pumice_proxy::SecretValue`] buffers.
 /// - No caller-supplied guest `env` collides with declared secret placeholder env keys.
 #[derive(Debug)]
@@ -43,33 +60,131 @@ pub struct ValidatedNetworkSpec {
     allowed_hosts: Vec<String>,
     deny_connect: bool,
     secret_names: Vec<String>,
+    upstream_tls_mode: ProxyUpstreamTlsMode,
+    mitm_enabled: bool,
+    mitm_hosts: Vec<String>,
+    mitm_ca_guest_path: Option<String>,
 }
 
 impl ValidatedNetworkSpec {
     /// Validate a protobuf [`NetworkConfig`] and load any host-side secrets into a zeroizing
     /// [`SecretVault`].
     ///
-    /// Returns `Ok(None)` when `cfg.enabled == false` (after verifying no orphaned allowlists or
-    /// secrets were supplied).
+    /// Returns `Ok(None)` when `cfg.enabled == false` (after verifying no orphaned allowlists,
+    /// secrets, TLS upgrade settings, or MITM settings were supplied).
     ///
     /// # Errors
     /// Returns [`SandboxError::InvalidArgument`] on malformed rules, invalid secret bindings,
-    /// missing secret sources, or collisions with `caller_env`.
+    /// missing secret sources, invalid TLS/MITM settings, or collisions with `caller_env`.
     pub fn from_proto(
         cfg: &NetworkConfig,
         private_ip_policy: PrivateIpPolicy,
         caller_env: Option<&HashMap<String, String>>,
     ) -> Result<Option<Self>, SandboxError> {
         if !cfg.enabled {
-            if !cfg.allowed_hosts.is_empty() || !cfg.secrets.is_empty() || cfg.deny_connect {
+            if !cfg.allowed_hosts.is_empty()
+                || !cfg.secrets.is_empty()
+                || cfg.deny_connect
+                || cfg.upstream_tls_mode != ProxyUpstreamTlsMode::Unspecified as i32
+                || !cfg.upstream_tls_hosts.is_empty()
+                || cfg.enable_mitm
+                || !cfg.mitm_hosts.is_empty()
+                || !cfg.mitm_ca_guest_path.is_empty()
+            {
                 return Err(SandboxError::InvalidArgument(
-                    "network.enabled must be true when allowed_hosts, secrets, or deny_connect \
-                     are set"
+                    "network.enabled must be true when allowed_hosts, secrets, deny_connect, \
+                     upstream_tls_mode, upstream_tls_hosts, enable_mitm, mitm_hosts, or \
+                     mitm_ca_guest_path are set"
                         .to_string(),
                 ));
             }
             return Ok(None);
         }
+
+        let upstream_tls_mode =
+            ProxyUpstreamTlsMode::try_from(cfg.upstream_tls_mode).map_err(|_| {
+                SandboxError::InvalidArgument(format!(
+                    "invalid network.upstream_tls_mode value: {}",
+                    cfg.upstream_tls_mode
+                ))
+            })?;
+
+        let upstream_tls = match upstream_tls_mode {
+            ProxyUpstreamTlsMode::Unspecified => {
+                if !cfg.upstream_tls_hosts.is_empty() {
+                    return Err(SandboxError::InvalidArgument(
+                        "network.upstream_tls_hosts requires network.upstream_tls_mode == \
+                         MATCHED_HOSTS"
+                            .to_string(),
+                    ));
+                }
+                UpstreamTlsPolicy::Disabled
+            }
+            ProxyUpstreamTlsMode::AllAllowlisted => {
+                if !cfg.upstream_tls_hosts.is_empty() {
+                    return Err(SandboxError::InvalidArgument(
+                        "network.upstream_tls_hosts must be empty when network.upstream_tls_mode \
+                         == ALL_ALLOWLISTED"
+                            .to_string(),
+                    ));
+                }
+                UpstreamTlsPolicy::AllAllowlisted {
+                    overrides: Vec::new(),
+                }
+            }
+            ProxyUpstreamTlsMode::MatchedHosts => {
+                if cfg.upstream_tls_hosts.is_empty() {
+                    return Err(SandboxError::InvalidArgument(
+                        "network.upstream_tls_hosts must not be empty when \
+                         network.upstream_tls_mode == MATCHED_HOSTS"
+                            .to_string(),
+                    ));
+                }
+                let mut rules = Vec::with_capacity(cfg.upstream_tls_hosts.len());
+                for raw in &cfg.upstream_tls_hosts {
+                    let rule = UpstreamTlsRule::parse_spec(raw).map_err(|err| {
+                        SandboxError::InvalidArgument(format!(
+                            "invalid network.upstream_tls_hosts entry `{raw}`: {err}"
+                        ))
+                    })?;
+                    rules.push(rule);
+                }
+                UpstreamTlsPolicy::MatchedHosts { rules }
+            }
+        };
+
+        let (mitm_policy, mitm_hosts, mitm_ca_guest_path) = if cfg.enable_mitm {
+            let mut rules = Vec::with_capacity(cfg.mitm_hosts.len());
+            let mut normalized_mitm_hosts = Vec::with_capacity(cfg.mitm_hosts.len());
+            for raw in &cfg.mitm_hosts {
+                let rule = AllowRule::parse_spec(raw).map_err(|err| {
+                    SandboxError::InvalidArgument(format!(
+                        "invalid network.mitm_hosts entry `{raw}`: {err}"
+                    ))
+                })?;
+                rules.push(rule);
+                normalized_mitm_hosts.push(raw.trim().to_string());
+            }
+            let ca_guest_path = if cfg.mitm_ca_guest_path.is_empty() {
+                DEFAULT_MITM_CA_GUEST_PATH.to_string()
+            } else {
+                validate_guest_file_path(&cfg.mitm_ca_guest_path)?
+            };
+            (
+                MitmPolicy::AllowlistedHosts { rules },
+                normalized_mitm_hosts,
+                Some(ca_guest_path),
+            )
+        } else {
+            if !cfg.mitm_hosts.is_empty() || !cfg.mitm_ca_guest_path.is_empty() {
+                return Err(SandboxError::InvalidArgument(
+                    "network.enable_mitm must be true when mitm_hosts or mitm_ca_guest_path are \
+                     set"
+                    .to_string(),
+                ));
+            }
+            (MitmPolicy::Disabled, Vec::new(), None)
+        };
 
         let mut policy_builder = EgressPolicy::builder();
         policy_builder
@@ -107,11 +222,17 @@ impl ValidatedNetworkSpec {
             SandboxError::InvalidArgument(format!("invalid secret placeholder vault: {err}"))
         })?;
 
+        let tls_policy = SandboxTlsPolicy::new(upstream_tls, mitm_policy);
+
         Ok(Some(Self {
-            profile: SandboxProfile::new(policy, vault),
+            profile: SandboxProfile::with_tls(policy, vault, tls_policy),
             allowed_hosts: normalized_hosts,
             deny_connect: cfg.deny_connect,
             secret_names,
+            upstream_tls_mode,
+            mitm_enabled: cfg.enable_mitm,
+            mitm_hosts,
+            mitm_ca_guest_path,
         }))
     }
 
@@ -120,6 +241,30 @@ impl ValidatedNetworkSpec {
     pub fn secret_placeholders(&self) -> BTreeMap<String, String> {
         self.profile.guest_env()
     }
+}
+
+/// Validate a normalized absolute non-traversal guest file path (no `.`, `..`, `//`, or trailing
+/// `/`).
+fn validate_guest_file_path(raw: &str) -> Result<String, SandboxError> {
+    validate_guest_path(raw).map_err(|e| {
+        SandboxError::InvalidArgument(format!("invalid network.mitm_ca_guest_path `{raw}`: {e}"))
+    })?;
+    if raw.ends_with('/') {
+        return Err(SandboxError::InvalidArgument(format!(
+            "network.mitm_ca_guest_path must be a normalized file path (must not end with '/'): \
+             {raw}"
+        )));
+    }
+    if raw
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(SandboxError::InvalidArgument(format!(
+            "network.mitm_ca_guest_path must be normalized (no '//', '.', or '..'): {raw}"
+        )));
+    }
+    Ok(raw.to_string())
 }
 
 fn build_secret_binding(
@@ -230,6 +375,9 @@ pub struct ProxyRegistration {
     /// Guest-safe environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and secret
     /// placeholder tokens). Never contains real credentials.
     pub guest_env: HashMap<String, String>,
+    /// Optional guest CA bundle environment variables (`SSL_CERT_FILE`, etc.) injected when Mode 2
+    /// MITM is enabled, applied only when the caller did not override them.
+    pub ca_env: HashMap<String, String>,
     /// Exact environment variable keys injected by this registration so checkpoints strip
     /// per-sandbox ephemeral proxy URLs and placeholders.
     pub env_keys: Vec<String>,
@@ -266,6 +414,7 @@ pub struct ProxyManager {
     private_ip_policy: PrivateIpPolicy,
     limits: ProxyLimits,
     resolver: Arc<dyn DnsResolver>,
+    upstream_tls: Option<UpstreamTlsConfig>,
     active: RwLock<HashMap<String, ActiveSandboxProxy>>,
 }
 
@@ -311,8 +460,16 @@ impl ProxyManager {
             private_ip_policy,
             limits,
             resolver,
+            upstream_tls: None,
             active: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Override upstream TLS trust configuration (for custom enterprise or test CAs).
+    #[must_use]
+    pub fn with_upstream_tls(mut self, upstream_tls: UpstreamTlsConfig) -> Self {
+        self.upstream_tls = Some(upstream_tls);
+        self
     }
 
     /// Borrow the underlying [`SandboxRegistry`].
@@ -355,6 +512,27 @@ impl ProxyManager {
         builder
             .limits(self.limits)
             .resolver(Arc::clone(&self.resolver));
+        if let Some(ref upstream_tls) = self.upstream_tls {
+            builder.upstream_tls(upstream_tls.clone());
+        }
+
+        let (mitm_ca_cert_pem, mitm_ca_guest_path) = if spec.mitm_enabled {
+            let ca = EphemeralMitmCa::generate(MitmCaConfig::default()).map_err(|err| {
+                self.registry.remove(&proxy_id);
+                SandboxError::Internal(format!(
+                    "failed to generate ephemeral MITM CA for sandbox `{sandbox_id}`: {err}"
+                ))
+            })?;
+            let cert_pem = ca.root_cert_pem().to_string();
+            builder.mitm_ca(ca);
+            (
+                cert_pem,
+                spec.mitm_ca_guest_path
+                    .unwrap_or_else(|| DEFAULT_MITM_CA_GUEST_PATH.to_string()),
+            )
+        } else {
+            (String::new(), String::new())
+        };
 
         let handle = match builder.build().spawn_tcp(self.bind_addr).await {
             Ok(h) => h,
@@ -370,8 +548,8 @@ impl ProxyManager {
         let local_addr = handle.local_addr();
         let proxy_url = format_proxy_url(local_addr, self.advertise_host.as_deref());
 
-        let mut guest_env = HashMap::with_capacity(secret_placeholders.len() + 5);
-        let mut env_keys = Vec::with_capacity(secret_placeholders.len() + 5);
+        let mut guest_env = HashMap::with_capacity(secret_placeholders.len() + 6);
+        let mut env_keys = Vec::with_capacity(secret_placeholders.len() + 6);
         for (key, val) in [
             ("HTTP_PROXY", proxy_url.as_str()),
             ("HTTPS_PROXY", proxy_url.as_str()),
@@ -388,6 +566,13 @@ impl ProxyManager {
             env_keys.push(name.clone());
         }
 
+        let mut ca_env = HashMap::new();
+        if spec.mitm_enabled {
+            for key in MITM_CA_ENV_KEYS {
+                ca_env.insert(key.to_string(), mitm_ca_guest_path.clone());
+            }
+        }
+
         let info = SandboxNetworkInfo {
             enabled: true,
             proxy_url: proxy_url.clone(),
@@ -395,7 +580,11 @@ impl ProxyManager {
             secret_names: spec.secret_names,
             secret_placeholders: secret_placeholders.into_iter().collect(),
             deny_connect: spec.deny_connect,
-            ..Default::default()
+            upstream_tls_mode: spec.upstream_tls_mode as i32,
+            mitm_enabled: spec.mitm_enabled,
+            mitm_ca_cert_pem,
+            mitm_ca_guest_path,
+            mitm_hosts: spec.mitm_hosts,
         };
 
         let insert_res = {
@@ -438,6 +627,7 @@ impl ProxyManager {
 
         Ok(ProxyRegistration {
             guest_env,
+            ca_env,
             env_keys,
             info,
         })
@@ -784,5 +974,137 @@ mod tests {
         assert!(!mgr.is_registered("sb-proxy-test"));
         assert_eq!(mgr.active_count(), 0);
         assert_proxy_closed(proxy_addr).await;
+    }
+
+    #[tokio::test]
+    async fn validates_tls_and_mitm_modes_and_never_leaks_private_ca_key() {
+        let mgr = ProxyManager::new(DEFAULT_PROXY_BIND_ADDR, None);
+
+        // Reject upstream_tls_hosts unless MATCHED_HOSTS.
+        for mode in [
+            ProxyUpstreamTlsMode::Unspecified,
+            ProxyUpstreamTlsMode::AllAllowlisted,
+        ] {
+            let err = mgr
+                .validate_config(
+                    &NetworkConfig {
+                        enabled: true,
+                        allowed_hosts: vec!["api.example.com".into()],
+                        upstream_tls_mode: mode as i32,
+                        upstream_tls_hosts: vec!["api.example.com".into()],
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .unwrap_err();
+            assert!(matches!(err, SandboxError::InvalidArgument(_)));
+        }
+
+        // Require upstream_tls_hosts non-empty when MATCHED_HOSTS.
+        assert!(matches!(
+            mgr.validate_config(
+                &NetworkConfig {
+                    enabled: true,
+                    allowed_hosts: vec!["api.example.com".into()],
+                    upstream_tls_mode: ProxyUpstreamTlsMode::MatchedHosts as i32,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err(),
+            SandboxError::InvalidArgument(_)
+        ));
+
+        // Reject mitm_hosts or mitm_ca_guest_path unless enable_mitm is true.
+        assert!(matches!(
+            mgr.validate_config(
+                &NetworkConfig {
+                    enabled: true,
+                    allowed_hosts: vec!["api.example.com:443".into()],
+                    mitm_hosts: vec!["api.example.com:443".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err(),
+            SandboxError::InvalidArgument(_)
+        ));
+        assert!(matches!(
+            mgr.validate_config(
+                &NetworkConfig {
+                    enabled: true,
+                    allowed_hosts: vec!["api.example.com:443".into()],
+                    mitm_ca_guest_path: "/etc/pumice/ca.pem".into(),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap_err(),
+            SandboxError::InvalidArgument(_)
+        ));
+
+        // Reject relative, traversal, trailing-slash, or unnormalized mitm_ca_guest_path.
+        for bad_path in [
+            "relative/ca.pem",
+            "/etc/../ca.pem",
+            "/etc/./ca.pem",
+            "/etc//ca.pem",
+            "/etc/pumice/",
+            "/",
+        ] {
+            assert!(
+                matches!(
+                    mgr.validate_config(
+                        &NetworkConfig {
+                            enabled: true,
+                            allowed_hosts: vec!["api.example.com:443".into()],
+                            enable_mitm: true,
+                            mitm_hosts: vec!["api.example.com:443".into()],
+                            mitm_ca_guest_path: bad_path.into(),
+                            ..Default::default()
+                        },
+                        None,
+                    )
+                    .unwrap_err(),
+                    SandboxError::InvalidArgument(_)
+                ),
+                "expected InvalidArgument for {bad_path:?}"
+            );
+        }
+
+        // Valid Mode 1 + Mode 2 registration generates public cert PEM only (no private key).
+        let spec = mgr
+            .validate_config(
+                &NetworkConfig {
+                    enabled: true,
+                    allowed_hosts: vec!["api.example.com:443".into()],
+                    upstream_tls_mode: ProxyUpstreamTlsMode::MatchedHosts as i32,
+                    upstream_tls_hosts: vec!["api.example.com:8443".into()],
+                    enable_mitm: true,
+                    mitm_hosts: vec!["api.example.com:443".into()],
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap()
+            .unwrap();
+        let reg = mgr.register("sb-mitm-meta", spec).await.unwrap();
+        assert!(reg.info.mitm_enabled);
+        assert_eq!(reg.info.mitm_ca_guest_path, DEFAULT_MITM_CA_GUEST_PATH);
+        assert_eq!(reg.info.mitm_hosts, vec!["api.example.com:443"]);
+        assert_eq!(
+            reg.info.upstream_tls_mode,
+            ProxyUpstreamTlsMode::MatchedHosts as i32
+        );
+        assert!(
+            reg.info
+                .mitm_ca_cert_pem
+                .contains("-----BEGIN CERTIFICATE-----")
+        );
+        assert!(!reg.info.mitm_ca_cert_pem.contains("PRIVATE KEY"));
+        for key in MITM_CA_ENV_KEYS {
+            assert_eq!(reg.ca_env[key], DEFAULT_MITM_CA_GUEST_PATH);
+        }
+        mgr.unregister("sb-mitm-meta").await;
     }
 }

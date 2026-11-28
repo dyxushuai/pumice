@@ -21,6 +21,7 @@ clap = { version = "4.6.7", features = ["derive", "env"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 libc = "0.2.191"
 pumice-cas = { path = "../pumice-cas" }
+pumice-disk = { path = "../pumice-disk" }
 pumice-proto = { path = "../pumice-proto" }
 pumice-proxy = { path = "../pumice-proxy" }
 serde = { version = "1.0.229", features = ["derive"] }

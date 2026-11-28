@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use pumice_proto::v1::{SandboxInfo, SandboxNetworkInfo, SandboxWorkspaceInfo};
+use pumice_proto::v1::{SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxWorkspaceInfo};
 use pumice_proto::wire::CancelReason;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::{debug, warn};
@@ -13,8 +13,10 @@ use tracing::{debug, warn};
 use crate::baseline::{CheckpointStore, now_unix_ms};
 use crate::config::DaemonConfig;
 use crate::console_client::ConsoleClient;
+use crate::disk_manager::{DiskLeaseGuard, DiskManager};
 use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status_with_fs};
 use crate::proxy_manager::ProxyManager;
+use crate::sandbox_io::unmount_guest_disk;
 pub use crate::sandbox_state::{
     CopyFromOutcome, CreateSandboxParams, ForkSandboxParams, RollbackOutcome, RunCommandParams,
     SandboxError, SandboxPhase,
@@ -62,6 +64,8 @@ pub(crate) struct SandboxEntry {
     pub(crate) network_info: Option<SandboxNetworkInfo>,
     pub(crate) proxy_env_keys: Vec<String>,
     pub(crate) workspace_info: Option<SandboxWorkspaceInfo>,
+    pub(crate) disk_info: Option<SandboxDiskInfo>,
+    pub(crate) disk_lease: Option<DiskLeaseGuard>,
 }
 
 impl SandboxEntry {
@@ -101,7 +105,7 @@ impl SandboxEntry {
             last_rollback_us: self.last_rollback_us,
             network: self.network_info.clone(),
             workspace: self.workspace_info.clone(),
-            ..Default::default()
+            disk: self.disk_info.clone(),
         }
     }
 
@@ -125,6 +129,7 @@ pub struct SandboxManager {
     pub(crate) spare_pool: Arc<SpareVmmPool>,
     pub(crate) proxies: Arc<ProxyManager>,
     pub(crate) workspaces: Arc<WorkspaceCasManager>,
+    pub(crate) disks: Arc<DiskManager>,
     pub(crate) baseline_build_lock: AsyncMutex<()>,
     pub(crate) kvm_create_vm_verified: AtomicBool,
 }
@@ -147,6 +152,7 @@ impl SandboxManager {
     ) -> anyhow::Result<Arc<Self>> {
         let checkpoints = Arc::new(CheckpointStore::open(config.checkpoints_dir())?);
         let workspaces = Arc::new(WorkspaceCasManager::open(config.workspaces_dir())?);
+        let disks = Arc::new(DiskManager::open(config.disks_dir())?);
         let spare_pool = Arc::new(SpareVmmPool::new(
             config.firecracker_bin.clone(),
             config.sandboxes_dir(),
@@ -159,6 +165,7 @@ impl SandboxManager {
             spare_pool,
             proxies,
             workspaces,
+            disks,
             baseline_build_lock: AsyncMutex::new(()),
             kvm_create_vm_verified: AtomicBool::new(false),
         }))
@@ -192,6 +199,12 @@ impl SandboxManager {
     #[must_use]
     pub fn workspaces(&self) -> &Arc<WorkspaceCasManager> {
         &self.workspaces
+    }
+
+    /// Access the host-side [`DiskManager`].
+    #[must_use]
+    pub fn disks(&self) -> &Arc<DiskManager> {
+        &self.disks
     }
 
     /// Probe current host KVM & asset readiness.
@@ -283,7 +296,7 @@ impl SandboxManager {
         sandbox_id: &str,
         force: bool,
     ) -> Result<String, SandboxError> {
-        let (vmm, console, active_run, parent_cp) = {
+        let (vmm, console, active_run, parent_cp, disk_info, disk_lease) = {
             let mut guard = self
                 .sandboxes
                 .write()
@@ -313,8 +326,10 @@ impl SandboxManager {
             let vmm = entry.vmm.take();
             let console = entry.console.take();
             let parent_cp = entry.parent_checkpoint_id.clone();
+            let disk_info = entry.disk_info.take();
+            let disk_lease = entry.disk_lease.take();
             guard.remove(sandbox_id);
-            (vmm, console, active, parent_cp)
+            (vmm, console, active, parent_cp, disk_info, disk_lease)
         };
 
         if let Some(active) = active_run {
@@ -327,12 +342,18 @@ impl SandboxManager {
                     .await;
             }
         }
+        if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
+            && vmm.as_ref().is_some_and(|v| v.is_alive())
+        {
+            unmount_guest_disk(c, &disk.mount_path).await;
+        }
         drop(console);
         self.proxies.unregister(sandbox_id).await;
         self.workspaces.remove_sandbox(sandbox_id);
         if let Some(vmm) = vmm {
             vmm.kill_and_reap().await;
         }
+        drop(disk_lease);
         if !parent_cp.is_empty() {
             self.checkpoints.release_ref(&parent_cp);
         }
@@ -342,7 +363,9 @@ impl SandboxManager {
     /// Roll back a forked sandbox in place to its `parent_checkpoint_id`.
     ///
     /// - Cold sandboxes (no `parent_checkpoint_id`) are rejected with `FailedPrecondition`.
-    /// - A sandbox in `Running` cleanly aborts its active `RunCommand` stream before rolling back.
+    /// - Sandboxes with an attached persistent disk are rejected with `FailedPrecondition` to
+    ///   prevent ext4 journal corruption across VMM memory rollback.
+    /// - A sandbox in `Running` cleanly aborts its active command stream before rolling back.
     pub async fn rollback_sandbox(
         &self,
         sandbox_id: &str,
@@ -361,6 +384,12 @@ impl SandboxManager {
                 return Err(SandboxError::FailedPrecondition(format!(
                     "sandbox '{sandbox_id}' is a cold sandbox with no parent checkpoint; rollback \
                      is only supported for forked sandboxes"
+                )));
+            }
+            if entry.disk_info.is_some() {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "sandbox '{sandbox_id}' has an attached persistent disk; rollback is disabled \
+                     to prevent ext4 journal corruption"
                 )));
             }
 
@@ -492,6 +521,8 @@ impl SandboxManager {
             network_info: None,
             proxy_env_keys: Vec::new(),
             workspace_info: None,
+            disk_info: None,
+            disk_lease: None,
         };
         let proto = entry.to_proto();
         self.sandboxes
@@ -551,6 +582,8 @@ impl SandboxManager {
                     network_info: None,
                     proxy_env_keys: Vec::new(),
                     workspace_info: None,
+                    disk_info: None,
+                    disk_lease: None,
                 },
             );
         Ok(())
@@ -611,6 +644,7 @@ impl SandboxManager {
             entry.phase = SandboxPhase::Failed;
             entry.exit_reason = reason.clone();
             entry.serial_log_tail = serial_tail;
+            entry.disk_lease = None;
             entry.active_run.take()
         };
         self.proxies.revoke_profile_sync(sandbox_id);
@@ -620,8 +654,8 @@ impl SandboxManager {
     }
 
     /// Attach a registered [`crate::proxy_manager::ProxyRegistration`] to a managed sandbox entry
-    /// (injecting guest-safe proxy URLs & placeholder tokens into `default_env`, never real
-    /// secrets).
+    /// (injecting guest-safe proxy URLs, placeholder tokens, and non-overridden MITM CA bundle env
+    /// vars into `default_env`, never real secrets).
     pub fn attach_proxy_registration(
         &self,
         sandbox_id: &str,
@@ -636,7 +670,32 @@ impl SandboxManager {
             .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
         entry.default_env.extend(reg.guest_env);
         entry.proxy_env_keys = reg.env_keys;
+        for (key, val) in reg.ca_env {
+            if !entry.default_env.contains_key(&key) {
+                entry.default_env.insert(key.clone(), val);
+                entry.proxy_env_keys.push(key);
+            }
+        }
         entry.network_info = Some(reg.info);
+        Ok(entry.to_proto())
+    }
+
+    /// Attach persistent disk metadata and its lease guard to a sandbox entry.
+    pub(crate) fn attach_disk(
+        &self,
+        sandbox_id: &str,
+        info: SandboxDiskInfo,
+        lease: DiskLeaseGuard,
+    ) -> Result<SandboxInfo, SandboxError> {
+        let mut guard = self
+            .sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        let entry = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+        entry.disk_info = Some(info);
+        entry.disk_lease = Some(lease);
         Ok(entry.to_proto())
     }
 
@@ -684,13 +743,14 @@ impl SandboxManager {
             }
             entry.phase = SandboxPhase::Failed;
             entry.exit_reason = reason;
+            entry.disk_lease = None;
         }
     }
 
     pub(crate) async fn fail_sandbox_and_stop_vmm(&self, sandbox_id: &str, reason: String) {
         self.proxies.unregister(sandbox_id).await;
         self.workspaces.remove_sandbox(sandbox_id);
-        let (vmm, console) = {
+        let (vmm, console, disk_lease) = {
             if let Ok(mut guard) = self.sandboxes.write()
                 && let Some(entry) = guard.get_mut(sandbox_id)
             {
@@ -699,15 +759,20 @@ impl SandboxManager {
                 }
                 entry.phase = SandboxPhase::Failed;
                 entry.exit_reason = reason;
-                (entry.vmm.take(), entry.console.take())
+                (
+                    entry.vmm.take(),
+                    entry.console.take(),
+                    entry.disk_lease.take(),
+                )
             } else {
-                (None, None)
+                (None, None, None)
             }
         };
         drop(console);
         if let Some(vmm) = vmm {
             vmm.kill_and_reap().await;
         }
+        drop(disk_lease);
     }
 
     pub(crate) fn abort_unregistered_run(&self, sandbox_id: &str) {
@@ -837,6 +902,8 @@ mod tests {
                 default_env: HashMap::new(),
                 default_cwd: String::new(),
                 is_default_baseline: false,
+                has_data_drive: false,
+                data_drive_read_only: false,
                 snapshot_path: snap,
                 mem_file_path: mem,
                 ref_count: 0,
@@ -910,6 +977,7 @@ mod tests {
                 env: HashMap::new(),
                 cwd: "/".into(),
                 timeout_ms: 10_000,
+                pty: None,
             })
             .await
             .unwrap();
@@ -940,6 +1008,7 @@ mod tests {
                 env: HashMap::new(),
                 cwd: "/".into(),
                 timeout_ms: 10_000,
+                pty: None,
             })
             .await
             .unwrap();
@@ -964,6 +1033,7 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_env_strips_proxy_placeholders_and_crash_revokes_proxy() {
         use std::io::Write as _;
+
         use pumice_proto::v1::{NetworkConfig, SecretPlaceholderConfig};
 
         let tmp = tempfile::tempdir().unwrap();
@@ -995,7 +1065,11 @@ mod tests {
             deny_connect: false,
             ..Default::default()
         };
-        let spec = mgr.proxies().validate_config(&net_cfg, None).unwrap().unwrap();
+        let spec = mgr
+            .proxies()
+            .validate_config(&net_cfg, None)
+            .unwrap()
+            .unwrap();
         let reg = mgr.proxies().register("sb-sec", spec).await.unwrap();
         mgr.attach_proxy_registration("sb-sec", reg).unwrap();
         assert!(mgr.proxies().is_registered("sb-sec"));

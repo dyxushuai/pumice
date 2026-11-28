@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use pumice_proto::wire::{
     AgentReady, CancelReason, CopyAck, CopyDirection, CopyDone, CopyFormat, CopyStart,
-    DEFAULT_FLOW_CREDIT, ErrorCode, ExecCancel, ExecStart, FLAG_EOF, FLAG_NONE, FlowCredit, Frame,
-    MsgType, Ping,
+    DEFAULT_FLOW_CREDIT, ErrorCode, ExecCancel, ExecStart, ExecStdin, FLAG_EOF, FLAG_NONE,
+    FlowCredit, Frame, MsgType, Ping, PtyResize,
 };
 use tokio::net::UnixStream;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -231,6 +231,68 @@ impl ConsoleClient {
     ) -> Result<(), ConsoleClientError> {
         let payload = ExecCancel { signal, reason }.encode();
         self.send_frame(MsgType::ExecCancel, FLAG_NONE, req_id, payload)
+            .await
+    }
+
+    /// Send host-to-guest `ExecStdin` bytes (and optional `eof`) on Port 1 for an active `req_id`.
+    ///
+    /// Automatically splits oversized buffers into `COPY_CHUNK_SIZE` frames, setting `FLAG_EOF`
+    /// and `eof = true` only on the final frame.
+    pub async fn send_exec_stdin(
+        &self,
+        req_id: u64,
+        data: Vec<u8>,
+        eof: bool,
+    ) -> Result<(), ConsoleClientError> {
+        if data.is_empty() {
+            if !eof {
+                return Ok(());
+            }
+            let payload = ExecStdin {
+                exec_id: req_id,
+                data: Vec::new(),
+                eof: true,
+            }
+            .encode()?;
+            return self
+                .send_frame(MsgType::ExecStdin, FLAG_EOF, req_id, payload)
+                .await;
+        }
+
+        let total = data.len();
+        let mut offset = 0;
+        while offset < total {
+            let end = (offset + COPY_CHUNK_SIZE).min(total);
+            let is_last = end == total;
+            let frame_eof = eof && is_last;
+            let flags = if frame_eof { FLAG_EOF } else { FLAG_NONE };
+            let payload = ExecStdin {
+                exec_id: req_id,
+                data: data[offset..end].to_vec(),
+                eof: frame_eof,
+            }
+            .encode()?;
+            self.send_frame(MsgType::ExecStdin, flags, req_id, payload)
+                .await?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    /// Send a `PtyResize` control frame on Port 0 for an active PTY `req_id`.
+    pub async fn resize_pty(
+        &self,
+        req_id: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<(), ConsoleClientError> {
+        let payload = PtyResize {
+            exec_id: req_id,
+            cols,
+            rows,
+        }
+        .encode();
+        self.send_frame(MsgType::PtyResize, FLAG_NONE, req_id, payload)
             .await
     }
 
@@ -538,12 +600,13 @@ async fn recv_copy_event(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use pumice_proto::wire::{
         ExecExit, ExecExitStatus, NetClose, NetCloseReason, NetData, NetOpen, NetOpenAck, Pong,
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, UnixListener};
+
+    use super::*;
 
     async fn read_one_frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> Frame {
         let mut tmp = [0u8; 8192];
@@ -855,7 +918,8 @@ mod tests {
             )
             .await;
 
-            // Simulate Port 0 `CopyDone` arriving BEFORE Port 1 `CopyChunk` + `CopyChunk(FLAG_EOF)`.
+            // Simulate Port 0 `CopyDone` arriving BEFORE Port 1 `CopyChunk` +
+            // `CopyChunk(FLAG_EOF)`.
             let done = CopyDone {
                 bytes_transferred: 12,
                 files_transferred: 1,

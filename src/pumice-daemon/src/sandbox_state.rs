@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use pumice_proto::v1::{
-    CommandExitStatus, CopyFormat as ProtoCopyFormat, NetworkConfig, SandboxInfo, SandboxState,
-    WorkspaceConfig,
+    CommandExitStatus, CopyFormat as ProtoCopyFormat, NetworkConfig, PersistentDiskConfig,
+    PtyConfig, SandboxInfo, SandboxState, WorkspaceConfig,
 };
 use pumice_proto::wire::{ErrorCode, ExecExitStatus};
 use uuid::Uuid;
@@ -116,6 +116,7 @@ pub struct CreateSandboxParams {
     pub boot_timeout_ms: u64,
     pub network: Option<NetworkConfig>,
     pub workspace: Option<WorkspaceConfig>,
+    pub disk: Option<PersistentDiskConfig>,
 }
 
 /// Parameters for forking a sandbox from an existing checkpoint.
@@ -127,6 +128,7 @@ pub struct ForkSandboxParams {
     pub prewarm_hot_pages: bool,
     pub network: Option<NetworkConfig>,
     pub workspace: Option<WorkspaceConfig>,
+    pub disk: Option<PersistentDiskConfig>,
 }
 
 /// Parameters for executing a command inside a sandbox.
@@ -137,6 +139,7 @@ pub struct RunCommandParams {
     pub env: HashMap<String, String>,
     pub cwd: String,
     pub timeout_ms: u64,
+    pub pty: Option<PtyConfig>,
 }
 
 /// Result of a `RollbackSandbox` operation.

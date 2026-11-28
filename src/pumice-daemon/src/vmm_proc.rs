@@ -40,6 +40,20 @@ const SERIAL_TAIL_CAP: usize = 64 * 1024;
 /// Maximum time to wait for Firecracker's API socket to become connectable after spawn.
 const API_SOCK_READY_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Optional virtio-blk data drive attached during cold boot (`/drives/data`).
+#[derive(Debug, Clone)]
+pub struct DataDriveConfig {
+    pub path_on_host: PathBuf,
+    pub is_read_only: bool,
+}
+
+/// Drive backing file override passed to Firecracker `PUT /snapshot/load`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveOverride {
+    pub drive_id: String,
+    pub path_on_host: PathBuf,
+}
+
 /// Configuration parameters for a cold Firecracker boot.
 #[derive(Debug, Clone)]
 pub struct ColdBootConfig {
@@ -49,6 +63,7 @@ pub struct ColdBootConfig {
     pub kernel_cmdline: String,
     pub rootfs_path: PathBuf,
     pub spin_window_us: u64,
+    pub data_drive: Option<DataDriveConfig>,
 }
 
 /// Response JSON returned by Firecracker's `PUT /vm/rollback`.
@@ -393,6 +408,21 @@ impl VmmProcess {
         .await
         .context("PUT /pmem/rootfs failed")?;
 
+        if let Some(ref drive) = cfg.data_drive {
+            self.api_request(
+                "PUT",
+                "/drives/data",
+                &json!({
+                    "drive_id": "data",
+                    "path_on_host": drive.path_on_host,
+                    "is_root_device": false,
+                    "is_read_only": drive.is_read_only,
+                }),
+            )
+            .await
+            .context("PUT /drives/data failed")?;
+        }
+
         self.api_request("PUT", "/entropy", &json!({}))
             .await
             .context("PUT /entropy failed")?;
@@ -469,23 +499,52 @@ impl VmmProcess {
         resume_vm: bool,
         prefault_memory: bool,
     ) -> Result<()> {
-        self.api_request(
-            "PUT",
-            "/snapshot/load",
-            &json!({
-                "snapshot_path": snapshot_path,
-                "mem_backend": {
-                    "backend_path": mem_file_path,
-                    "backend_type": "File",
-                },
-                "track_dirty_pages": true,
-                "resume_vm": resume_vm,
-                "clock_realtime": false,
-                "prefault_memory": prefault_memory,
-            }),
+        self.load_snapshot_with_overrides(
+            snapshot_path,
+            mem_file_path,
+            resume_vm,
+            prefault_memory,
+            &[],
         )
         .await
-        .context("PUT /snapshot/load failed")?;
+    }
+
+    /// Load a snapshot into an idle VMM (`PUT /snapshot/load`) with explicit EPT pre-fault control
+    /// and block-device `drive_overrides`.
+    pub async fn load_snapshot_with_overrides(
+        &self,
+        snapshot_path: &Path,
+        mem_file_path: &Path,
+        resume_vm: bool,
+        prefault_memory: bool,
+        drive_overrides: &[DriveOverride],
+    ) -> Result<()> {
+        let mut body = json!({
+            "snapshot_path": snapshot_path,
+            "mem_backend": {
+                "backend_path": mem_file_path,
+                "backend_type": "File",
+            },
+            "track_dirty_pages": true,
+            "resume_vm": resume_vm,
+            "clock_realtime": false,
+            "prefault_memory": prefault_memory,
+        });
+        if !drive_overrides.is_empty() {
+            let overrides: Vec<serde_json::Value> = drive_overrides
+                .iter()
+                .map(|o| {
+                    json!({
+                        "drive_id": o.drive_id,
+                        "path_on_host": o.path_on_host,
+                    })
+                })
+                .collect();
+            body["drive_overrides"] = serde_json::Value::Array(overrides);
+        }
+        self.api_request("PUT", "/snapshot/load", &body)
+            .await
+            .context("PUT /snapshot/load failed")?;
         Ok(())
     }
 

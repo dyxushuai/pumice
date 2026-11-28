@@ -1874,6 +1874,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "pumice-cas",
+ "pumice-disk",
  "pumice-proto",
  "pumice-proxy",
  "serde",

@@ -1,0 +1,1069 @@
+//! Host-side CoW persistent disk coordinator (`pumice-disk`) with attachment lease tracking.
+//!
+//! Enforces single-writer exclusivity across live microVMs, permits concurrent read-only
+//! attachments when no writer holds the disk, blocks destructive or mutating disk operations while
+//! attached, and executes blocking `DiskStore` calls off the Tokio async executor.
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::UNIX_EPOCH;
+
+use pumice_disk::{
+    CloneMethod, DiskError, DiskFormatOptions, DiskId, DiskStore, OverwritePolicy, SnapshotId,
+    clone_image, file_usage,
+};
+use pumice_proto::v1::{
+    CloneDiskResponse, CreateDiskResponse, DeleteDiskResponse, DiskCloneMethod, DiskInfo,
+    GetDiskResponse, ListDisksResponse, PersistentDiskConfig, RollbackDiskResponse,
+    SnapshotDiskResponse,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::archive::validate_guest_path;
+use crate::baseline::now_unix_ms;
+use crate::config::ensure_private_dir;
+use crate::sandbox_state::{SandboxError, short_uuid};
+
+/// Default guest mount directory when [`PersistentDiskConfig::mount_path`] is left empty.
+pub const DEFAULT_DISK_MOUNT_PATH: &str = "/data";
+
+/// Subdirectory inside the disk store root holding per-disk sidecar metadata (`label`,
+/// `created_at_unix_ms`).
+const META_DIR: &str = "meta";
+
+/// Validated persistent disk attachment specification resolved before VM boot or fork.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedDiskSpec {
+    pub disk_id: DiskId,
+    pub mount_path: String,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DiskSidecarMeta {
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    created_at_unix_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+enum AttachmentState {
+    ReadWrite { sandbox_id: String },
+    ReadOnly { sandbox_ids: BTreeSet<String> },
+}
+
+#[derive(Debug, Default)]
+struct DiskLockState {
+    attachment: Option<AttachmentState>,
+    maint_op: Option<&'static str>,
+}
+
+/// RAII lease guard releasing an attached persistent disk from [`DiskManager`] on drop.
+#[derive(Debug)]
+pub struct DiskLeaseGuard {
+    manager: Arc<DiskManager>,
+    disk_id: String,
+    sandbox_id: String,
+    read_only: bool,
+    released: bool,
+}
+
+impl DiskLeaseGuard {
+    /// Disk identifier covered by this lease.
+    #[must_use]
+    pub fn disk_id(&self) -> &str {
+        &self.disk_id
+    }
+
+    /// Explicitly release the lease early (idempotent).
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.manager
+            .release_attachment(&self.disk_id, &self.sandbox_id, self.read_only);
+    }
+}
+
+impl Drop for DiskLeaseGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+struct MaintGuard {
+    locks: Arc<Mutex<HashMap<String, DiskLockState>>>,
+    disk_ids: Vec<String>,
+}
+
+impl Drop for MaintGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.locks.lock() {
+            for id in &self.disk_ids {
+                if let Some(state) = guard.get_mut(id) {
+                    state.maint_op = None;
+                    if state.attachment.is_none() {
+                        guard.remove(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Manages persistent CoW ext4 disks and per-sandbox attachment leases.
+#[derive(Debug)]
+pub struct DiskManager {
+    store: Arc<DiskStore>,
+    meta_dir: PathBuf,
+    locks: Arc<Mutex<HashMap<String, DiskLockState>>>,
+}
+
+impl DiskManager {
+    /// Open or initialize the persistent disk store rooted at `root`.
+    ///
+    /// # Errors
+    /// Returns an error if the store directories cannot be created or violate symlink guards.
+    pub fn open(root: impl AsRef<Path>) -> anyhow::Result<Self> {
+        let store = DiskStore::open(root)?;
+        let meta_dir = store.root().join(META_DIR);
+        ensure_private_dir(&meta_dir)?;
+        Ok(Self {
+            store: Arc::new(store),
+            meta_dir,
+            locks: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    /// Borrow the underlying [`DiskStore`].
+    #[must_use]
+    pub fn store(&self) -> &DiskStore {
+        &self.store
+    }
+
+    /// Validate a protobuf [`PersistentDiskConfig`].
+    ///
+    /// Returns `Ok(None)` if `cfg.disk_id` and all other fields are empty/unset, or `Ok(Some(..))`
+    /// after validating `disk_id` and `mount_path`.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`] if `disk_id` is empty when
+    /// `mount_path`/`read_only` are set, if `disk_id` is invalid, or if `mount_path` is not a valid
+    /// absolute non-traversal guest path.
+    pub fn validate_disk_config(
+        &self,
+        cfg: &PersistentDiskConfig,
+    ) -> Result<Option<ValidatedDiskSpec>, SandboxError> {
+        if cfg.disk_id.is_empty() {
+            if !cfg.mount_path.is_empty() || cfg.read_only {
+                return Err(SandboxError::InvalidArgument(
+                    "disk.disk_id must not be empty when mount_path or read_only are set"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let disk_id = DiskId::try_new(&cfg.disk_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk.disk_id: {e}")))?;
+        let mount_path = normalize_disk_mount_path(&cfg.mount_path)?;
+        Ok(Some(ValidatedDiskSpec {
+            disk_id,
+            mount_path,
+            read_only: cfg.read_only,
+        }))
+    }
+
+    /// Acquire an attachment lease for `spec` on `sandbox_id` and return the host image path plus
+    /// an RAII [`DiskLeaseGuard`].
+    ///
+    /// Enforces single-writer exclusivity:
+    /// - A read-write attachment requires zero active attachments (RW or RO) and zero maintenance
+    ///   ops.
+    /// - A read-only attachment requires no active RW attachment and zero maintenance ops.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::NotFound`] if the disk does not exist or
+    /// [`SandboxError::FailedPrecondition`] if another sandbox or maintenance operation holds an
+    /// incompatible lease.
+    pub fn acquire_attachment(
+        self: &Arc<Self>,
+        spec: &ValidatedDiskSpec,
+        sandbox_id: &str,
+    ) -> Result<(PathBuf, DiskLeaseGuard), SandboxError> {
+        self.store
+            .disk_usage(&spec.disk_id)
+            .map_err(map_disk_error)?;
+
+        let key = spec.disk_id.as_str().to_string();
+        {
+            let mut guard = self
+                .locks
+                .lock()
+                .map_err(|_| SandboxError::Internal("disk lease lock poisoned".to_string()))?;
+            let entry = guard.entry(key.clone()).or_default();
+            if let Some(op) = entry.maint_op {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "disk '{}' is busy with `{op}`",
+                    spec.disk_id
+                )));
+            }
+            match &mut entry.attachment {
+                None => {
+                    entry.attachment = Some(if spec.read_only {
+                        let mut set = BTreeSet::new();
+                        set.insert(sandbox_id.to_string());
+                        AttachmentState::ReadOnly { sandbox_ids: set }
+                    } else {
+                        AttachmentState::ReadWrite {
+                            sandbox_id: sandbox_id.to_string(),
+                        }
+                    });
+                }
+                Some(AttachmentState::ReadWrite { sandbox_id: holder }) => {
+                    return Err(SandboxError::FailedPrecondition(format!(
+                        "disk '{}' is already attached read-write to sandbox '{holder}'",
+                        spec.disk_id
+                    )));
+                }
+                Some(AttachmentState::ReadOnly { sandbox_ids }) => {
+                    if !spec.read_only {
+                        let holders: Vec<&str> = sandbox_ids.iter().map(String::as_str).collect();
+                        return Err(SandboxError::FailedPrecondition(format!(
+                            "disk '{}' is currently attached read-only to sandbox(es) {}; cannot \
+                             attach read-write",
+                            spec.disk_id,
+                            holders.join(", ")
+                        )));
+                    }
+                    sandbox_ids.insert(sandbox_id.to_string());
+                }
+            }
+        }
+
+        let host_path = self.store.disk_path(&spec.disk_id);
+        let guard = DiskLeaseGuard {
+            manager: Arc::clone(self),
+            disk_id: key,
+            sandbox_id: sandbox_id.to_string(),
+            read_only: spec.read_only,
+            released: false,
+        };
+        Ok((host_path, guard))
+    }
+
+    fn release_attachment(&self, disk_id: &str, sandbox_id: &str, read_only: bool) {
+        let Ok(mut guard) = self.locks.lock() else {
+            return;
+        };
+        let Some(state) = guard.get_mut(disk_id) else {
+            return;
+        };
+        match &mut state.attachment {
+            Some(AttachmentState::ReadWrite { sandbox_id: holder }) if !read_only => {
+                if holder == sandbox_id {
+                    state.attachment = None;
+                }
+            }
+            Some(AttachmentState::ReadOnly { sandbox_ids }) if read_only => {
+                sandbox_ids.remove(sandbox_id);
+                if sandbox_ids.is_empty() {
+                    state.attachment = None;
+                }
+            }
+            _ => {}
+        }
+        if state.attachment.is_none() && state.maint_op.is_none() {
+            guard.remove(disk_id);
+        }
+    }
+
+    /// Create and format a new sparse ext4 persistent disk (`CreateDisk`).
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`], [`SandboxError::FailedPrecondition`],
+    /// [`SandboxError::ResourceExhausted`], or [`SandboxError::Internal`].
+    pub async fn create_disk(
+        &self,
+        raw_id: &str,
+        size_bytes: u64,
+        label: String,
+    ) -> Result<CreateDiskResponse, SandboxError> {
+        let id_str = if raw_id.is_empty() {
+            format!("disk-{}", short_uuid())
+        } else {
+            raw_id.to_string()
+        };
+        let disk_id = DiskId::try_new(&id_str)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk id: {e}")))?;
+        let opts = DiskFormatOptions {
+            label: (!label.is_empty()).then_some(label.clone()),
+            ..Default::default()
+        };
+        opts.validate().map_err(map_disk_error)?;
+
+        let _maint = self.acquire_maint(
+            disk_id.as_str(),
+            "create",
+            true,
+            "cannot create disk while busy",
+        )?;
+
+        let store = Arc::clone(&self.store);
+        let disk_id_clone = disk_id.clone();
+        let created = run_blocking(move || {
+            store
+                .create_disk(&disk_id_clone, size_bytes, &opts)
+                .map_err(map_disk_error)
+        })
+        .await?;
+
+        let created_at = now_unix_ms();
+        self.write_meta(
+            disk_id.as_str(),
+            &DiskSidecarMeta {
+                label,
+                created_at_unix_ms: created_at,
+            },
+        )?;
+
+        let info = self.build_disk_info(
+            &disk_id,
+            Some(created.usage.logical_bytes),
+            Some(created.usage.allocated_bytes),
+            &[],
+        )?;
+        Ok(CreateDiskResponse { disk: Some(info) })
+    }
+
+    /// Inspect metadata, usage, attachment status, and snapshots for a disk (`GetDisk`).
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`], [`SandboxError::NotFound`], or
+    /// [`SandboxError::Internal`].
+    pub async fn get_disk(&self, raw_id: &str) -> Result<GetDiskResponse, SandboxError> {
+        if raw_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "disk_id must not be empty".to_string(),
+            ));
+        }
+        let disk_id = DiskId::try_new(raw_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk_id: {e}")))?;
+
+        let store = Arc::clone(&self.store);
+        let disk_id_clone = disk_id.clone();
+        let (usage, snapshots) = run_blocking(move || {
+            let usage = store.disk_usage(&disk_id_clone).map_err(map_disk_error)?;
+            let snaps = store
+                .list_snapshots(&disk_id_clone)
+                .map_err(map_disk_error)?;
+            Ok::<_, SandboxError>((usage, snaps))
+        })
+        .await?;
+
+        let snap_names: Vec<String> = snapshots
+            .into_iter()
+            .map(|s| s.as_str().to_string())
+            .collect();
+        let info = self.build_disk_info(
+            &disk_id,
+            Some(usage.logical_bytes),
+            Some(usage.allocated_bytes),
+            &snap_names,
+        )?;
+        Ok(GetDiskResponse { disk: Some(info) })
+    }
+
+    /// List all persistent disks in the store (`ListDisks`).
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::Internal`] on store read failures.
+    pub async fn list_disks(&self) -> Result<ListDisksResponse, SandboxError> {
+        let store = Arc::clone(&self.store);
+        let entries = run_blocking(move || {
+            let ids = store.list_disks().map_err(map_disk_error)?;
+            let mut out = Vec::with_capacity(ids.len());
+            for id in ids {
+                match store.disk_usage(&id) {
+                    Ok(usage) => {
+                        let snaps = store.list_snapshots(&id).unwrap_or_default();
+                        out.push((id, usage, snaps));
+                    }
+                    Err(DiskError::NotFound(_)) => {}
+                    Err(err) => return Err(map_disk_error(err)),
+                }
+            }
+            Ok::<_, SandboxError>(out)
+        })
+        .await?;
+
+        let mut disks = Vec::with_capacity(entries.len());
+        for (id, usage, snaps) in entries {
+            let snap_names: Vec<String> =
+                snaps.into_iter().map(|s| s.as_str().to_string()).collect();
+            disks.push(self.build_disk_info(
+                &id,
+                Some(usage.logical_bytes),
+                Some(usage.allocated_bytes),
+                &snap_names,
+            )?);
+        }
+        Ok(ListDisksResponse { disks })
+    }
+
+    /// Delete a detached persistent disk and all its snapshots (`DeleteDisk`).
+    ///
+    /// # Errors
+    /// Rejects attached disks with [`SandboxError::FailedPrecondition`].
+    pub async fn delete_disk(&self, raw_id: &str) -> Result<DeleteDiskResponse, SandboxError> {
+        if raw_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "disk_id must not be empty".to_string(),
+            ));
+        }
+        let disk_id = DiskId::try_new(raw_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk_id: {e}")))?;
+
+        let _maint = self.acquire_maint(
+            disk_id.as_str(),
+            "delete",
+            true,
+            "cannot delete attached disk; remove or detach the sandbox first",
+        )?;
+
+        let store = Arc::clone(&self.store);
+        let disk_id_clone = disk_id.clone();
+        run_blocking(move || store.delete_disk(&disk_id_clone).map_err(map_disk_error)).await?;
+        self.remove_meta(disk_id.as_str());
+
+        Ok(DeleteDiskResponse {
+            disk_id: disk_id.as_str().to_string(),
+        })
+    }
+
+    /// Create an O(1) CoW snapshot of a persistent disk (`SnapshotDisk`).
+    ///
+    /// Rejects disks that are currently attached read-write.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::FailedPrecondition`] if attached read-write, or
+    /// [`SandboxError::NotFound`] / [`SandboxError::InvalidArgument`].
+    pub async fn snapshot_disk(
+        &self,
+        raw_disk_id: &str,
+        raw_snap_id: &str,
+    ) -> Result<SnapshotDiskResponse, SandboxError> {
+        if raw_disk_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "disk_id must not be empty".to_string(),
+            ));
+        }
+        let disk_id = DiskId::try_new(raw_disk_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk_id: {e}")))?;
+        let snap_id_str = if raw_snap_id.is_empty() {
+            format!("snap-{}", short_uuid())
+        } else {
+            raw_snap_id.to_string()
+        };
+        let snap_id = SnapshotId::try_new(&snap_id_str)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid snapshot_id: {e}")))?;
+
+        let _maint = self.acquire_maint(
+            disk_id.as_str(),
+            "snapshot",
+            false,
+            "cannot snapshot disk while attached read-write; remove or detach the sandbox first",
+        )?;
+
+        let store = Arc::clone(&self.store);
+        let disk_id_clone = disk_id.clone();
+        let snap_id_clone = snap_id.clone();
+        let report = run_blocking(move || {
+            store
+                .snapshot(&disk_id_clone, &snap_id_clone)
+                .map_err(map_disk_error)
+        })
+        .await?;
+
+        Ok(SnapshotDiskResponse {
+            disk_id: disk_id.as_str().to_string(),
+            snapshot_id: snap_id.as_str().to_string(),
+            clone_method: map_clone_method(report.method) as i32,
+            logical_bytes: report.usage.logical_bytes,
+            allocated_bytes: report.usage.allocated_bytes,
+        })
+    }
+
+    /// Clone a disk (or a specific snapshot of a disk) into a new independent disk (`CloneDisk`).
+    ///
+    /// # Errors
+    /// Rejects live cloning of an RW-attached disk with [`SandboxError::FailedPrecondition`].
+    pub async fn clone_disk(
+        &self,
+        raw_src_disk_id: &str,
+        raw_src_snap_id: &str,
+        raw_new_disk_id: &str,
+    ) -> Result<CloneDiskResponse, SandboxError> {
+        if raw_src_disk_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "source_disk_id must not be empty".to_string(),
+            ));
+        }
+        let src_id = DiskId::try_new(raw_src_disk_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid source_disk_id: {e}")))?;
+        let new_id_str = if raw_new_disk_id.is_empty() {
+            format!("disk-{}", short_uuid())
+        } else {
+            raw_new_disk_id.to_string()
+        };
+        let dst_id = DiskId::try_new(&new_id_str)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid new_disk_id: {e}")))?;
+        let src_snap = if raw_src_snap_id.is_empty() {
+            None
+        } else {
+            Some(SnapshotId::try_new(raw_src_snap_id).map_err(|e| {
+                SandboxError::InvalidArgument(format!("invalid source_snapshot_id: {e}"))
+            })?)
+        };
+
+        if src_id == dst_id {
+            return Err(SandboxError::FailedPrecondition(format!(
+                "destination disk '{}' already exists",
+                dst_id
+            )));
+        }
+
+        let _maint = if src_snap.is_none() {
+            self.acquire_maint_pair(
+                src_id.as_str(),
+                dst_id.as_str(),
+                "clone",
+                false,
+                "cannot live-clone disk while attached read-write; snapshot or detach first",
+            )?
+        } else {
+            self.acquire_maint_pair(
+                src_id.as_str(),
+                dst_id.as_str(),
+                "clone",
+                false,
+                "source or destination disk is busy",
+            )?
+        };
+
+        let store = Arc::clone(&self.store);
+        let src_id_clone = src_id.clone();
+        let dst_id_clone = dst_id.clone();
+        let report = run_blocking(move || match src_snap {
+            None => store
+                .clone_disk(&src_id_clone, &dst_id_clone)
+                .map_err(map_disk_error),
+            Some(snap_id) => clone_from_snapshot(&store, &src_id_clone, &snap_id, &dst_id_clone),
+        })
+        .await?;
+
+        let src_meta = self.read_meta(src_id.as_str());
+        self.write_meta(
+            dst_id.as_str(),
+            &DiskSidecarMeta {
+                label: src_meta.map(|m| m.label).unwrap_or_default(),
+                created_at_unix_ms: now_unix_ms(),
+            },
+        )?;
+
+        let info = self.build_disk_info(
+            &dst_id,
+            Some(report.usage.logical_bytes),
+            Some(report.usage.allocated_bytes),
+            &[],
+        )?;
+        Ok(CloneDiskResponse {
+            disk: Some(info),
+            clone_method: map_clone_method(report.method) as i32,
+        })
+    }
+
+    /// Roll back a detached persistent disk to a previously taken snapshot (`RollbackDisk`).
+    ///
+    /// # Errors
+    /// Rejects attached disks with [`SandboxError::FailedPrecondition`].
+    pub async fn rollback_disk(
+        &self,
+        raw_disk_id: &str,
+        raw_snap_id: &str,
+    ) -> Result<RollbackDiskResponse, SandboxError> {
+        if raw_disk_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "disk_id must not be empty".to_string(),
+            ));
+        }
+        if raw_snap_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "snapshot_id must not be empty".to_string(),
+            ));
+        }
+        let disk_id = DiskId::try_new(raw_disk_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk_id: {e}")))?;
+        let snap_id = SnapshotId::try_new(raw_snap_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid snapshot_id: {e}")))?;
+
+        let _maint = self.acquire_maint(
+            disk_id.as_str(),
+            "rollback",
+            true,
+            "cannot rollback attached disk; remove or detach the sandbox first",
+        )?;
+
+        let store = Arc::clone(&self.store);
+        let disk_id_clone = disk_id.clone();
+        let snap_id_clone = snap_id.clone();
+        let (report, snaps) = run_blocking(move || {
+            let report = store
+                .rollback(&disk_id_clone, &snap_id_clone)
+                .map_err(map_disk_error)?;
+            let snaps = store
+                .list_snapshots(&disk_id_clone)
+                .map_err(map_disk_error)?;
+            Ok::<_, SandboxError>((report, snaps))
+        })
+        .await?;
+
+        let snap_names: Vec<String> = snaps.into_iter().map(|s| s.as_str().to_string()).collect();
+        let info = self.build_disk_info(
+            &disk_id,
+            Some(report.usage.logical_bytes),
+            Some(report.usage.allocated_bytes),
+            &snap_names,
+        )?;
+        Ok(RollbackDiskResponse {
+            disk: Some(info),
+            clone_method: map_clone_method(report.method) as i32,
+        })
+    }
+
+    fn acquire_maint(
+        &self,
+        disk_id: &str,
+        op: &'static str,
+        require_fully_detached: bool,
+        busy_msg: &'static str,
+    ) -> Result<MaintGuard, SandboxError> {
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| SandboxError::Internal("disk lease lock poisoned".to_string()))?;
+        let entry = guard.entry(disk_id.to_string()).or_default();
+        if let Some(existing_op) = entry.maint_op {
+            return Err(SandboxError::FailedPrecondition(format!(
+                "disk '{disk_id}' is busy with `{existing_op}`"
+            )));
+        }
+        match &entry.attachment {
+            None => {}
+            Some(AttachmentState::ReadWrite { .. }) => {
+                return Err(SandboxError::FailedPrecondition(busy_msg.to_string()));
+            }
+            Some(AttachmentState::ReadOnly { .. }) if require_fully_detached => {
+                return Err(SandboxError::FailedPrecondition(busy_msg.to_string()));
+            }
+            Some(AttachmentState::ReadOnly { .. }) => {}
+        }
+        entry.maint_op = Some(op);
+        Ok(MaintGuard {
+            locks: Arc::clone(&self.locks),
+            disk_ids: vec![disk_id.to_string()],
+        })
+    }
+
+    fn acquire_maint_pair(
+        &self,
+        src_id: &str,
+        dst_id: &str,
+        op: &'static str,
+        allow_src_rw: bool,
+        busy_msg: &'static str,
+    ) -> Result<MaintGuard, SandboxError> {
+        let mut guard = self
+            .locks
+            .lock()
+            .map_err(|_| SandboxError::Internal("disk lease lock poisoned".to_string()))?;
+
+        // Check both before mutating either.
+        if let Some(src_entry) = guard.get(src_id) {
+            if let Some(existing_op) = src_entry.maint_op {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "disk '{src_id}' is busy with `{existing_op}`"
+                )));
+            }
+            if !allow_src_rw
+                && matches!(
+                    src_entry.attachment,
+                    Some(AttachmentState::ReadWrite { .. })
+                )
+            {
+                return Err(SandboxError::FailedPrecondition(busy_msg.to_string()));
+            }
+        }
+        if let Some(dst_entry) = guard.get(dst_id) {
+            if let Some(existing_op) = dst_entry.maint_op {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "disk '{dst_id}' is busy with `{existing_op}`"
+                )));
+            }
+            if dst_entry.attachment.is_some() {
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "destination disk '{dst_id}' is attached"
+                )));
+            }
+        }
+
+        // Only mark source under maintenance when cloning live (or always for delete protection).
+        guard.entry(src_id.to_string()).or_default().maint_op = Some(op);
+        guard.entry(dst_id.to_string()).or_default().maint_op = Some(op);
+        Ok(MaintGuard {
+            locks: Arc::clone(&self.locks),
+            disk_ids: vec![src_id.to_string(), dst_id.to_string()],
+        })
+    }
+
+    fn meta_path(&self, disk_id: &str) -> PathBuf {
+        self.meta_dir.join(format!("{disk_id}.json"))
+    }
+
+    fn read_meta(&self, disk_id: &str) -> Option<DiskSidecarMeta> {
+        let raw = fs::read(self.meta_path(disk_id)).ok()?;
+        serde_json::from_slice(&raw).ok()
+    }
+
+    fn write_meta(&self, disk_id: &str, meta: &DiskSidecarMeta) -> Result<(), SandboxError> {
+        let bytes = serde_json::to_vec_pretty(meta)
+            .map_err(|e| SandboxError::Internal(format!("failed to serialize disk meta: {e}")))?;
+        let path = self.meta_path(disk_id);
+        let tmp = self.meta_dir.join(format!(".{disk_id}.json.tmp"));
+        fs::write(&tmp, bytes)
+            .map_err(|e| SandboxError::Internal(format!("failed to write disk meta: {e}")))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| SandboxError::Internal(format!("failed to rename disk meta: {e}")))?;
+        Ok(())
+    }
+
+    fn remove_meta(&self, disk_id: &str) {
+        let _ = fs::remove_file(self.meta_path(disk_id));
+    }
+
+    fn attached_sandbox_id(&self, disk_id: &str) -> String {
+        let Ok(guard) = self.locks.lock() else {
+            return String::new();
+        };
+        match guard.get(disk_id).and_then(|s| s.attachment.as_ref()) {
+            Some(AttachmentState::ReadWrite { sandbox_id }) => sandbox_id.clone(),
+            Some(AttachmentState::ReadOnly { sandbox_ids }) => {
+                sandbox_ids.iter().next().cloned().unwrap_or_default()
+            }
+            None => String::new(),
+        }
+    }
+
+    fn build_disk_info(
+        &self,
+        disk_id: &DiskId,
+        logical_bytes: Option<u64>,
+        allocated_bytes: Option<u64>,
+        snapshots: &[String],
+    ) -> Result<DiskInfo, SandboxError> {
+        let (logical, allocated) = match (logical_bytes, allocated_bytes) {
+            (Some(l), Some(a)) => (l, a),
+            _ => {
+                let usage = self.store.disk_usage(disk_id).map_err(map_disk_error)?;
+                (usage.logical_bytes, usage.allocated_bytes)
+            }
+        };
+        let meta = self.read_meta(disk_id.as_str());
+        let created_at_unix_ms = meta
+            .as_ref()
+            .map(|m| m.created_at_unix_ms)
+            .filter(|&ts| ts > 0)
+            .unwrap_or_else(|| {
+                fs::metadata(self.store.disk_path(disk_id))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+            });
+
+        Ok(DiskInfo {
+            id: disk_id.as_str().to_string(),
+            logical_bytes: logical,
+            allocated_bytes: allocated,
+            created_at_unix_ms,
+            label: meta.map(|m| m.label).unwrap_or_default(),
+            attached_sandbox_id: self.attached_sandbox_id(disk_id.as_str()),
+            snapshots: snapshots.to_vec(),
+        })
+    }
+}
+
+fn clone_from_snapshot(
+    store: &DiskStore,
+    src_disk: &DiskId,
+    src_snap: &SnapshotId,
+    dst_disk: &DiskId,
+) -> Result<pumice_disk::CloneReport, SandboxError> {
+    let _dst_lock = store.acquire_lock(dst_disk).map_err(map_disk_error)?;
+    let snap_usage = store
+        .snapshot_usage(src_disk, src_snap)
+        .map_err(map_disk_error)?;
+    let cfg = store.config();
+    if let Some(max_logical) = cfg.max_disk_logical_bytes
+        && snap_usage.logical_bytes > max_logical
+    {
+        return Err(map_disk_error(DiskError::QuotaExceeded {
+            allocated_bytes: snap_usage.allocated_bytes,
+            logical_bytes: snap_usage.logical_bytes,
+            quota_bytes: max_logical,
+        }));
+    }
+
+    let snap_path = store.snapshot_path(src_disk, src_snap);
+    let dst_path = store.disk_path(dst_disk);
+    let report = clone_image(
+        &snap_path,
+        &dst_path,
+        OverwritePolicy::FailIfExists,
+        cfg.max_total_allocated_bytes,
+    )
+    .map_err(map_disk_error)?;
+
+    if let Some(limit) = cfg.max_total_allocated_bytes {
+        let total = store.total_allocated_bytes().map_err(map_disk_error)?;
+        if total > limit {
+            let _ = fs::remove_file(&dst_path);
+            return Err(map_disk_error(DiskError::QuotaExceeded {
+                allocated_bytes: total,
+                logical_bytes: report.usage.logical_bytes,
+                quota_bytes: limit,
+            }));
+        }
+    }
+
+    // Re-read usage via file_usage to ensure consistency.
+    let _ = file_usage(&dst_path, cfg.max_total_allocated_bytes).map_err(map_disk_error)?;
+    Ok(report)
+}
+
+/// Validate and normalize a guest mount path for [`PersistentDiskConfig`].
+///
+/// Defaults empty input to `/data` and rejects `/`, relative paths, `..`, `.`, `//`, and NUL bytes.
+///
+/// # Errors
+/// Returns [`SandboxError::InvalidArgument`] if the path is invalid.
+pub fn normalize_disk_mount_path(raw: &str) -> Result<String, SandboxError> {
+    if raw.is_empty() {
+        return Ok(DEFAULT_DISK_MOUNT_PATH.to_string());
+    }
+    validate_guest_path(raw).map_err(|e| SandboxError::InvalidArgument(e.to_string()))?;
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Err(SandboxError::InvalidArgument(
+            "disk.mount_path must not be root '/'".to_string(),
+        ));
+    }
+    if trimmed
+        .split('/')
+        .skip(1)
+        .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(SandboxError::InvalidArgument(format!(
+            "disk.mount_path must be normalized (no '//', '.', or '..'): {raw}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+const fn map_clone_method(method: CloneMethod) -> DiskCloneMethod {
+    match method {
+        CloneMethod::Reflink => DiskCloneMethod::Reflink,
+        CloneMethod::SparseCopy => DiskCloneMethod::SparseCopy,
+    }
+}
+
+/// Map a [`DiskError`] into the appropriate [`SandboxError`] status code.
+#[must_use]
+pub fn map_disk_error(err: DiskError) -> SandboxError {
+    match err {
+        DiskError::InvalidName(_)
+        | DiskError::InvalidSize(_)
+        | DiskError::InvalidFormatOption(_) => SandboxError::InvalidArgument(err.to_string()),
+        DiskError::NotFound(_) => SandboxError::NotFound(err.to_string()),
+        DiskError::AlreadyExists(_) | DiskError::Locked(_) | DiskError::FormatterUnavailable(_) => {
+            SandboxError::FailedPrecondition(err.to_string())
+        }
+        DiskError::QuotaExceeded { .. } => SandboxError::ResourceExhausted(err.to_string()),
+        DiskError::UnsafePath(_) | DiskError::FormatFailed { .. } | DiskError::Io { .. } => {
+            SandboxError::Internal(err.to_string())
+        }
+        other => SandboxError::Internal(other.to_string()),
+    }
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, SandboxError>
+where
+    F: FnOnce() -> Result<T, SandboxError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| SandboxError::Internal(format!("blocking disk task failed: {e}")))?
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn validates_mount_paths_and_rejects_traversal_or_root() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = DiskManager::open(tmp.path()).unwrap();
+
+        let default_spec = mgr
+            .validate_disk_config(&PersistentDiskConfig {
+                disk_id: "proj-a".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(default_spec.mount_path, "/data");
+
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "proj-a".into(),
+            mount_path: "/".into(),
+            read_only: false,
+        })
+        .unwrap_err();
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "proj-a".into(),
+            mount_path: "/data/../etc".into(),
+            read_only: false,
+        })
+        .unwrap_err();
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "proj-a".into(),
+            mount_path: "/data/./sub".into(),
+            read_only: false,
+        })
+        .unwrap_err();
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "proj-a".into(),
+            mount_path: "relative/path".into(),
+            read_only: false,
+        })
+        .unwrap_err();
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        })
+        .unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn single_writer_exclusivity_ro_sharing_and_lifecycle_guards() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = Arc::new(DiskManager::open(tmp.path()).unwrap());
+
+        let created = mgr
+            .create_disk("work", 8 * 1024 * 1024, "worklabel".into())
+            .await
+            .unwrap()
+            .disk
+            .unwrap();
+        assert_eq!(created.id, "work");
+        assert_eq!(created.label, "worklabel");
+        assert_eq!(created.logical_bytes, 8 * 1024 * 1024);
+
+        let rw_spec = mgr
+            .validate_disk_config(&PersistentDiskConfig {
+                disk_id: "work".into(),
+                mount_path: "/data".into(),
+                read_only: false,
+            })
+            .unwrap()
+            .unwrap();
+        let ro_spec = mgr
+            .validate_disk_config(&PersistentDiskConfig {
+                disk_id: "work".into(),
+                mount_path: "/data".into(),
+                read_only: true,
+            })
+            .unwrap()
+            .unwrap();
+
+        // RW lease blocks second RW, RO, delete, snapshot, rollback, and live clone.
+        let (_p1, rw_lease) = mgr.acquire_attachment(&rw_spec, "sb-1").unwrap();
+        assert!(matches!(
+            mgr.acquire_attachment(&rw_spec, "sb-2").unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.acquire_attachment(&ro_spec, "sb-2").unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.delete_disk("work").await.unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.snapshot_disk("work", "s1").await.unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.clone_disk("work", "", "work-clone").await.unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+
+        drop(rw_lease);
+
+        // Snapshot works once detached, and multiple RO readers can attach concurrently.
+        let snap = mgr.snapshot_disk("work", "s1").await.unwrap();
+        assert_eq!(snap.snapshot_id, "s1");
+
+        let (_p2, ro_lease_1) = mgr.acquire_attachment(&ro_spec, "sb-ro-1").unwrap();
+        let (_p3, ro_lease_2) = mgr.acquire_attachment(&ro_spec, "sb-ro-2").unwrap();
+        assert!(matches!(
+            mgr.acquire_attachment(&rw_spec, "sb-rw").unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.delete_disk("work").await.unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        assert!(matches!(
+            mgr.rollback_disk("work", "s1").await.unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+
+        // Cloning from snapshot works even while RO-attached.
+        let cloned = mgr
+            .clone_disk("work", "s1", "work-from-snap")
+            .await
+            .unwrap();
+        assert_eq!(cloned.disk.unwrap().id, "work-from-snap");
+
+        drop(ro_lease_1);
+        drop(ro_lease_2);
+
+        mgr.rollback_disk("work", "s1").await.unwrap();
+        mgr.delete_disk("work").await.unwrap();
+        mgr.delete_disk("work-from-snap").await.unwrap();
+    }
+}

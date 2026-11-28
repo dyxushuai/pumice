@@ -6,20 +6,22 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pumice_proto::v1::SandboxInfo;
-use tracing::info;
+use pumice_proto::v1::{SandboxDiskInfo, SandboxInfo};
+use tracing::{info, warn};
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
+use crate::disk_manager::ValidatedDiskSpec;
 use crate::doctor::{
     RootfsFsMode, VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets_with_fs,
 };
 use crate::proxy_manager::{GUEST_LOOPBACK_PROXY_URL, ValidatedNetworkSpec};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
+use crate::sandbox_io::{install_mitm_ca, mount_guest_disk, unmount_guest_disk};
 use crate::sandbox_state::{
     CreateSandboxParams, ForkSandboxParams, SandboxError, SandboxPhase, short_uuid,
 };
-use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US};
+use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US, DataDriveConfig, DriveOverride};
 use crate::workspace_cas::ValidatedWorkspaceSpec;
 
 impl SandboxManager {
@@ -95,6 +97,7 @@ impl SandboxManager {
             kernel_cmdline: verified.kernel_cmdline.clone(),
             rootfs_path: verified.rootfs_path.clone(),
             spin_window_us: DEFAULT_SPIN_WINDOW_US,
+            data_drive: None,
         };
 
         let result = async {
@@ -146,6 +149,8 @@ impl SandboxManager {
                 default_env: verified.default_env.clone(),
                 default_cwd: verified.default_cwd.clone().unwrap_or_default(),
                 is_default_baseline: true,
+                has_data_drive: false,
+                data_drive_read_only: false,
                 snapshot_path: snap_path,
                 mem_file_path: mem_path,
                 ref_count: 0,
@@ -185,6 +190,18 @@ impl SandboxManager {
             Some(cfg) => self.workspaces.validate_workspace_config(cfg)?,
             None => None,
         };
+        let disk_spec = match params.disk.as_ref() {
+            Some(cfg) => self.disks.validate_disk_config(cfg)?,
+            None => None,
+        };
+        if let (Some(ws), Some(disk)) = (&workspace_spec, &disk_spec)
+            && ws.mount_path == disk.mount_path
+        {
+            return Err(SandboxError::InvalidArgument(format!(
+                "workspace.mount_path and disk.mount_path cannot both be `{}`",
+                ws.mount_path
+            )));
+        }
 
         self.require_vmm_prereqs()?;
         let vcpu_count = if params.vcpu_count == 0 {
@@ -209,7 +226,8 @@ impl SandboxManager {
         let use_warm = !explicit_cold
             && (explicit_warm || self.config.warm_create)
             && params.assets_dir.is_none()
-            && params.env.is_empty();
+            && params.env.is_empty()
+            && disk_spec.is_none();
 
         if use_warm {
             let baseline = self
@@ -224,9 +242,11 @@ impl SandboxManager {
                         prewarm_hot_pages: false,
                         network: None,
                         workspace: None,
+                        disk: None,
                     },
                     network_spec,
                     workspace_spec,
+                    None,
                 )
                 .await;
         }
@@ -246,18 +266,39 @@ impl SandboxManager {
             params.boot_timeout_ms
         });
 
+        let disk_attachment = match disk_spec {
+            Some(ref d) => {
+                let (host_path, lease) = self.disks.acquire_attachment(d, &sandbox_id)?;
+                let info = SandboxDiskInfo {
+                    disk_id: d.disk_id.as_str().to_string(),
+                    mount_path: d.mount_path.clone(),
+                    read_only: d.read_only,
+                    device_path: "/dev/vda".to_string(),
+                };
+                Some((info, lease, host_path))
+            }
+            None => None,
+        };
+
         let mut default_env = verified.default_env.clone();
         default_env.extend(params.env);
         let proxy_reg = match network_spec {
-            Some(spec) => Some(
-                self.proxies
-                    .register(&sandbox_id, spec)
-                    .await?
-                    .with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL),
-            ),
+            Some(spec) => match self.proxies.register(&sandbox_id, spec).await {
+                Ok(reg) => Some(reg.with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL)),
+                Err(err) => {
+                    drop(disk_attachment);
+                    return Err(err);
+                }
+            },
             None => None,
         };
         let has_network = proxy_reg.is_some();
+        let mitm_install = proxy_reg.as_ref().filter(|r| r.info.mitm_enabled).map(|r| {
+            (
+                r.info.mitm_ca_guest_path.clone(),
+                r.info.mitm_ca_cert_pem.clone(),
+            )
+        });
 
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
@@ -270,6 +311,7 @@ impl SandboxManager {
             params.labels,
             &verified,
         ) {
+            drop(disk_attachment);
             self.proxies.unregister(&sandbox_id).await;
             return Err(err);
         }
@@ -279,9 +321,28 @@ impl SandboxManager {
             if let Ok(mut guard) = self.sandboxes.write() {
                 guard.remove(&sandbox_id);
             }
+            drop(disk_attachment);
             self.proxies.unregister(&sandbox_id).await;
             return Err(err);
         }
+
+        let (data_drive, disk_info_for_mount) = match disk_attachment {
+            Some((info, lease, host_path)) => {
+                if let Err(err) = self.attach_disk(&sandbox_id, info.clone(), lease) {
+                    if let Ok(mut guard) = self.sandboxes.write() {
+                        guard.remove(&sandbox_id);
+                    }
+                    self.proxies.unregister(&sandbox_id).await;
+                    return Err(err);
+                }
+                let drive = DataDriveConfig {
+                    path_on_host: host_path,
+                    is_read_only: info.read_only,
+                };
+                (Some(drive), Some(info))
+            }
+            None => (None, None),
+        };
 
         let boot_res = async {
             let vmm = Arc::new(
@@ -303,6 +364,7 @@ impl SandboxManager {
                 kernel_cmdline,
                 rootfs_path: verified.rootfs_path.clone(),
                 spin_window_us: DEFAULT_SPIN_WINDOW_US,
+                data_drive,
             };
             vmm.configure_and_start_cold(&cfg)
                 .await
@@ -317,6 +379,14 @@ impl SandboxManager {
                 .wait_agent_ready(boot_timeout)
                 .await
                 .map_err(|e| SandboxError::DeadlineExceeded(e.to_string()))?;
+
+            if let Some(ref disk) = disk_info_for_mount {
+                mount_guest_disk(&console, &disk.mount_path, disk.read_only).await?;
+            }
+            if let Some((ref ca_path, ref ca_pem)) = mitm_install {
+                install_mitm_ca(&console, ca_path, ca_pem).await?;
+            }
+
             Ok::<Arc<ConsoleClient>, SandboxError>(console)
         }
         .await;
@@ -380,7 +450,19 @@ impl SandboxManager {
             Some(cfg) => self.workspaces.validate_workspace_config(cfg)?,
             None => None,
         };
-        self.fork_sandbox_with_validated(params, network_spec, workspace_spec)
+        let disk_spec = match params.disk.as_ref() {
+            Some(cfg) => self.disks.validate_disk_config(cfg)?,
+            None => None,
+        };
+        if let (Some(ws), Some(disk)) = (&workspace_spec, &disk_spec)
+            && ws.mount_path == disk.mount_path
+        {
+            return Err(SandboxError::InvalidArgument(format!(
+                "workspace.mount_path and disk.mount_path cannot both be `{}`",
+                ws.mount_path
+            )));
+        }
+        self.fork_sandbox_with_validated(params, network_spec, workspace_spec, disk_spec)
             .await
     }
 
@@ -389,10 +471,39 @@ impl SandboxManager {
         params: ForkSandboxParams,
         network_spec: Option<ValidatedNetworkSpec>,
         workspace_spec: Option<ValidatedWorkspaceSpec>,
+        disk_spec: Option<ValidatedDiskSpec>,
     ) -> Result<(SandboxInfo, u64), SandboxError> {
         self.require_vmm_prereqs()?;
         let started = Instant::now();
         let cp = self.checkpoints.acquire_ref(&params.checkpoint_id)?;
+        match (cp.has_data_drive, disk_spec.as_ref()) {
+            (false, Some(_)) => {
+                self.checkpoints.release_ref(&cp.id);
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "checkpoint '{}' does not have a persistent data drive; fork without disk or \
+                     create a cold sandbox with disk",
+                    cp.id
+                )));
+            }
+            (true, None) => {
+                self.checkpoints.release_ref(&cp.id);
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "checkpoint '{}' was captured with an attached data drive and requires a \
+                     PersistentDiskConfig on fork",
+                    cp.id
+                )));
+            }
+            (true, Some(d)) if d.read_only != cp.data_drive_read_only => {
+                self.checkpoints.release_ref(&cp.id);
+                return Err(SandboxError::FailedPrecondition(format!(
+                    "checkpoint '{}' data drive read_only={} cannot be changed to read_only={} on \
+                     fork",
+                    cp.id, cp.data_drive_read_only, d.read_only
+                )));
+            }
+            _ => {}
+        }
+
         let sandbox_id = format!("sb-{}", short_uuid());
         // Match the `VirtioConsole` epoch persisted in the checkpoint so guest replies are
         // accepted.
@@ -409,9 +520,17 @@ impl SandboxManager {
             default_cwd: (!cp.default_cwd.is_empty()).then(|| cp.default_cwd.clone()),
         };
 
-        let proxy_reg = match network_spec {
-            Some(spec) => match self.proxies.register(&sandbox_id, spec).await {
-                Ok(reg) => Some(reg.with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL)),
+        let disk_attachment = match disk_spec {
+            Some(ref d) => match self.disks.acquire_attachment(d, &sandbox_id) {
+                Ok((host_path, lease)) => {
+                    let info = SandboxDiskInfo {
+                        disk_id: d.disk_id.as_str().to_string(),
+                        mount_path: d.mount_path.clone(),
+                        read_only: d.read_only,
+                        device_path: "/dev/vda".to_string(),
+                    };
+                    Some((info, lease, host_path))
+                }
                 Err(err) => {
                     self.checkpoints.release_ref(&cp.id);
                     return Err(err);
@@ -419,7 +538,25 @@ impl SandboxManager {
             },
             None => None,
         };
+
+        let proxy_reg = match network_spec {
+            Some(spec) => match self.proxies.register(&sandbox_id, spec).await {
+                Ok(reg) => Some(reg.with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL)),
+                Err(err) => {
+                    drop(disk_attachment);
+                    self.checkpoints.release_ref(&cp.id);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
         let has_network = proxy_reg.is_some();
+        let mitm_install = proxy_reg.as_ref().filter(|r| r.info.mitm_enabled).map(|r| {
+            (
+                r.info.mitm_ca_guest_path.clone(),
+                r.info.mitm_ca_cert_pem.clone(),
+            )
+        });
 
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
@@ -432,6 +569,7 @@ impl SandboxManager {
             params.labels,
             &verified_stub,
         ) {
+            drop(disk_attachment);
             self.proxies.unregister(&sandbox_id).await;
             self.checkpoints.release_ref(&cp.id);
             return Err(err);
@@ -442,19 +580,41 @@ impl SandboxManager {
             if let Ok(mut guard) = self.sandboxes.write() {
                 guard.remove(&sandbox_id);
             }
+            drop(disk_attachment);
             self.proxies.unregister(&sandbox_id).await;
             self.checkpoints.release_ref(&cp.id);
             return Err(err);
         }
 
+        let (drive_overrides, disk_info_for_mount) = match disk_attachment {
+            Some((info, lease, host_path)) => {
+                if let Err(err) = self.attach_disk(&sandbox_id, info.clone(), lease) {
+                    if let Ok(mut guard) = self.sandboxes.write() {
+                        guard.remove(&sandbox_id);
+                    }
+                    self.proxies.unregister(&sandbox_id).await;
+                    self.checkpoints.release_ref(&cp.id);
+                    return Err(err);
+                }
+                let overrides = vec![DriveOverride {
+                    drive_id: "data".to_string(),
+                    path_on_host: host_path,
+                }];
+                (overrides, Some(info))
+            }
+            None => (Vec::new(), None),
+        };
+
         let fork_res = async {
-            if let Some(standby) = self.spare_pool.acquire_standby(&cp.id).await {
+            let console = if drive_overrides.is_empty()
+                && let Some(standby) = self.spare_pool.acquire_standby(&cp.id).await
+            {
                 let vmm = Arc::new(standby.vmm);
                 self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
                 vmm.resume()
                     .await
                     .map_err(|e| SandboxError::Internal(e.to_string()))?;
-                Ok::<Arc<ConsoleClient>, SandboxError>(standby.console)
+                standby.console
             } else {
                 let vmm = Arc::new(
                     self.spare_pool
@@ -464,9 +624,15 @@ impl SandboxManager {
                 );
                 self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
 
-                vmm.load_snapshot(&cp.snapshot_path, &cp.mem_file_path, true)
-                    .await
-                    .map_err(|e| SandboxError::Internal(e.to_string()))?;
+                vmm.load_snapshot_with_overrides(
+                    &cp.snapshot_path,
+                    &cp.mem_file_path,
+                    true,
+                    params.prewarm_hot_pages,
+                    &drive_overrides,
+                )
+                .await
+                .map_err(|e| SandboxError::Internal(e.to_string()))?;
 
                 let console = Arc::new(
                     ConsoleClient::connect_with_retry(vmm.ctrl_sock(), Duration::from_secs(5))
@@ -477,14 +643,24 @@ impl SandboxManager {
                 console.ping(AGENT_PING_TIMEOUT).await.map_err(|e| {
                     SandboxError::Internal(format!("post-fork agent ping failed: {e}"))
                 })?;
-                self.spare_pool.prewarm_checkpoint(
-                    cp.id.clone(),
-                    cp.snapshot_path.clone(),
-                    cp.mem_file_path.clone(),
-                    cp.epoch_id,
-                );
-                Ok::<Arc<ConsoleClient>, SandboxError>(console)
+                if !cp.has_data_drive {
+                    self.spare_pool.prewarm_checkpoint(
+                        cp.id.clone(),
+                        cp.snapshot_path.clone(),
+                        cp.mem_file_path.clone(),
+                        cp.epoch_id,
+                    );
+                }
+                console
+            };
+
+            if let Some(ref disk) = disk_info_for_mount {
+                mount_guest_disk(&console, &disk.mount_path, disk.read_only).await?;
             }
+            if let Some((ref ca_path, ref ca_pem)) = mitm_install {
+                install_mitm_ca(&console, ca_path, ca_pem).await?;
+            }
+            Ok::<Arc<ConsoleClient>, SandboxError>(console)
         }
         .await;
 
@@ -545,6 +721,8 @@ impl SandboxManager {
         let started = Instant::now();
         let (
             vmm,
+            console,
+            disk_info,
             parent_checkpoint_id,
             vcpu_count,
             mem_size_mib,
@@ -571,6 +749,8 @@ impl SandboxManager {
                 .transition_to(SandboxPhase::Checkpointing, sandbox_id)?;
             (
                 vmm,
+                entry.console.clone(),
+                entry.disk_info.clone(),
                 entry.parent_checkpoint_id.clone(),
                 entry.vcpu_count,
                 entry.mem_size_mib,
@@ -582,10 +762,17 @@ impl SandboxManager {
             )
         };
 
+        if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref()) {
+            unmount_guest_disk(c, &disk.mount_path).await;
+        }
+
         let cp_id = format!("cp-{}", short_uuid());
         let (snap_path, mem_path) = match self.checkpoints.prepare_checkpoint_paths(&cp_id) {
             Ok(paths) => paths,
             Err(err) => {
+                if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref()) {
+                    let _ = mount_guest_disk(c, &disk.mount_path, disk.read_only).await;
+                }
                 if let Ok(mut guard) = self.sandboxes.write()
                     && let Some(entry) = guard.get_mut(sandbox_id)
                     && entry.phase == SandboxPhase::Checkpointing
@@ -618,6 +805,17 @@ impl SandboxManager {
             self.proxies.unregister(sandbox_id).await;
             self.mark_failed_with_reason(sandbox_id, reason.clone());
             return Err(SandboxError::Internal(reason));
+        }
+
+        if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
+            && let Err(err) = mount_guest_disk(c, &disk.mount_path, disk.read_only).await
+        {
+            warn!(
+                sandbox_id,
+                mount_path = %disk.mount_path,
+                error = %err,
+                "failed to re-mount persistent disk after checkpoint resume"
+            );
         }
 
         // VMM resumed cleanly; transition Checkpointing -> Ready before returning any snapshot
@@ -654,6 +852,8 @@ impl SandboxManager {
             default_env,
             default_cwd,
             is_default_baseline: false,
+            has_data_drive: disk_info.is_some(),
+            data_drive_read_only: disk_info.as_ref().is_some_and(|d| d.read_only),
             snapshot_path: snap_path.clone(),
             mem_file_path: mem_path,
             ref_count: 0,

@@ -1125,6 +1125,8 @@ async fn grpc_rollback_invalidates_workspace_sync_and_type_change_incremental_sy
             default_env: HashMap::new(),
             default_cwd: String::new(),
             is_default_baseline: false,
+            has_data_drive: false,
+            data_drive_read_only: false,
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
@@ -1389,8 +1391,8 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
     // 2. Run inside real Linux guest:
     //    - Verify env has guest loopback proxy + placeholder (NEVER real secret)
     //    - Verify `/workspace/hello.txt` exists without FUSE, then edit it
-    //    - Connect to `http://127.0.0.1:3128` -> allowlisted upstream receives injected real
-    //      secret and echoed secret is scrubbed back to placeholder before guest reads
+    //    - Connect to `http://127.0.0.1:3128` -> allowlisted upstream receives injected real secret
+    //      and echoed secret is scrubbed back to placeholder before guest reads
     //    - Unlisted host & 169.254.169.254 return 403
     let guest_script = format!(
         "set -eu\n\
@@ -1485,7 +1487,8 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
         .expect("missing LARGE_LEN");
     assert!(
         large_len > 320 * 1024,
-        "expected >320 KiB response through Port 1 credit replenishment, got {large_len}: {large_section}"
+        "expected >320 KiB response through Port 1 credit replenishment, got {large_len}: \
+         {large_section}"
     );
     assert!(
         connect_allow_section.contains("HTTP/1.1 200")
@@ -1608,8 +1611,8 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
         "offline sandbox tunnel should fail closed: {child_out}"
     );
 
-    // 5. Fork a networked child from `cp`, verify tunnel works, perform `PUT /vm/rollback`,
-    //    and verify post-rollback tunnel works cleanly on the new `epoch_id`.
+    // 5. Fork a networked child from `cp`, verify tunnel works, perform `PUT /vm/rollback`, and
+    //    verify post-rollback tunnel works cleanly on the new `epoch_id`.
     let net_child = client
         .fork_sandbox(ForkSandboxRequest {
             checkpoint_id: cp.id.clone(),
@@ -1627,7 +1630,9 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
     assert_ne!(child_placeholder, real_secret);
 
     let pre_rb_cmd = format!(
-        "printf 'GET http://{upstream_addr}/pre-rb HTTP/1.1\\r\\nHost: {upstream_addr}\\r\\nAuthorization: Bearer %s\\r\\nConnection: close\\r\\n\\r\\n' \"$OPENAI_API_KEY\" | nc 127.0.0.1 3128"
+        "printf 'GET http://{upstream_addr}/pre-rb HTTP/1.1\\r\\nHost: \
+         {upstream_addr}\\r\\nAuthorization: Bearer %s\\r\\nConnection: close\\r\\n\\r\\n' \
+         \"$OPENAI_API_KEY\" | nc 127.0.0.1 3128"
     );
     let mut pre_rb_stream = client
         .run_command(RunCommandRequest {
@@ -1661,7 +1666,9 @@ async fn live_kvm_e2e_network_secret_placeholder_workspace_sync_and_checkpoint_s
     assert!(rb.epoch_id > net_child.epoch_id);
 
     let post_rb_cmd = format!(
-        "printf 'GET http://{upstream_addr}/post-rb HTTP/1.1\\r\\nHost: {upstream_addr}\\r\\nAuthorization: Bearer %s\\r\\nConnection: close\\r\\n\\r\\n' \"$OPENAI_API_KEY\" | nc 127.0.0.1 3128"
+        "printf 'GET http://{upstream_addr}/post-rb HTTP/1.1\\r\\nHost: \
+         {upstream_addr}\\r\\nAuthorization: Bearer %s\\r\\nConnection: close\\r\\n\\r\\n' \
+         \"$OPENAI_API_KEY\" | nc 127.0.0.1 3128"
     );
     let mut post_rb_stream = client
         .run_command(RunCommandRequest {
