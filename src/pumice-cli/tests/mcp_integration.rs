@@ -907,6 +907,20 @@ async fn mcp_workspace_end_to_end_real_daemon_and_64k_bounding() {
 
     let mut mcp = McpHarness::spawn(&sock);
 
+    // Empty host_path must be rejected rather than resolving to cwd.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 100,
+        "method": "tools/call",
+        "params": {
+            "name": "workspace_snapshot",
+            "arguments": { "host_path": "", "branch": "empty-bad" }
+        }
+    }))
+    .await;
+    let bad_snap = mcp.recv().await;
+    assert_eq!(bad_snap["result"]["isError"], true);
+
     // 1. workspace_snapshot
     let snap = mcp
         .call_tool(
@@ -990,13 +1004,31 @@ async fn mcp_workspace_end_to_end_real_daemon_and_64k_bounding() {
             .contains("truncated")
     );
 
-    // 6. workspace_merge_back (dry_run, then new-branch in real Git repo)
+    // max_output_bytes: 0 must bound entries and patch strictly to empty + truncated.
+    let diff_zero = mcp
+        .call_tool(
+            60,
+            "workspace_diff",
+            json!({
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "include_patch": true,
+                "max_output_bytes": 0
+            }),
+        )
+        .await;
+    assert_eq!(diff_zero["entries"].as_array().unwrap().len(), 0);
+    assert_eq!(diff_zero["entries_total"], 2);
+    assert_eq!(diff_zero["entries_truncated"], true);
+    assert_eq!(diff_zero["patch_truncated"], true);
+    assert_eq!(diff_zero["truncated"], true);
+
+    // 6. workspace_merge_back (dry_run with omitted base_ref, drift check, then new-branch)
     let dry = mcp
         .call_tool(
             7,
             "workspace_merge_back",
             json!({
-                "base_ref": "main",
                 "target_ref": "agent-mcp",
                 "host_dir": repo_dir.to_str().unwrap(),
                 "dry_run": true
@@ -1006,6 +1038,56 @@ async fn mcp_workspace_end_to_end_real_daemon_and_64k_bounding() {
     assert_eq!(dry["dry_run"], true);
     assert_eq!(dry["applied"], false);
     assert_eq!(dry["patch_truncated"], true);
+    assert_eq!(dry["drift_truncated"], false);
+
+    // External host drift under `fail_on_any_drift` must fail cleanly on a plain copy of repo.
+    let drift_dir = tmp.path().join("drift-host");
+    fs::create_dir_all(&drift_dir).unwrap();
+    fs::write(
+        drift_dir.join("main.rs"),
+        "fn main() { println!(\"v1\"); }\n",
+    )
+    .unwrap();
+    fs::write(drift_dir.join("untracked_host_edit.txt"), "drift\n").unwrap();
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 70,
+        "method": "tools/call",
+        "params": {
+            "name": "workspace_merge_back",
+            "arguments": {
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "host_dir": drift_dir.to_str().unwrap(),
+                "drift_policy": "fail_on_any_drift"
+            }
+        }
+    }))
+    .await;
+    let drift_err = mcp.recv().await;
+    assert_eq!(drift_err["result"]["isError"], true);
+
+    // Dry-run with conflicting host file returns bounded drift details cleanly.
+    fs::write(drift_dir.join("lib.rs"), "pub fn ok() -> bool { false }\n").unwrap();
+    let drift_dry = mcp
+        .call_tool(
+            71,
+            "workspace_merge_back",
+            json!({
+                "base_ref": "main",
+                "target_ref": "agent-mcp",
+                "host_dir": drift_dir.to_str().unwrap(),
+                "dry_run": true,
+                "drift_policy": "fail_on_conflict",
+                "max_output_bytes": 10
+            }),
+        )
+        .await;
+    assert_eq!(drift_dry["applied"], false);
+    assert_eq!(drift_dry["conflicting_drift_total"], 1);
+    assert_eq!(drift_dry["non_conflicting_drift_total"], 1);
+    assert_eq!(drift_dry["drift_truncated"], true);
+    assert_eq!(drift_dry["truncated"], true);
 
     let merged = mcp
         .call_tool(

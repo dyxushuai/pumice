@@ -48,6 +48,7 @@ from pumice.types import (
     WorkspaceSyncToResult,
     build_checkpoint_tree,
     resolve_network_config,
+    resolve_non_empty_host_path,
 )
 
 T = TypeVar("T")
@@ -110,6 +111,16 @@ class Sandbox:
         self.info = self._client.get(self.id)
         return self.info
 
+    def _validate_run_env(self, env: Mapping[str, str] | None) -> None:
+        if not env or self.info.network is None:
+            return
+        for secret_name in self.info.network.secret_names:
+            if secret_name in env:
+                raise ValueError(
+                    f"env var {secret_name!r} conflicts with declared secret placeholder; "
+                    "remove it from run env so real credentials never enter the guest"
+                )
+
     def run(
         self,
         argv: Sequence[str],
@@ -118,6 +129,7 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         timeout_ms: int = 0,
     ) -> RunResult:
+        self._validate_run_env(env)
         return self._client.run(self.id, argv, cwd=cwd, env=env, timeout_ms=timeout_ms)
 
     def run_stream(
@@ -128,6 +140,7 @@ class Sandbox:
         env: Mapping[str, str] | None = None,
         timeout_ms: int = 0,
     ) -> Iterator[RunEvent]:
+        self._validate_run_env(env)
         return self._client.run_stream(self.id, argv, cwd=cwd, env=env, timeout_ms=timeout_ms)
 
     def rollback(self) -> RollbackResult:
@@ -910,7 +923,7 @@ class PumiceClient:
         author: str = "",
         git_repo: bool = False,
     ) -> WorkspaceSnapshotResult:
-        resolved = os.path.abspath(os.fspath(host_path))
+        resolved = resolve_non_empty_host_path(host_path, field_name="host_path")
         try:
             resp = self._stub.SnapshotWorkspace(
                 pb.SnapshotWorkspaceRequest(
@@ -1045,7 +1058,7 @@ class PumiceClient:
         author_name: str = "",
         author_email: str = "",
     ) -> WorkspaceMergeBackResult:
-        resolved_dir = os.path.abspath(os.fspath(host_dir))
+        resolved_dir = resolve_non_empty_host_path(host_dir, field_name="host_dir")
         if git_mode == WorkspaceGitMergeMode.NEW_BRANCH and not git_branch:
             raise ValueError("git_branch is required when git_mode is NEW_BRANCH")
         try:

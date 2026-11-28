@@ -1237,12 +1237,30 @@ def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Pat
             host_env_var="X",
             host_file_path="/tmp/x",
         )
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        SecretPlaceholderConfig(
+            name="API_KEY", allowed_hosts="api.openai.com", host_env_var="X"  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        SecretPlaceholderConfig(name="API_KEY", allowed_hosts=["  "], host_env_var="X")
+    with pytest.raises(ValueError, match="whitespace"):
+        SecretPlaceholderConfig(name="API_KEY", allowed_hosts=["api.openai.com"], host_env_var="  ")
+    with pytest.raises(ValueError, match="allowed_hosts"):
+        NetworkConfig(allowed_hosts="example.com")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="empty entries"):
+        NetworkConfig(allowed_hosts=[""])
     with pytest.raises(ValueError, match="enabled must be True"):
         NetworkConfig(enabled=False, allowed_hosts=["example.com"])
     with pytest.raises(ValueError, match="branch or host_repo_path"):
         WorkspaceConfig()
+    with pytest.raises(ValueError, match="whitespace"):
+        WorkspaceConfig(branch="   ")
 
     with PumiceClient(sock_path) as client:
+        with pytest.raises(ValueError, match="host_path must not be empty"):
+            client.workspace_snapshot("", branch="main")
+        with pytest.raises(ValueError, match="host_dir must not be empty"):
+            client.workspace_merge_back("main", "feat", "   ")
         with pytest.raises(ValueError, match="conflicts with declared secret"):
             client.create(
                 env={"OPENAI_API_KEY": "sk-must-reject"},
@@ -1254,6 +1272,19 @@ def test_path_b_client_side_zero_trust_validation(mock_uds_server, tmp_path: Pat
                     )
                 ],
             )
+        with client.create(
+            secret_placeholders=[
+                SecretPlaceholderConfig(
+                    name="OPENAI_API_KEY",
+                    allowed_hosts=["api.openai.com"],
+                    host_env_var="HOST_OPENAI",
+                )
+            ],
+        ) as sb:
+            with pytest.raises(ValueError, match="conflicts with declared secret"):
+                sb.run(["/bin/echo", "hi"], env={"OPENAI_API_KEY": "sk-leak"})
+            with pytest.raises(ValueError, match="conflicts with declared secret"):
+                sb.run_stream(["/bin/echo", "hi"], env={"OPENAI_API_KEY": "sk-leak"})
         with pytest.raises(ValueError, match="git_branch is required"):
             client.workspace_merge_back(
                 "main",
@@ -1376,6 +1407,24 @@ async def test_async_path_b_network_and_workspace_lifecycle(mock_uds_server, tmp
 
             pull = await sb.workspace_pull("async-agent", message="async edit")
             assert pull.file_count == 2
+
+            with pytest.raises(ValueError, match="conflicts with declared secret"):
+                await sb.run(["/bin/echo", "hi"], env={"ANTHROPIC_API_KEY": "sk-leak"})
+
+            c0 = await sb.checkpoint(name="async-c0")
+            async with await client.fork(
+                c0.id,
+                name="async-fork-path-b",
+                network=NetworkConfig(enabled=True, allowed_hosts=["pypi.org:443"]),
+                workspace=WorkspaceConfig(branch="async-agent"),
+            ) as forked:
+                assert forked.network is not None and forked.network.enabled
+                assert forked.workspace is not None and forked.workspace.branch == "async-agent"
+
+        with pytest.raises(ValueError, match="host_path must not be empty"):
+            await client.workspace_snapshot("", branch="main")
+        with pytest.raises(ValueError, match="host_dir must not be empty"):
+            await client.workspace_merge_back("main", "async-agent", "")
 
         diff = await client.workspace_diff("main", "async-agent", include_patch=True)
         assert diff.stats.added == 1

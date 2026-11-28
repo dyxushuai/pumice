@@ -78,12 +78,20 @@ class SecretPlaceholderConfig:
             raise ValueError(
                 f"SecretPlaceholderConfig.name {self.name!r} conflicts with reserved proxy env var"
             )
-        if not self.allowed_hosts:
+        if isinstance(self.allowed_hosts, (str, bytes)):
             raise ValueError(
-                f"SecretPlaceholderConfig {self.name!r} must declare at least one allowed_hosts entry"
+                "SecretPlaceholderConfig.allowed_hosts must be a sequence of host strings, not a bare string"
             )
-        has_env = bool(self.host_env_var)
-        has_file = bool(self.host_file_path)
+        if not self.allowed_hosts or any(not h or not h.strip() for h in self.allowed_hosts):
+            raise ValueError(
+                f"SecretPlaceholderConfig {self.name!r} must declare at least one non-empty allowed_hosts entry"
+            )
+        has_env = bool(self.host_env_var and self.host_env_var.strip())
+        has_file = bool(self.host_file_path and self.host_file_path.strip())
+        if (self.host_env_var and not has_env) or (self.host_file_path and not has_file):
+            raise ValueError(
+                f"SecretPlaceholderConfig {self.name!r} host_env_var / host_file_path must not be whitespace"
+            )
         if has_env == has_file:
             raise ValueError(
                 f"SecretPlaceholderConfig {self.name!r} must specify exactly one of "
@@ -113,6 +121,12 @@ class NetworkConfig:
     deny_connect: bool = False
 
     def __post_init__(self) -> None:
+        if isinstance(self.allowed_hosts, (str, bytes)):
+            raise ValueError(
+                "NetworkConfig.allowed_hosts must be a sequence of host strings, not a bare string"
+            )
+        if any(not h or not h.strip() for h in self.allowed_hosts):
+            raise ValueError("NetworkConfig.allowed_hosts must not contain empty entries")
         if not self.enabled and (self.allowed_hosts or self.secrets or self.deny_connect):
             raise ValueError(
                 "NetworkConfig.enabled must be True when allowed_hosts, secrets, or deny_connect are set"
@@ -143,7 +157,11 @@ class WorkspaceConfig:
     git_repo: bool = False
 
     def __post_init__(self) -> None:
-        if not self.branch and not self.host_repo_path:
+        has_branch = bool(self.branch and self.branch.strip())
+        has_repo = bool(self.host_repo_path and self.host_repo_path.strip())
+        if (self.branch and not has_branch) or (self.host_repo_path and not has_repo):
+            raise ValueError("WorkspaceConfig.branch and host_repo_path must not be whitespace")
+        if not has_branch and not has_repo:
             raise ValueError("WorkspaceConfig requires at least one of branch or host_repo_path")
 
     def to_proto(self) -> pb.WorkspaceConfig:
@@ -155,6 +173,14 @@ class WorkspaceConfig:
             branch=self.branch,
             git_repo=self.git_repo,
         )
+
+
+def resolve_non_empty_host_path(path: str | os.PathLike[str], *, field_name: str = "host_path") -> str:
+    """Convert a host path-like argument to an absolute path, rejecting empty/whitespace strings."""
+    raw = os.fspath(path)
+    if not raw or not raw.strip():
+        raise ValueError(f"{field_name} must not be empty")
+    return os.path.abspath(raw)
 
 
 def resolve_network_config(

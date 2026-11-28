@@ -85,6 +85,8 @@ def main() -> int:
 
         with client.fork(c1.id, name="tree-leaf") as sb_leaf:
             leaf = sb_leaf.run(["/bin/cat", "/tmp/c1-layer.txt"])
+            if not leaf.ok:
+                raise RuntimeError(f"leaf command failed: {leaf.stderr}")
             print(f"Leaf forked from C1 ({c1.id}) read: {leaf.stdout.strip()}")
 
         tree = client.checkpoint_tree(ancestor_checkpoint_id=args.checkpoint)

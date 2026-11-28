@@ -457,7 +457,7 @@ pub fn tool_definitions() -> Value {
                     "author_email": { "type": "string" },
                     "max_output_bytes": { "type": "integer", "minimum": 0 }
                 },
-                "required": ["base_ref", "target_ref", "host_dir"],
+                "required": ["target_ref", "host_dir"],
                 "additionalProperties": false
             }
         }
@@ -922,10 +922,15 @@ fn parse_network_config(
     }
 
     let enabled = obj.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-    let allowed_hosts = if obj.get("allowed_hosts").is_some() {
-        req_string_vec(obj, "allowed_hosts")?
-    } else {
-        Vec::new()
+    let allowed_hosts = match obj.get("allowed_hosts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => {
+            let hosts = req_string_vec(obj, "allowed_hosts")?;
+            if hosts.iter().any(|h| h.trim().is_empty()) {
+                bail!("`network.allowed_hosts` must not contain empty entries");
+            }
+            hosts
+        }
     };
     let deny_connect = obj
         .get("deny_connect")
@@ -933,7 +938,10 @@ fn parse_network_config(
         .unwrap_or(false);
 
     let mut secrets = Vec::new();
-    if let Some(raw_secrets) = obj.get("secrets") {
+    let mut seen_names = HashSet::new();
+    if let Some(raw_secrets) = obj.get("secrets")
+        && !raw_secrets.is_null()
+    {
         let arr = raw_secrets
             .as_array()
             .ok_or_else(|| anyhow!("`network.secrets` must be an array"))?;
@@ -951,23 +959,31 @@ fn parse_network_config(
             ) {
                 bail!("secret placeholder `{name}` conflicts with reserved proxy env var");
             }
+            if !seen_names.insert(name.clone()) {
+                bail!("duplicate secret placeholder `{name}`");
+            }
             if caller_env.is_some_and(|env| env.contains_key(&name)) {
                 bail!(
                     "env var `{name}` conflicts with declared secret placeholder `{name}`; remove it from env"
                 );
             }
             let secret_hosts = req_string_vec(item, "allowed_hosts")?;
-            if secret_hosts.is_empty() {
-                bail!("secret `{name}` must declare at least one `allowed_hosts` entry");
+            if secret_hosts.is_empty() || secret_hosts.iter().any(|h| h.trim().is_empty()) {
+                bail!("secret `{name}` must declare at least one non-empty `allowed_hosts` entry");
             }
             let host_env_var = opt_string(item, "host_env_var").unwrap_or_default();
             let raw_file = opt_string(item, "host_file_path").unwrap_or_default();
-            if host_env_var.is_empty() == raw_file.is_empty() {
+            let has_env = !host_env_var.trim().is_empty();
+            let has_file = !raw_file.trim().is_empty();
+            if (!host_env_var.is_empty() && !has_env) || (!raw_file.is_empty() && !has_file) {
+                bail!("secret `{name}` `host_env_var` / `host_file_path` must not be whitespace");
+            }
+            if has_env == has_file {
                 bail!(
                     "secret `{name}` must specify exactly one of `host_env_var` or `host_file_path`"
                 );
             }
-            let host_file_path = if raw_file.is_empty() {
+            let host_file_path = if !has_file {
                 String::new()
             } else {
                 resolve_host_path_string(Path::new(&raw_file))?
@@ -1019,10 +1035,15 @@ fn parse_workspace_config(args: &Value) -> Result<Option<WorkspaceConfig>> {
     }
     let branch = opt_string(obj, "branch").unwrap_or_default();
     let raw_repo = opt_string(obj, "host_repo_path").unwrap_or_default();
-    if branch.is_empty() && raw_repo.is_empty() {
+    let has_branch = !branch.trim().is_empty();
+    let has_repo = !raw_repo.trim().is_empty();
+    if (!branch.is_empty() && !has_branch) || (!raw_repo.is_empty() && !has_repo) {
+        bail!("`workspace.branch` and `workspace.host_repo_path` must not be whitespace");
+    }
+    if !has_branch && !has_repo {
         bail!("`workspace` requires at least one of `branch` or `host_repo_path`");
     }
-    let host_repo_path = if raw_repo.is_empty() {
+    let host_repo_path = if !has_repo {
         String::new()
     } else {
         resolve_host_path_string(Path::new(&raw_repo))?
@@ -1249,10 +1270,10 @@ fn bound_text(text: &str, max_bytes: usize) -> (String, u64, bool) {
     (cap.into_string_lossy(), total, truncated)
 }
 
-fn bound_diff_entries(
-    raw: &[WorkspaceDiffEntry],
-    max_bytes: usize,
-) -> (Vec<WorkspaceDiffEntryView>, bool) {
+fn bound_serialized_entries<T, V>(raw: &[T], max_bytes: usize) -> (Vec<V>, bool)
+where
+    V: Serialize + for<'a> From<&'a T>,
+{
     if raw.is_empty() {
         return (Vec::new(), false);
     }
@@ -1260,13 +1281,9 @@ fn bound_diff_entries(
     let mut used = 0usize;
     let mut truncated = false;
     for entry in raw {
-        let view = WorkspaceDiffEntryView::from(entry);
+        let view = V::from(entry);
         let approx = serde_json::to_string(&view).map_or(128, |s| s.len() + 1);
-        if !out.is_empty() && used.saturating_add(approx) > max_bytes {
-            truncated = true;
-            break;
-        }
-        if max_bytes == 0 {
+        if max_bytes == 0 || used.saturating_add(approx) > max_bytes {
             truncated = true;
             break;
         }
@@ -1274,6 +1291,20 @@ fn bound_diff_entries(
         out.push(view);
     }
     (out, truncated)
+}
+
+fn bound_diff_entries(
+    raw: &[WorkspaceDiffEntry],
+    max_bytes: usize,
+) -> (Vec<WorkspaceDiffEntryView>, bool) {
+    bound_serialized_entries(raw, max_bytes)
+}
+
+fn bound_drift_entries(
+    raw: &[WorkspaceDriftEntry],
+    max_bytes: usize,
+) -> (Vec<WorkspaceDriftEntryView>, bool) {
+    bound_serialized_entries(raw, max_bytes)
 }
 
 async fn dispatch_workspace_tool(
@@ -1284,7 +1315,11 @@ async fn dispatch_workspace_tool(
 ) -> Result<Value> {
     match name {
         "workspace_snapshot" => {
-            let host_path = resolve_host_path_string(Path::new(&req_string(&args, "host_path")?))?;
+            let raw_host_path = req_string(&args, "host_path")?;
+            if raw_host_path.trim().is_empty() {
+                bail!("`host_path` must not be empty");
+            }
+            let host_path = resolve_host_path_string(Path::new(&raw_host_path))?;
             let branch = req_string(&args, "branch")?;
             let resp = client
                 .snapshot_workspace(SnapshotWorkspaceRequest {
@@ -1433,7 +1468,11 @@ async fn dispatch_workspace_tool(
             }))
         }
         "workspace_merge_back" => {
-            let host_dir = resolve_host_path_string(Path::new(&req_string(&args, "host_dir")?))?;
+            let raw_host_dir = req_string(&args, "host_dir")?;
+            if raw_host_dir.trim().is_empty() {
+                bail!("`host_dir` must not be empty");
+            }
+            let host_dir = resolve_host_path_string(Path::new(&raw_host_dir))?;
             let max_output_bytes = match opt_u64(&args, "max_output_bytes")? {
                 Some(v) => usize::try_from(v).unwrap_or(usize::MAX),
                 None => default_max_output_bytes,
@@ -1462,7 +1501,7 @@ async fn dispatch_workspace_tool(
             }
             let resp = client
                 .merge_back_workspace(MergeBackWorkspaceRequest {
-                    base_ref: req_string(&args, "base_ref")?,
+                    base_ref: opt_string(&args, "base_ref").unwrap_or_default(),
                     target_ref: req_string(&args, "target_ref")?,
                     host_dir,
                     dry_run: args
@@ -1486,16 +1525,13 @@ async fn dispatch_workspace_tool(
                 .into_inner();
             let (unified_patch, patch_total_bytes, patch_truncated) =
                 bound_text(&resp.unified_patch, max_output_bytes);
-            let conflicting_drift: Vec<WorkspaceDriftEntryView> = resp
-                .conflicting_drift
-                .iter()
-                .map(WorkspaceDriftEntryView::from)
-                .collect();
-            let non_conflicting_drift: Vec<WorkspaceDriftEntryView> = resp
-                .non_conflicting_drift
-                .iter()
-                .map(WorkspaceDriftEntryView::from)
-                .collect();
+            let conflicting_drift_total = resp.conflicting_drift.len();
+            let non_conflicting_drift_total = resp.non_conflicting_drift.len();
+            let (conflicting_drift, conflict_truncated) =
+                bound_drift_entries(&resp.conflicting_drift, max_output_bytes);
+            let (non_conflicting_drift, non_conflict_truncated) =
+                bound_drift_entries(&resp.non_conflicting_drift, max_output_bytes);
+            let drift_truncated = conflict_truncated || non_conflict_truncated;
             Ok(json!({
                 "applied": resp.applied,
                 "dry_run": resp.dry_run,
@@ -1505,9 +1541,12 @@ async fn dispatch_workspace_tool(
                 "unified_patch": unified_patch,
                 "patch_total_bytes": patch_total_bytes,
                 "patch_truncated": patch_truncated,
-                "truncated": patch_truncated,
                 "conflicting_drift": conflicting_drift,
+                "conflicting_drift_total": conflicting_drift_total,
                 "non_conflicting_drift": non_conflicting_drift,
+                "non_conflicting_drift_total": non_conflicting_drift_total,
+                "drift_truncated": drift_truncated,
+                "truncated": patch_truncated || drift_truncated,
                 "git_branch": resp.git_branch,
                 "git_commit_oid": resp.git_commit_oid,
             }))
@@ -1563,6 +1602,77 @@ mod tests {
         let (empty, empty_trunc) = bound_diff_entries(&entries, 0);
         assert!(empty.is_empty());
         assert!(empty_trunc);
+
+        // Strict bound: if max_bytes is smaller than a single entry, nothing is emitted.
+        let (too_small, small_trunc) = bound_diff_entries(&entries, 10);
+        assert!(too_small.is_empty());
+        assert!(small_trunc);
+    }
+
+    #[test]
+    fn bound_drift_entries_enforces_byte_budget() {
+        let entries: Vec<WorkspaceDriftEntry> = (0..10)
+            .map(|i| WorkspaceDriftEntry {
+                path: format!("src/mod_{i}.rs"),
+                reason: "modified on host since base".to_string(),
+            })
+            .collect();
+        let (bounded, truncated) = bound_drift_entries(&entries, 180);
+        assert!(truncated);
+        assert!(!bounded.is_empty() && bounded.len() < 10);
+
+        let (too_small, small_trunc) = bound_drift_entries(&entries, 5);
+        assert!(too_small.is_empty());
+        assert!(small_trunc);
+    }
+
+    #[test]
+    fn parse_network_and_workspace_validation_edge_cases() {
+        // Null optional arrays on network config must work cleanly.
+        let parsed = parse_network_config(
+            &json!({ "network": { "enabled": true, "allowed_hosts": null, "secrets": null } }),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(parsed.enabled);
+        assert!(parsed.allowed_hosts.is_empty());
+        assert!(parsed.secrets.is_empty());
+
+        // Duplicate secret placeholder names must be rejected.
+        let dup_err = parse_network_config(
+            &json!({
+                "network": {
+                    "enabled": true,
+                    "secrets": [
+                        { "name": "K", "allowed_hosts": ["api.example.com"], "host_env_var": "A" },
+                        { "name": "K", "allowed_hosts": ["api.example.com"], "host_env_var": "B" }
+                    ]
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("duplicate secret"));
+
+        // Whitespace-only host_env_var or workspace fields must be rejected.
+        let ws_secret_err = parse_network_config(
+            &json!({
+                "network": {
+                    "enabled": true,
+                    "secrets": [
+                        { "name": "K", "allowed_hosts": ["api.example.com"], "host_env_var": "  " }
+                    ]
+                }
+            }),
+            None,
+        )
+        .unwrap_err();
+        assert!(ws_secret_err.to_string().contains("whitespace"));
+
+        let ws_branch_err =
+            parse_workspace_config(&json!({ "workspace": { "branch": "   " } })).unwrap_err();
+        assert!(ws_branch_err.to_string().contains("whitespace"));
     }
 
     #[test]
