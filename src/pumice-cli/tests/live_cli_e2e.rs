@@ -66,11 +66,21 @@ mod tests {
     }
 
     fn resolve_firecracker_bin_for_test() -> Option<PathBuf> {
-        if let Some(fc) = resolve_firecracker_bin(None) {
+        if let Ok(explicit) = std::env::var("PUMICE_FIRECRACKER_BIN")
+            && !explicit.trim().is_empty()
+        {
+            return resolve_firecracker_bin(None);
+        }
+        if let Some(fc) = resolve_firecracker_bin(None)
+            && binary_supports_pumice_apis(&fc)
+        {
             return Some(fc);
         }
         let sibling = Path::new(pumice_bin()).parent()?.join("firecracker");
-        sibling.is_file().then_some(sibling)
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+        resolve_firecracker_bin(None)
     }
 
     fn require_live_cli_prereqs(test_name: &str) -> Option<(PathBuf, PathBuf, PathBuf)> {
@@ -1023,6 +1033,29 @@ mod tests {
                     }
                 }
             }),
+        ] {
+            let mut line = serde_json::to_string(&req).unwrap();
+            line.push('\n');
+            mcp_in.write_all(line.as_bytes()).await.unwrap();
+            mcp_in.flush().await.unwrap();
+
+            let resp_line = tokio::time::timeout(Duration::from_secs(10), mcp_out.next_line())
+                .await
+                .expect("mcp stdout timeout")
+                .unwrap()
+                .expect("unexpected EOF from pumice mcp");
+            let parsed: Value = serde_json::from_str(&resp_line).unwrap_or_else(|e| {
+                panic!("non-JSON stdout from live pumice mcp `{resp_line}`: {e}")
+            });
+            assert_eq!(parsed["jsonrpc"], "2.0");
+            mcp_resps.push(parsed);
+        }
+
+        // Rotate the secret file again AFTER `sandbox_update_network` so `sandbox_reload_secrets`
+        // over MCP must re-read newly updated secret bytes from disk.
+        fs::write(&secret_path, "sk-live-rotated-mcp-004\n").unwrap();
+
+        for req in [
             json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -1160,7 +1193,7 @@ mod tests {
 
         write_pty_all(
             &master2,
-            b"stty size; echo STATE'_'$HOTRELOAD_STATE; exit 0\n",
+            b"echo PROXY=$HTTP_PROXY; printf 'CONNECT api.openai.com:443 HTTP/1.1\\r\\nHost: api.openai.com:443\\r\\nConnection: close\\r\\n\\r\\n' | nc 127.0.0.1 3128; echo ''; stty size; echo STATE'_'$HOTRELOAD_STATE; exit 0\n",
         )
         .await;
         let out2 = read_pty_until(
@@ -1169,6 +1202,14 @@ mod tests {
             Duration::from_secs(10),
         )
         .await;
+        assert!(
+            out2.contains("PROXY=http://127.0.0.1:3128"),
+            "expected guest proxy URL in out2={out2}"
+        );
+        assert!(
+            out2.contains("403 Forbidden") && out2.contains("CONNECT tunneling denied by policy"),
+            "expected live proxy to enforce hot-reloaded deny_connect=true in out2={out2}"
+        );
         assert!(
             out2.contains("32 110"),
             "expected 32x110 resize in out2={out2}"
