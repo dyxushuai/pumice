@@ -99,3 +99,19 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
    - Updated `PUMICE.md` and this roadmap for v0.4 Wave 1.
 5. **Upcoming Priorities**:
    - Native `aarch64` KVM CI validation and host Btrfs/XFS `FICLONE` verification.
+
+---
+
+## 6. v0.4 Wave 2 — HTTP Streaming, File Transfer, Systemd Gateway Hardening & Modularization
+
+1. **HTTP Gateway Streaming & File Transfer (`POST /v1/sandboxes/{id}/run/stream`, `PUT/GET /v1/sandboxes/{id}/files`)**:
+   - Added streaming command execution (`POST /v1/sandboxes/{id}/run/stream`) emitting incremental `stdout` / `stderr` / `exit` / `error` events over HTTP.
+   - Added guest file transfer endpoints (`PUT /v1/sandboxes/{id}/files` and `GET /v1/sandboxes/{id}/files`) with matching OpenAPI 3.1 schemas.
+2. **TypeScript SDK (`@pumice/sdk`) Wave 2 & Example Polish (`examples/http_gateway_agent.ts`)**:
+   - Extended `PumiceClient` and `SandboxHandle` with `runStream`, `copyIn` / `copyInBytes`, and `copyOut` / `copyOutBytes`, and aligned `CapabilitiesResponse` / `HostDiagnostics` (`caps.host.host_arch`).
+   - Updated `examples/http_gateway_agent.ts` to log `caps.host.host_arch` and demonstrate `copyInBytes` / `copyOutBytes` and `runStream` alongside live hot-reload, rollback, and `RolloutPool`.
+3. **CLI `daemon` Modular Refactor & Systemd HTTP Gateway Flags (`src/pumice-cli/src/commands/daemon/`)**:
+   - Split monolithic `src/pumice-cli/src/commands/daemon.rs` (1,396 LOC) into `src/pumice-cli/src/commands/daemon/{mod.rs,lifecycle.rs,systemd.rs,tests.rs}` (each `<= 500` LOC).
+   - Added `--http-addr <ADDR>` (`IpAddr::is_loopback` validated, rendered in `ExecStart=`) and `--http-auth-token-file <PATH>` (control-char rejected, resolved, rendered as `EnvironmentFile=<escaped_path>` with zero plaintext token in `ExecStart=`, and non-`--dry-run` regular-file + Unix `mode & 0o077 == 0` enforcement) to `pumice daemon install`, verified with `systemd-analyze --user verify` and `src/pumice-cli/tests/daemon_systemd_integration.rs`.
+4. **Documentation & Cross-Crate Modularization Sync**:
+   - Synced `examples/README.md`, `PUMICE.md`, and this roadmap with v0.4 Wave 2 APIs, systemd HTTP gateway usage, and modular file layout.

@@ -4,12 +4,14 @@
  *
  * Demonstrates:
  * 1. Verifying `/v1/healthz` and `/openapi.json` on `pumiced --http-addr ... --http-auth-token ...`
- *    and inspecting daemon capabilities with `PumiceClient`.
+ *    and inspecting daemon capabilities (`caps.host.host_arch`) with `PumiceClient`.
  * 2. Forking a `SandboxHandle` from a warm `C0` checkpoint (`/v1/checkpoints/{id}/fork`) with
  *    default-deny egress (`deny_connect: true`) and zero-trust secret placeholders.
- * 3. Live network policy hot-reload (`updateNetwork`), secret vault hot-reload (`reloadSecrets`),
+ * 3. Guest file upload/download (`copyInBytes` / `copyOutBytes` via `PUT`/`GET /v1/sandboxes/{id}/files`)
+ *    and streaming command execution (`runStream` via `POST /v1/sandboxes/{id}/run/stream`).
+ * 4. Live network policy hot-reload (`updateNetwork`), secret vault hot-reload (`reloadSecrets`),
  *    and `<1 ms` in-place VMM rollback (`rollback`) without restarting the microVM.
- * 4. Parallel candidate execution across warm sibling sandboxes using `RolloutPool`.
+ * 5. Parallel candidate execution across warm sibling sandboxes using `RolloutPool`.
  *
  * Prerequisites:
  *   pumiced --http-addr 127.0.0.1:8080 --http-auth-token dev-secret-token
@@ -118,6 +120,22 @@ function buildSecretBinding(
   };
 }
 
+function decodeStreamChunk(event: Record<string, unknown>): string {
+  if (typeof event.text === "string") {
+    return event.text;
+  }
+  if (typeof event.data === "string") {
+    return event.data;
+  }
+  if (event.data instanceof Uint8Array) {
+    return new TextDecoder().decode(event.data);
+  }
+  if (typeof event.data_b64 === "string") {
+    return Buffer.from(event.data_b64, "base64").toString("utf8");
+  }
+  return "";
+}
+
 async function probeGatewayMetadata(client: PumiceClient): Promise<void> {
   // `/v1/healthz` and `/openapi.json` are served directly by `pumiced --http-addr`.
   const health = await client.healthz();
@@ -173,6 +191,62 @@ async function runSingleAgentLifecycle(client: PumiceClient, checkpointId: strin
         `Initial run exit=${exec1.exit_code} duration=${exec1.duration_ms}ms stdout=${exec1.stdout.trim()}`,
       );
 
+      // PUT /v1/sandboxes/{id}/files & GET /v1/sandboxes/{id}/files -> raw byte copy-in / copy-out.
+      const configPayload = new TextEncoder().encode("agent-config-v1\n");
+      await sb.copyInBytes(configPayload, "/tmp/agent-config.txt");
+      const copiedOutBytes = await sb.copyOutBytes("/tmp/agent-config.txt");
+      const copiedOutText = new TextDecoder().decode(copiedOutBytes).trim();
+      if (copiedOutText !== "agent-config-v1") {
+        throw new Error(`Unexpected copyOutBytes content: ${copiedOutText}`);
+      }
+      console.log(
+        `File transfer roundtrip /tmp/agent-config.txt (${copiedOutBytes.byteLength} bytes): ${copiedOutText}`,
+      );
+
+      // POST /v1/sandboxes/{id}/run/stream -> incremental stdout/stderr/exit/error events.
+      let streamStdout = "";
+      let streamStderr = "";
+      let streamExitCode: number | undefined;
+      for await (const event of sb.runStream([
+        "/bin/sh",
+        "-c",
+        "cat /tmp/agent-config.txt && echo 'stream-stderr-line' >&2",
+      ])) {
+        const payload: Record<string, unknown> = { ...event };
+        switch (event.type) {
+          case "stdout":
+            streamStdout += decodeStreamChunk(payload);
+            break;
+          case "stderr":
+            streamStderr += decodeStreamChunk(payload);
+            break;
+          case "exit": {
+            const exitObj =
+              payload.exit && typeof payload.exit === "object"
+                ? (payload.exit as Record<string, unknown>)
+                : payload;
+            if (typeof exitObj.exit_code === "number") {
+              streamExitCode = exitObj.exit_code;
+            }
+            break;
+          }
+          case "error": {
+            const detail =
+              typeof payload.message === "string"
+                ? payload.message
+                : typeof payload.error_message === "string"
+                  ? payload.error_message
+                  : typeof payload.error === "string"
+                    ? payload.error
+                    : "unknown stream error";
+            throw new Error(`runStream error event: ${detail}`);
+          }
+        }
+      }
+      console.log(
+        `Streamed run exit=${streamExitCode ?? "unknown"} stdout=${streamStdout.trim()} stderr=${streamStderr.trim()}`,
+      );
+
       // PUT /v1/sandboxes/{id}/network -> hot-reload egress allowlist & CONNECT policy in place.
       const updatedNet = await sb.updateNetwork({
         enabled: true,
@@ -199,7 +273,7 @@ async function runSingleAgentLifecycle(client: PumiceClient, checkpointId: strin
       const verifyClean = await sb.run([
         "/bin/sh",
         "-c",
-        "test ! -e /tmp/agent-state.txt && echo clean-after-rollback",
+        "test ! -e /tmp/agent-state.txt && test ! -e /tmp/agent-config.txt && echo clean-after-rollback",
       ]);
       console.log(
         `Post-rollback check exit=${verifyClean.exit_code} stdout=${verifyClean.stdout.trim()}`,
@@ -258,7 +332,7 @@ async function main(): Promise<void> {
 
     const caps = await client.capabilities();
     console.log(
-      `Connected to pumiced ${caps.daemon_version} (arch=${caps.host_arch}, kvm=${caps.kvm_available})`,
+      `Connected to pumiced ${caps.daemon_version} (arch=${caps.host.host_arch}, kvm=${caps.kvm_available})`,
     );
 
     // List active sandboxes via GET /v1/sandboxes before launching new work.
