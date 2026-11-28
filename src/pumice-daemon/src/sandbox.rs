@@ -397,6 +397,9 @@ impl SandboxManager {
 
         match rb_res {
             Ok((epoch_id, dirty_pages, rollback_us)) => {
+                // Guest tmpfs overlay reverted to the parent checkpoint; drop any cached CAS
+                // workspace tree so the next push computes a full sync instead of a stale delta.
+                self.workspaces.remove_sandbox(sandbox_id);
                 let mut guard = self
                     .sandboxes
                     .write()
@@ -408,6 +411,7 @@ impl SandboxManager {
                 entry.epoch_id = epoch_id;
                 entry.rollback_count = entry.rollback_count.saturating_add(1);
                 entry.last_rollback_us = rollback_us;
+                entry.workspace_info = None;
                 Ok(RollbackOutcome {
                     sandbox: entry.to_proto(),
                     epoch_id,
@@ -416,6 +420,8 @@ impl SandboxManager {
                 })
             }
             Err(err) => {
+                self.proxies.unregister(sandbox_id).await;
+                self.workspaces.remove_sandbox(sandbox_id);
                 self.mark_failed_with_reason(sandbox_id, format!("rollback failed: {err}"));
                 Err(err)
             }
@@ -657,6 +663,7 @@ impl SandboxManager {
     }
 
     pub(crate) fn mark_failed_with_reason(&self, sandbox_id: &str, reason: String) {
+        self.proxies.revoke_profile_sync(sandbox_id);
         if let Ok(mut guard) = self.sandboxes.write()
             && let Some(entry) = guard.get_mut(sandbox_id)
         {
@@ -665,6 +672,29 @@ impl SandboxManager {
             }
             entry.phase = SandboxPhase::Failed;
             entry.exit_reason = reason;
+        }
+    }
+
+    pub(crate) async fn fail_sandbox_and_stop_vmm(&self, sandbox_id: &str, reason: String) {
+        self.proxies.unregister(sandbox_id).await;
+        self.workspaces.remove_sandbox(sandbox_id);
+        let (vmm, console) = {
+            if let Ok(mut guard) = self.sandboxes.write()
+                && let Some(entry) = guard.get_mut(sandbox_id)
+            {
+                if let Some(ref vmm) = entry.vmm {
+                    entry.serial_log_tail = vmm.serial_log_tail();
+                }
+                entry.phase = SandboxPhase::Failed;
+                entry.exit_reason = reason;
+                (entry.vmm.take(), entry.console.take())
+            } else {
+                (None, None)
+            }
+        };
+        drop(console);
+        if let Some(vmm) = vmm {
+            vmm.kill_and_reap().await;
         }
     }
 

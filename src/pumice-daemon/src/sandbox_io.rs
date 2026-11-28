@@ -42,6 +42,17 @@ impl SandboxManager {
             let entry = guard
                 .get_mut(&params.sandbox_id)
                 .ok_or_else(|| SandboxError::NotFound(params.sandbox_id.clone()))?;
+            if let Some(ref net) = entry.network_info {
+                for secret_name in &net.secret_names {
+                    if params.env.contains_key(secret_name) {
+                        return Err(SandboxError::InvalidArgument(format!(
+                            "RunCommand env var `{secret_name}` conflicts with declared secret \
+                             placeholder `{secret_name}`; remove it so real credentials never \
+                             enter the guest"
+                        )));
+                    }
+                }
+            }
             entry.phase = entry
                 .phase
                 .transition_to(SandboxPhase::Running, &params.sandbox_id)?;

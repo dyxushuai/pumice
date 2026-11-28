@@ -18,7 +18,7 @@ use pumice_proto::v1::{
 use serde::Serialize;
 
 use crate::client::connect_uds;
-use crate::commands::CommandContext;
+use crate::commands::{CommandContext, resolve_host_path_string};
 use crate::output::print_json;
 
 #[derive(Debug, Args)]
@@ -503,10 +503,11 @@ pub async fn execute(ctx: &CommandContext, args: WorkspaceArgs) -> Result<ExitCo
 }
 
 async fn run_snapshot(ctx: &CommandContext, args: SnapshotArgs) -> Result<ExitCode> {
+    let host_path = resolve_host_path_string(&args.host_path)?;
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .snapshot_workspace(SnapshotWorkspaceRequest {
-            host_path: args.host_path.display().to_string(),
+            host_path,
             branch: args.branch,
             message: args.message.unwrap_or_default(),
             author: args.author.unwrap_or_default(),
@@ -751,12 +752,13 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
         DriftPolicyArg::Force => WorkspaceDriftPolicy::ForceOverwrite,
     };
 
+    let host_dir = resolve_host_path_string(&args.host_dir)?;
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .merge_back_workspace(MergeBackWorkspaceRequest {
             base_ref: args.base.unwrap_or_default(),
             target_ref: args.target,
-            host_dir: args.host_dir.display().to_string(),
+            host_dir,
             dry_run: args.dry_run,
             drift_policy: drift_policy as i32,
             git_mode: git_mode as i32,

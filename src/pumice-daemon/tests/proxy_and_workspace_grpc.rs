@@ -22,6 +22,7 @@ use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use hyper_util::rt::TokioIo;
+use pumice_daemon::baseline::{CheckpointRecord, now_unix_ms};
 use pumice_daemon::config::{CliArgs, DaemonConfig, resolve_assets_dir, resolve_firecracker_bin};
 use pumice_daemon::console_client::ConsoleClient;
 use pumice_daemon::doctor::{check_kvm_available, verify_assets};
@@ -33,7 +34,7 @@ use pumice_proto::v1::{
     CreateCheckpointRequest, CreateSandboxRequest, DeleteWorkspaceBranchRequest,
     DiffWorkspaceRequest, ForkSandboxRequest, ForkWorkspaceBranchRequest, GetSandboxRequest,
     ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig, RemoveSandboxRequest,
-    RunCommandRequest, SecretPlaceholderConfig, SnapshotWorkspaceRequest,
+    RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig, SnapshotWorkspaceRequest,
     SyncWorkspaceFromSandboxRequest, SyncWorkspaceToSandboxRequest, WorkspaceConfig,
     WorkspaceDriftPolicy, WorkspaceGitMergeMode, run_command_event,
 };
@@ -428,6 +429,23 @@ async fn grpc_network_proxy_validation_guest_env_secret_injection_and_revocation
     let upstream_req = upstream_task.await.unwrap();
     assert!(upstream_req.contains(real_secret));
 
+    // 5b. RunCommand MUST reject caller env colliding with declared secret placeholder (ADR-0001).
+    let mut bad_env = HashMap::new();
+    bad_env.insert(
+        "OPENAI_API_KEY".to_string(),
+        "sk-attempt-override".to_string(),
+    );
+    let env_err = client
+        .run_command(RunCommandRequest {
+            sandbox_id: "sb-net-1".into(),
+            argv: vec!["/bin/true".into()],
+            env: bad_env,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(env_err.code(), Code::InvalidArgument);
+
     // 6. RemoveSandbox atomically revokes proxy profile and closes listener.
     client
         .remove_sandbox(RemoveSandboxRequest {
@@ -438,7 +456,28 @@ async fn grpc_network_proxy_validation_guest_env_secret_injection_and_revocation
         .unwrap();
     assert!(!mgr.proxies().is_registered("sb-net-1"));
     assert_eq!(mgr.proxies().active_count(), 0);
-    let _ = TcpStream::connect(proxy_addr).await.unwrap_err();
+    let close_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+    loop {
+        match TcpStream::connect(proxy_addr).await {
+            Err(_) => break,
+            Ok(mut s) => {
+                let _ = s
+                    .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                    .await;
+                let mut probe = [0u8; 64];
+                if let Ok(Ok(n)) =
+                    tokio::time::timeout(Duration::from_millis(50), s.read(&mut probe)).await
+                {
+                    assert_eq!(n, 0, "revoked proxy responded unexpectedly");
+                }
+                assert!(
+                    tokio::time::Instant::now() < close_deadline,
+                    "proxy listener at {proxy_addr} remained connectable after RemoveSandbox"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
 
     mock_guest.abort();
     let _ = spawned.shutdown_tx.send(());
@@ -908,6 +947,287 @@ async fn grpc_workspace_cas_incremental_sync_security_and_git_merge_back() {
         .unwrap()
         .into_inner();
     assert_eq!(del.branch, "agent/run-1");
+
+    mock_guest.abort();
+    let _ = spawned.shutdown_tx.send(());
+    spawned.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn grpc_rollback_invalidates_workspace_sync_and_type_change_incremental_sync() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_config(&tmp);
+    let sock_path = cfg.socket_path.clone();
+    let spawned = DaemonServer::spawn_with_shutdown(cfg).unwrap();
+    let mgr = Arc::clone(&spawned.manager);
+
+    let channel = connect_channel(&sock_path).await;
+    let mut client = SandboxServiceClient::new(channel);
+
+    // Prepare branches:
+    // - v1: keep.txt + dir_or_file/child.txt + file_or_dir (file)
+    // - v2: keep.txt + added.txt + dir_or_file/child.txt + file_or_dir (file)
+    // - v3: keep.txt + dir_or_file (file!) + file_or_dir/nested.txt (dir!)
+    let v1_dir = tmp.path().join("src-v1");
+    fs::create_dir_all(v1_dir.join("dir_or_file")).unwrap();
+    fs::write(v1_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(v1_dir.join("dir_or_file/child.txt"), "child\n").unwrap();
+    fs::write(v1_dir.join("file_or_dir"), "was-file\n").unwrap();
+
+    let v2_dir = tmp.path().join("src-v2");
+    fs::create_dir_all(v2_dir.join("dir_or_file")).unwrap();
+    fs::write(v2_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(v2_dir.join("added.txt"), "added\n").unwrap();
+    fs::write(v2_dir.join("dir_or_file/child.txt"), "child\n").unwrap();
+    fs::write(v2_dir.join("file_or_dir"), "was-file\n").unwrap();
+
+    let v3_dir = tmp.path().join("src-v3");
+    fs::create_dir_all(v3_dir.join("file_or_dir")).unwrap();
+    fs::write(v3_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(v3_dir.join("dir_or_file"), "now-file\n").unwrap();
+    fs::write(v3_dir.join("file_or_dir/nested.txt"), "now-dir\n").unwrap();
+
+    for (branch, dir) in [("v1", &v1_dir), ("v2", &v2_dir), ("v3", &v3_dir)] {
+        client
+            .snapshot_workspace(SnapshotWorkspaceRequest {
+                host_path: dir.to_string_lossy().into_owned(),
+                branch: branch.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    // Spawn mock guest whose `/workspace` mirrors guest extraction + `/bin/rm -rf --`.
+    let ctrl_sock = tmp.path().join("rb-ctrl.sock");
+    let listener = UnixListener::bind(&ctrl_sock).unwrap();
+    let guest_root = tmp.path().join("guest-ws");
+    fs::create_dir_all(&guest_root).unwrap();
+    let guest_root_task = guest_root.clone();
+    let mock_guest = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut copy_buf = Vec::new();
+        while let Some(frame) = read_wire_frame(&mut conn, &mut buf).await {
+            let ep = frame.header.epoch_id;
+            let req_id = frame.header.req_id;
+            match frame.header.msg_type {
+                MsgType::CopyStart => {
+                    copy_buf.clear();
+                    let ack = CopyAck {
+                        initial_credit: 1024 * 1024,
+                        accepted_size: 0,
+                        mode: 0o755,
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode()).unwrap(),
+                    )
+                    .await;
+                }
+                MsgType::CopyChunk => {
+                    copy_buf.extend_from_slice(&frame.payload);
+                    if frame.header.is_eof() {
+                        let dec = GzDecoder::new(copy_buf.as_slice());
+                        let mut archive = tar::Archive::new(dec);
+                        // Strict extraction: fails with EISDIR/EEXIST if type-changed path was
+                        // not removed first (matching `pumice-agent::copy::extract_tar_reader`).
+                        archive.unpack(&guest_root_task).unwrap();
+                        let done = CopyDone {
+                            bytes_transferred: copy_buf.len() as u64,
+                            files_transferred: 1,
+                        };
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                .unwrap(),
+                        )
+                        .await;
+                    }
+                }
+                MsgType::ExecStart => {
+                    let start = ExecStart::decode(&frame.payload).unwrap();
+                    if start.argv.first().is_some_and(|a| a == "/bin/rm") {
+                        for arg in start.argv.iter().skip(3) {
+                            if let Some(rel) = arg.strip_prefix("/workspace/") {
+                                let target = guest_root_task.join(rel);
+                                if target.is_dir() {
+                                    let _ = fs::remove_dir_all(&target);
+                                } else {
+                                    let _ = fs::remove_file(&target);
+                                }
+                            }
+                        }
+                    }
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    let exit = ExecExit {
+                        exit_code: 0,
+                        signal: 0,
+                        status: ExecExitStatus::Exited,
+                        duration_ms: 1,
+                        error_message: String::new(),
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecExit,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            exit.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    // Seed a parent checkpoint so RollbackSandbox is enabled.
+    let (snap, mem) = mgr
+        .checkpoints()
+        .prepare_checkpoint_paths("cp-parent")
+        .unwrap();
+    fs::write(&snap, b"snap").unwrap();
+    fs::write(&mem, b"mem").unwrap();
+    mgr.checkpoints()
+        .insert(CheckpointRecord {
+            id: "cp-parent".into(),
+            name: "parent".into(),
+            source_sandbox_id: "sb-0".into(),
+            vcpu_count: 2,
+            mem_size_mib: 512,
+            memory_file_bytes: 3,
+            created_at_unix_ms: now_unix_ms(),
+            labels: HashMap::new(),
+            asset_version: "v1".into(),
+            manifest_digest: "digest".into(),
+            epoch_id: 0,
+            default_env: HashMap::new(),
+            default_cwd: String::new(),
+            is_default_baseline: false,
+            snapshot_path: snap,
+            mem_file_path: mem,
+            ref_count: 0,
+        })
+        .unwrap();
+    mgr.register_managed_sandbox("sb-rb-ws".into(), "cp-parent".into(), None, Some(console))
+        .unwrap();
+
+    // 1. Initial push of `v1`.
+    let push1 = client
+        .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
+            sandbox_id: "sb-rb-ws".into(),
+            branch: "v1".into(),
+            guest_path: "/workspace".into(),
+            full_sync: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!push1.incremental);
+    assert_eq!(
+        fs::read_to_string(guest_root.join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+
+    // 2. Rollback sandbox (simulates tmpfs overlay reverting `/workspace` to empty).
+    fs::remove_dir_all(&guest_root).unwrap();
+    fs::create_dir_all(&guest_root).unwrap();
+    let rb = client
+        .rollback_sandbox(RollbackSandboxRequest {
+            sandbox_id: "sb-rb-ws".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(rb.sandbox.unwrap().workspace.is_none());
+
+    // 3. Push `v2` after rollback: MUST fall back to full sync so `keep.txt` is restored (not
+    //    skipped as "unchanged" against a stale pre-rollback tree)!
+    let push_after_rb = client
+        .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
+            sandbox_id: "sb-rb-ws".into(),
+            branch: "v2".into(),
+            guest_path: "/workspace".into(),
+            full_sync: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(
+        !push_after_rb.incremental,
+        "post-rollback push must perform full sync"
+    );
+    assert_eq!(
+        fs::read_to_string(guest_root.join("keep.txt")).unwrap(),
+        "keep\n"
+    );
+    assert_eq!(
+        fs::read_to_string(guest_root.join("added.txt")).unwrap(),
+        "added\n"
+    );
+
+    // 4. Incremental push `v2` -> `v3` swaps `dir_or_file` (dir->file) and `file_or_dir`
+    //    (file->dir) AND deletes `added.txt`.
+    let push_tc = client
+        .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
+            sandbox_id: "sb-rb-ws".into(),
+            branch: "v3".into(),
+            guest_path: "/workspace".into(),
+            full_sync: false,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(push_tc.incremental);
+    assert!(!guest_root.join("added.txt").exists());
+    assert_eq!(
+        fs::read_to_string(guest_root.join("dir_or_file")).unwrap(),
+        "now-file\n"
+    );
+    assert_eq!(
+        fs::read_to_string(guest_root.join("file_or_dir/nested.txt")).unwrap(),
+        "now-dir\n"
+    );
+
+    // 5. Explicit `full_sync = true` back to `v1` must also remove stale `file_or_dir/nested.txt`
+    //    and replace swapped entry types cleanly.
+    let push_full = client
+        .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
+            sandbox_id: "sb-rb-ws".into(),
+            branch: "v1".into(),
+            guest_path: "/workspace".into(),
+            full_sync: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(!push_full.incremental);
+    assert_eq!(
+        fs::read_to_string(guest_root.join("dir_or_file/child.txt")).unwrap(),
+        "child\n"
+    );
+    assert_eq!(
+        fs::read_to_string(guest_root.join("file_or_dir")).unwrap(),
+        "was-file\n"
+    );
 
     mock_guest.abort();
     let _ = spawned.shutdown_tx.send(());

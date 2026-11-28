@@ -12,11 +12,13 @@ use tracing::info;
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
 use crate::doctor::{VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets};
+use crate::proxy_manager::ValidatedNetworkSpec;
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
 use crate::sandbox_state::{
     CreateSandboxParams, ForkSandboxParams, SandboxError, SandboxPhase, short_uuid,
 };
 use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US};
+use crate::workspace_cas::ValidatedWorkspaceSpec;
 
 impl SandboxManager {
     /// Fail fast with `FailedPrecondition` if `/dev/kvm` is unusable or no Firecracker binary is
@@ -208,14 +210,18 @@ impl SandboxManager {
                 .ensure_default_baseline(vcpu_count, mem_size_mib)
                 .await?;
             return self
-                .fork_sandbox(ForkSandboxParams {
-                    checkpoint_id: baseline.id,
-                    name: params.name,
-                    labels: params.labels,
-                    prewarm_hot_pages: false,
-                    network: params.network,
-                    workspace: params.workspace,
-                })
+                .fork_sandbox_with_validated(
+                    ForkSandboxParams {
+                        checkpoint_id: baseline.id,
+                        name: params.name,
+                        labels: params.labels,
+                        prewarm_hot_pages: false,
+                        network: None,
+                        workspace: None,
+                    },
+                    network_spec,
+                    workspace_spec,
+                )
                 .await;
         }
 
@@ -258,6 +264,9 @@ impl SandboxManager {
         if let Some(reg) = proxy_reg
             && let Err(err) = self.attach_proxy_registration(&sandbox_id, reg)
         {
+            if let Ok(mut guard) = self.sandboxes.write() {
+                guard.remove(&sandbox_id);
+            }
             self.proxies.unregister(&sandbox_id).await;
             return Err(err);
         }
@@ -325,9 +334,8 @@ impl SandboxManager {
                     match ws_res {
                         Ok(updated) => info = updated,
                         Err(err) => {
-                            self.proxies.unregister(&sandbox_id).await;
-                            self.workspaces.remove_sandbox(&sandbox_id);
-                            self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                            self.fail_sandbox_and_stop_vmm(&sandbox_id, err.to_string())
+                                .await;
                             return Err(err);
                         }
                     }
@@ -336,9 +344,8 @@ impl SandboxManager {
                 Ok((info, boot_us))
             }
             Err(err) => {
-                self.proxies.unregister(&sandbox_id).await;
-                self.workspaces.remove_sandbox(&sandbox_id);
-                self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                self.fail_sandbox_and_stop_vmm(&sandbox_id, err.to_string())
+                    .await;
                 Err(err)
             }
         }
@@ -358,7 +365,16 @@ impl SandboxManager {
             Some(cfg) => self.workspaces.validate_workspace_config(cfg)?,
             None => None,
         };
+        self.fork_sandbox_with_validated(params, network_spec, workspace_spec)
+            .await
+    }
 
+    async fn fork_sandbox_with_validated(
+        self: &Arc<Self>,
+        params: ForkSandboxParams,
+        network_spec: Option<ValidatedNetworkSpec>,
+        workspace_spec: Option<ValidatedWorkspaceSpec>,
+    ) -> Result<(SandboxInfo, u64), SandboxError> {
         self.require_vmm_prereqs()?;
         let started = Instant::now();
         let cp = self.checkpoints.acquire_ref(&params.checkpoint_id)?;
@@ -407,6 +423,9 @@ impl SandboxManager {
         if let Some(reg) = proxy_reg
             && let Err(err) = self.attach_proxy_registration(&sandbox_id, reg)
         {
+            if let Ok(mut guard) = self.sandboxes.write() {
+                guard.remove(&sandbox_id);
+            }
             self.proxies.unregister(&sandbox_id).await;
             self.checkpoints.release_ref(&cp.id);
             return Err(err);
@@ -478,9 +497,8 @@ impl SandboxManager {
                     match ws_res {
                         Ok(updated) => info = updated,
                         Err(err) => {
-                            self.proxies.unregister(&sandbox_id).await;
-                            self.workspaces.remove_sandbox(&sandbox_id);
-                            self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                            self.fail_sandbox_and_stop_vmm(&sandbox_id, err.to_string())
+                                .await;
                             return Err(err);
                         }
                     }
@@ -489,9 +507,8 @@ impl SandboxManager {
                 Ok((info, fork_us))
             }
             Err(err) => {
-                self.proxies.unregister(&sandbox_id).await;
-                self.workspaces.remove_sandbox(&sandbox_id);
-                self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                self.fail_sandbox_and_stop_vmm(&sandbox_id, err.to_string())
+                    .await;
                 Err(err)
             }
         }
@@ -558,6 +575,7 @@ impl SandboxManager {
 
         if let Err(err) = vmm.pause().await {
             let reason = format!("checkpoint pause failed: {err}");
+            self.proxies.unregister(sandbox_id).await;
             self.mark_failed_with_reason(sandbox_id, reason.clone());
             return Err(SandboxError::Internal(reason));
         }
@@ -568,6 +586,7 @@ impl SandboxManager {
         if let Err(resume_err) = resume_res {
             let reason =
                 format!("checkpoint resume failed (VMM left paused/unresponsive): {resume_err}");
+            self.proxies.unregister(sandbox_id).await;
             self.mark_failed_with_reason(sandbox_id, reason.clone());
             return Err(SandboxError::Internal(reason));
         }

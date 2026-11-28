@@ -21,7 +21,7 @@ use crate::archive::{
 };
 use crate::client::connect_uds;
 use crate::commands::checkpoint::{self, CreateCheckpointArgs};
-use crate::commands::{CommandContext, parse_key_val};
+use crate::commands::{CommandContext, parse_key_val, resolve_host_path_string};
 use crate::exit_code_from_i32;
 use crate::output::{
     CopyView, CreateSandboxView, ForkSandboxView, RollbackSandboxView, RunStreamEventView,
@@ -96,37 +96,49 @@ pub struct SandboxExtensionArgs {
 }
 
 impl SandboxExtensionArgs {
-    fn to_network_config(&self) -> Option<NetworkConfig> {
+    fn to_network_config(&self) -> Result<Option<NetworkConfig>> {
         let enabled = self.network
             || !self.allow_hosts.is_empty()
             || !self.secrets.is_empty()
             || self.deny_connect;
         if !enabled {
-            return None;
+            return Ok(None);
         }
-        Some(NetworkConfig {
+        let mut secrets = Vec::with_capacity(self.secrets.len());
+        for secret in &self.secrets {
+            let mut resolved = secret.clone();
+            if !resolved.host_file_path.is_empty() {
+                resolved.host_file_path =
+                    resolve_host_path_string(Path::new(&resolved.host_file_path))?;
+            }
+            secrets.push(resolved);
+        }
+        Ok(Some(NetworkConfig {
             enabled: true,
             allowed_hosts: self.allow_hosts.clone(),
-            secrets: self.secrets.clone(),
+            secrets,
             deny_connect: self.deny_connect,
-        })
+        }))
     }
 
-    fn to_workspace_config(&self) -> Option<WorkspaceConfig> {
+    fn to_workspace_config(&self) -> Result<Option<WorkspaceConfig>> {
         if self.workspace_branch.is_none() && self.workspace_dir.is_none() {
-            return None;
+            if self.workspace_mount.is_some() || self.workspace_git {
+                bail!("--workspace-mount and --workspace-git require --workspace-branch or --workspace-dir");
+            }
+            return Ok(None);
         }
-        Some(WorkspaceConfig {
-            host_repo_path: self
-                .workspace_dir
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_default(),
+        let host_repo_path = match self.workspace_dir.as_deref() {
+            Some(path) => resolve_host_path_string(path)?,
+            None => String::new(),
+        };
+        Ok(Some(WorkspaceConfig {
+            host_repo_path,
             mount_path: self.workspace_mount.clone().unwrap_or_default(),
             read_only_anchor: false,
             branch: self.workspace_branch.clone().unwrap_or_default(),
             git_repo: self.workspace_git,
-        })
+        }))
     }
 }
 
@@ -305,8 +317,8 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             .unwrap_or_default()
     };
 
-    let network = args.extensions.to_network_config();
-    let workspace = args.extensions.to_workspace_config();
+    let network = args.extensions.to_network_config()?;
+    let workspace = args.extensions.to_workspace_config()?;
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
@@ -573,8 +585,8 @@ pub async fn run_rm(ctx: &CommandContext, args: RmArgs) -> Result<ExitCode> {
 }
 
 pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> {
-    let network = args.extensions.to_network_config();
-    let workspace = args.extensions.to_workspace_config();
+    let network = args.extensions.to_network_config()?;
+    let workspace = args.extensions.to_workspace_config()?;
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client

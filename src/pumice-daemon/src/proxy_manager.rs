@@ -129,6 +129,16 @@ fn build_secret_binding(
             "secret placeholder name must not be empty".to_string(),
         ));
     }
+    if matches!(
+        cfg.name.to_ascii_uppercase().as_str(),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "NO_PROXY"
+    ) {
+        return Err(SandboxError::InvalidArgument(format!(
+            "secret placeholder name `{}` conflicts with reserved proxy routing environment \
+             variable",
+            cfg.name
+        )));
+    }
     if !seen_names.insert(cfg.name.clone()) {
         return Err(SandboxError::InvalidArgument(format!(
             "duplicate secret placeholder name `{}`",
@@ -512,6 +522,42 @@ mod tests {
         String::from_utf8_lossy(&buf).into_owned()
     }
 
+    async fn assert_proxy_closed(proxy_addr: SocketAddr) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        loop {
+            match TcpStream::connect(proxy_addr).await {
+                Err(_) => return,
+                Ok(mut stream) => {
+                    // Under parallel tests spawning subprocesses, a concurrent fork()-before-exec()
+                    // can briefly hold the listening fd open. Confirm the revoked proxy never
+                    // serves a response and closes promptly.
+                    let _ = stream
+                        .write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+                        .await;
+                    let mut buf = [0u8; 64];
+                    if let Ok(Ok(n)) = tokio::time::timeout(
+                        std::time::Duration::from_millis(50),
+                        stream.read(&mut buf),
+                    )
+                    .await
+                    {
+                        assert_eq!(
+                            n,
+                            0,
+                            "revoked proxy unexpectedly responded: {}",
+                            String::from_utf8_lossy(&buf[..n])
+                        );
+                    }
+                    assert!(
+                        tokio::time::Instant::now() < deadline,
+                        "proxy listener at {proxy_addr} remained connectable after unregister"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }
+        }
+    }
+
     #[test]
     fn rejects_orphaned_network_fields_when_disabled() {
         let mgr = ProxyManager::new(DEFAULT_PROXY_BIND_ADDR, None);
@@ -554,6 +600,20 @@ mod tests {
             ..Default::default()
         };
         let err = mgr.validate_config(&cfg, Some(&caller_env)).unwrap_err();
+        assert!(matches!(err, SandboxError::InvalidArgument(_)));
+
+        let reserved_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            secrets: vec![SecretPlaceholderConfig {
+                name: "http_proxy".to_string(),
+                allowed_hosts: vec!["api.example.com".to_string()],
+                host_file_path: secret_file.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = mgr.validate_config(&reserved_cfg, None).unwrap_err();
         assert!(matches!(err, SandboxError::InvalidArgument(_)));
     }
 
@@ -679,6 +739,6 @@ mod tests {
         mgr.unregister("sb-proxy-test").await;
         assert!(!mgr.is_registered("sb-proxy-test"));
         assert_eq!(mgr.active_count(), 0);
-        let _ = TcpStream::connect(proxy_addr).await.unwrap_err();
+        assert_proxy_closed(proxy_addr).await;
     }
 }

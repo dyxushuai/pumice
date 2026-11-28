@@ -9,13 +9,25 @@ mod common;
 use std::fs;
 use std::path::Path;
 use std::process::Command as StdCommand;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use common::MockServer;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use pumice_daemon::config::{CliArgs, DaemonConfig};
+use pumice_daemon::console_client::ConsoleClient;
 use pumice_daemon::server::DaemonServer;
+use pumice_proto::wire::{
+    CopyAck, CopyDirection, CopyDone, CopyStart, ExecExit, ExecExitStatus, ExecStart, FLAG_EOF,
+    FLAG_NONE, Frame, MsgType,
+};
 use serde_json::Value;
 use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::process::Command;
 
 fn pumice_bin() -> &'static str {
@@ -397,6 +409,361 @@ async fn cli_workspace_subcommands_end_to_end_against_real_pumiced() {
     assert_eq!(rm_json["branch"], "agent-branch");
     assert_eq!(rm_json["deleted"], true);
 
+    // 9. Relative path `.` passed from a different CLI cwd resolves against CLI cwd, not daemon
+    //    cwd.
+    let rel_snap = Command::new(pumice_bin())
+        .current_dir(&repo_dir)
+        .arg("--socket")
+        .arg(&sock)
+        .args([
+            "--json",
+            "workspace",
+            "snapshot",
+            ".",
+            "--branch",
+            "rel-main",
+        ])
+        .output()
+        .await
+        .expect("spawn pumice with relative path");
+    assert!(
+        rel_snap.status.success(),
+        "relative snapshot failed: {}",
+        String::from_utf8_lossy(&rel_snap.stderr)
+    );
+    let rel_json: Value = serde_json::from_slice(&rel_snap.stdout).unwrap();
+    assert_eq!(rel_json["branch"], "rel-main");
+    assert_eq!(rel_json["file_count"], 1);
+
+    // 10. Orphaned `--workspace-mount` without `--workspace-branch` or `--workspace-dir` fails
+    //     fast.
+    let orphan_ws = run_pumice(&sock, &["sandbox", "create", "--workspace-mount", "/repo"]).await;
+    assert!(!orphan_ws.status.success());
+    let orphan_stderr = String::from_utf8_lossy(&orphan_ws.stderr);
+    assert!(
+        orphan_stderr.contains("--workspace-mount"),
+        "unexpected stderr: {orphan_stderr}"
+    );
+
+    let _ = spawned.shutdown_tx.send(());
+    spawned.task.await.unwrap().unwrap();
+}
+
+async fn read_wire_frame(conn: &mut UnixStream, buf: &mut Vec<u8>) -> Option<Frame> {
+    let mut tmp = [0u8; 8192];
+    loop {
+        if let Some((frame, consumed)) = Frame::decode_stream(buf).unwrap() {
+            buf.drain(..consumed);
+            return Some(frame);
+        }
+        let n = conn.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn write_wire_frame(conn: &mut UnixStream, frame: Frame) {
+    conn.write_all(&frame.encode().unwrap()).await.unwrap();
+}
+
+fn pack_dir_tar_gz(dir: &Path) -> Vec<u8> {
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    {
+        let mut tar = tar::Builder::new(&mut enc);
+        tar.append_dir_all(".", dir).unwrap();
+        tar.finish().unwrap();
+    }
+    enc.finish().unwrap()
+}
+
+#[tokio::test]
+async fn cli_workspace_push_and_pull_against_real_pumiced_and_mock_guest() {
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--assets-dir",
+        assets.to_str().unwrap(),
+        "--spare-pool-size",
+        "0",
+        "--disable-prewarm",
+    ]);
+    let spawned = DaemonServer::spawn_with_shutdown(DaemonConfig::from_cli(cli)).unwrap();
+    let mgr = Arc::clone(&spawned.manager);
+
+    // Snapshot v1 and v2 on host.
+    let v1_dir = tmp.path().join("v1");
+    fs::create_dir_all(&v1_dir).unwrap();
+    fs::write(v1_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(v1_dir.join("old.txt"), "delete-me\n").unwrap();
+
+    let v2_dir = tmp.path().join("v2");
+    fs::create_dir_all(&v2_dir).unwrap();
+    fs::write(v2_dir.join("keep.txt"), "keep\n").unwrap();
+    fs::write(v2_dir.join("new.txt"), "added-v2\n").unwrap();
+
+    assert!(
+        run_pumice(
+            &sock,
+            &[
+                "workspace",
+                "snapshot",
+                v1_dir.to_str().unwrap(),
+                "--branch",
+                "v1"
+            ],
+        )
+        .await
+        .status
+        .success()
+    );
+    assert!(
+        run_pumice(
+            &sock,
+            &[
+                "workspace",
+                "snapshot",
+                v2_dir.to_str().unwrap(),
+                "--branch",
+                "v2"
+            ],
+        )
+        .await
+        .status
+        .success()
+    );
+
+    // Attach a mock guest VirtioConsole to real `pumiced`.
+    let ctrl_sock = tmp.path().join("cli-guest.sock");
+    let listener = UnixListener::bind(&ctrl_sock).unwrap();
+    let guest_root = tmp.path().join("guest-workspace");
+    fs::create_dir_all(&guest_root).unwrap();
+    let guest_root_task = guest_root.clone();
+    let mock_guest = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut copy_buf = Vec::new();
+        while let Some(frame) = read_wire_frame(&mut conn, &mut buf).await {
+            let ep = frame.header.epoch_id;
+            let req_id = frame.header.req_id;
+            match frame.header.msg_type {
+                MsgType::CopyStart => {
+                    let start = CopyStart::decode(&frame.payload).unwrap();
+                    match start.direction {
+                        CopyDirection::HostToGuest => {
+                            copy_buf.clear();
+                            let ack = CopyAck {
+                                initial_credit: 1024 * 1024,
+                                accepted_size: 0,
+                                mode: 0o755,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                        CopyDirection::GuestToHost => {
+                            let payload = pack_dir_tar_gz(&guest_root_task);
+                            let ack = CopyAck {
+                                initial_credit: 1024 * 1024,
+                                accepted_size: payload.len() as u64,
+                                mode: 0o755,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(
+                                    MsgType::CopyChunk,
+                                    FLAG_EOF,
+                                    ep,
+                                    req_id,
+                                    payload.clone(),
+                                )
+                                .unwrap(),
+                            )
+                            .await;
+                            let done = CopyDone {
+                                bytes_transferred: payload.len() as u64,
+                                files_transferred: 1,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                MsgType::CopyChunk => {
+                    copy_buf.extend_from_slice(&frame.payload);
+                    if frame.header.is_eof() {
+                        let dec = GzDecoder::new(copy_buf.as_slice());
+                        let mut archive = tar::Archive::new(dec);
+                        archive.unpack(&guest_root_task).unwrap();
+                        let done = CopyDone {
+                            bytes_transferred: copy_buf.len() as u64,
+                            files_transferred: 1,
+                        };
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                .unwrap(),
+                        )
+                        .await;
+                    }
+                }
+                MsgType::ExecStart => {
+                    let start = ExecStart::decode(&frame.payload).unwrap();
+                    if start.argv.first().is_some_and(|a| a == "/bin/rm") {
+                        for arg in start.argv.iter().skip(3) {
+                            if let Some(rel) = arg.strip_prefix("/workspace/") {
+                                let target = guest_root_task.join(rel);
+                                if target.is_dir() {
+                                    let _ = fs::remove_dir_all(&target);
+                                } else {
+                                    let _ = fs::remove_file(&target);
+                                }
+                            }
+                        }
+                    }
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, Vec::new()).unwrap(),
+                    )
+                    .await;
+                    let exit = ExecExit {
+                        exit_code: 0,
+                        signal: 0,
+                        status: ExecExitStatus::Exited,
+                        duration_ms: 1,
+                        error_message: String::new(),
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecExit,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            exit.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox("sb-cli-ws".into(), String::new(), None, Some(console))
+        .unwrap();
+
+    // 1. `pumice --json workspace push sb-cli-ws --branch v1` (initial full sync).
+    let push1_out = run_pumice(
+        &sock,
+        &["--json", "workspace", "push", "sb-cli-ws", "--branch", "v1"],
+    )
+    .await;
+    assert!(
+        push1_out.status.success(),
+        "push1 failed: {}",
+        String::from_utf8_lossy(&push1_out.stderr)
+    );
+    let push1: Value = serde_json::from_slice(&push1_out.stdout).unwrap();
+    assert_eq!(push1["incremental"], false);
+    assert_eq!(push1["written_entries"], 2);
+    assert_eq!(
+        fs::read_to_string(guest_root.join("old.txt")).unwrap(),
+        "delete-me\n"
+    );
+
+    // 2. `pumice workspace push sb-cli-ws --branch v2` (human output, incremental delta + delete).
+    let push2_out = run_pumice(&sock, &["workspace", "push", "sb-cli-ws", "--branch", "v2"]).await;
+    assert!(
+        push2_out.status.success(),
+        "push2 failed: {}",
+        String::from_utf8_lossy(&push2_out.stderr)
+    );
+    let push2_text = String::from_utf8_lossy(&push2_out.stdout);
+    assert!(push2_text.contains("incremental"), "push2: {push2_text}");
+    assert!(!guest_root.join("old.txt").exists());
+    assert_eq!(
+        fs::read_to_string(guest_root.join("new.txt")).unwrap(),
+        "added-v2\n"
+    );
+
+    // 3. Simulate guest edits and `pumice --json workspace pull sb-cli-ws --branch agent-out`.
+    fs::write(guest_root.join("new.txt"), "edited-in-guest\n").unwrap();
+    fs::write(guest_root.join("agent.rs"), "pub const OK: bool = true;\n").unwrap();
+
+    let pull_out = run_pumice(
+        &sock,
+        &[
+            "--json",
+            "workspace",
+            "pull",
+            "sb-cli-ws",
+            "--branch",
+            "agent-out",
+            "--message",
+            "guest edits",
+        ],
+    )
+    .await;
+    assert!(
+        pull_out.status.success(),
+        "pull failed: {}",
+        String::from_utf8_lossy(&pull_out.stderr)
+    );
+    let pull: Value = serde_json::from_slice(&pull_out.stdout).unwrap();
+    assert_eq!(pull["branch"], "agent-out");
+    assert_eq!(pull["file_count"], 3);
+
+    // 4. Verify `pumice --json workspace diff v2 agent-out --patch` captures guest edits.
+    let diff_out = run_pumice(
+        &sock,
+        &["--json", "workspace", "diff", "v2", "agent-out", "--patch"],
+    )
+    .await;
+    assert!(diff_out.status.success());
+    let diff: Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff["stats"]["added"], 1);
+    assert_eq!(diff["stats"]["modified"], 1);
+    assert!(
+        diff["unified_patch"]
+            .as_str()
+            .unwrap()
+            .contains("+edited-in-guest")
+    );
+
+    mock_guest.abort();
     let _ = spawned.shutdown_tx.send(());
     spawned.task.await.unwrap().unwrap();
 }

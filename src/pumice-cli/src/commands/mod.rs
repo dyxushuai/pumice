@@ -7,10 +7,10 @@ pub mod image;
 pub mod sandbox;
 pub mod workspace;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
 use crate::client::resolve_socket_path;
@@ -91,6 +91,16 @@ pub fn parse_key_val(raw: &str) -> Result<(String, String)> {
         bail!("key cannot be empty in '{raw}'");
     }
     Ok((key.to_string(), val.to_string()))
+}
+
+/// Resolve a host path relative to the CLI's current working directory before sending it over
+/// UDS gRPC to `pumiced` (which may run in a different working directory).
+pub(crate) fn resolve_host_path_string(path: &Path) -> Result<String> {
+    if path.is_absolute() {
+        return Ok(path.display().to_string());
+    }
+    let cwd = std::env::current_dir().context("failed to determine current working directory")?;
+    Ok(cwd.join(path).display().to_string())
 }
 
 /// Dispatch a parsed CLI invocation to its command handler.

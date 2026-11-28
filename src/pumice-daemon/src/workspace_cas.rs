@@ -4,15 +4,17 @@
 //! O(1) branching, diff/unified-patch rendering, incremental content-hash delta export, and safe
 //! drift-checked host/Git merge-back run strictly on the host control plane via [`pumice_cas`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use pumice_cas::{
-    AllowDirtyWorktree, BranchName, CasError, Commit, CommitOptions, Compression, DiffEntry,
-    Digest, DriftPolicy, DriftReason, FlatEntry, GitDirPolicy, GitMergeMode, HostDriftConflict,
-    IngestOptions, MergeBackOptions, RelPath, TreeDiff, UnifiedDiffOptions, WorkspaceStore,
-    inspect_git_repo,
+    AllowDirtyWorktree, BranchName, CasError, Commit, CommitOptions, Compression, DeltaWrite,
+    DiffEntry, Digest, DriftPolicy, DriftReason, FlatEntry, GitDirPolicy, GitMergeMode,
+    HostDriftConflict, IngestOptions, MergeBackOptions, RelPath, TreeDiff, UnifiedDiffOptions,
+    WorkspaceStore, inspect_git_repo,
 };
 use pumice_proto::v1::{
     CopyFormat as ProtoCopyFormat, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
@@ -34,6 +36,10 @@ use crate::sandbox_state::{RunCommandParams, SandboxError};
 
 /// Default guest path where CAS workspaces are synced when `guest_path` / `mount_path` is omitted.
 pub const DEFAULT_WORKSPACE_GUEST_PATH: &str = "/workspace";
+/// Maximum paths removed per `/bin/rm -rf --` invocation inside a guest.
+const MAX_DELETE_PATHS_PER_BATCH: usize = 128;
+/// Maximum serialized argument bytes per `/bin/rm -rf --` batch (well below `MAX_FRAME_PAYLOAD`).
+const MAX_DELETE_ARG_BYTES: usize = 64 * 1024;
 
 /// Validated workspace attachment specification extracted from [`WorkspaceConfig`] before VM boot.
 #[derive(Debug, Clone)]
@@ -65,6 +71,10 @@ pub struct PreparedWorkspacePush {
     pub archive_tar_gz: Vec<u8>,
     /// Validated relative paths removed since the prior sync (deepest-first).
     pub deletes: Vec<RelPath>,
+    /// Validated relative paths to remove before tar extraction (includes both `deletes` and
+    /// type-changed paths such as `dir <-> file` or `symlink <-> file` so `pumice-agent` never
+    /// hits `EISDIR`/`EEXIST` or follows an old symlink).
+    pub pre_remove_paths: Vec<RelPath>,
     /// Number of entries written by `archive_tar_gz`.
     pub written_entries: u64,
     /// Number of unchanged entries skipped by incremental delta sync.
@@ -83,6 +93,7 @@ struct SyncedSandboxWorkspace {
     head_commit: String,
     tree: Digest,
     host_repo_path: String,
+    updated_seq: u64,
 }
 
 impl SyncedSandboxWorkspace {
@@ -105,6 +116,7 @@ pub struct WorkspaceCasManager {
     /// Tracks the last synced CAS tree per `(sandbox_id, normalized_guest_path)` so subsequent
     /// pushes compute minimal content-hash deltas instead of re-sending unchanged files.
     synced: RwLock<HashMap<(String, String), SyncedSandboxWorkspace>>,
+    next_seq: AtomicU64,
 }
 
 impl WorkspaceCasManager {
@@ -114,6 +126,7 @@ impl WorkspaceCasManager {
         Ok(Self {
             store,
             synced: RwLock::new(HashMap::new()),
+            next_seq: AtomicU64::new(1),
         })
     }
 
@@ -131,6 +144,13 @@ impl WorkspaceCasManager {
         cfg: &WorkspaceConfig,
     ) -> Result<Option<ValidatedWorkspaceSpec>, SandboxError> {
         if cfg.host_repo_path.is_empty() && cfg.branch.is_empty() {
+            if !cfg.mount_path.is_empty() || cfg.git_repo || cfg.read_only_anchor {
+                return Err(SandboxError::InvalidArgument(
+                    "workspace must specify branch or host_repo_path when mount_path, git_repo, \
+                     or read_only_anchor are set"
+                        .to_string(),
+                ));
+            }
             return Ok(None);
         }
 
@@ -409,11 +429,8 @@ impl WorkspaceCasManager {
             .get(&(sandbox_id.to_string(), guest_path.clone()))
             .cloned();
 
-        let prev_tree = if full_sync {
-            None
-        } else {
-            prev.as_ref().map(|s| s.tree)
-        };
+        let prev_known_tree = prev.as_ref().map(|s| s.tree);
+        let prev_tree = if full_sync { None } else { prev_known_tree };
         let host_repo_path = override_host_repo
             .map(ToOwned::to_owned)
             .or_else(|| prev.as_ref().map(|s| s.host_repo_path.clone()))
@@ -433,6 +450,7 @@ impl WorkspaceCasManager {
                     .plan_delta(base_tree, target_tree)
                     .map_err(map_cas_error)?;
                 let written_entries = plan.writes.len() as u64;
+                let pre_remove_paths = collect_pre_remove_paths(&plan.deletes, &plan.writes);
                 let bundle = store
                     .export_delta_bundle(base_tree, target_tree, Compression::Gzip)
                     .map_err(map_cas_error)?;
@@ -444,12 +462,25 @@ impl WorkspaceCasManager {
                     incremental: true,
                     archive_tar_gz: bundle.archive,
                     deletes: bundle.deletes,
+                    pre_remove_paths,
                     written_entries,
                     unchanged_entries: bundle.unchanged_entries,
                     host_repo_path,
                     base_commit,
                 })
             } else {
+                // Even on a full sync, if this sandbox path was previously synced, remove any
+                // paths deleted or type-changed since the last synced tree so stale files and
+                // conflicting entry kinds (`file <-> dir`, `symlink <-> file`) never survive.
+                let (deletes, pre_remove_paths) = if let Some(prior_tree) = prev_known_tree {
+                    let plan = store
+                        .plan_delta(prior_tree, target_tree)
+                        .map_err(map_cas_error)?;
+                    let pre_remove = collect_pre_remove_paths(&plan.deletes, &plan.writes);
+                    (plan.deletes, pre_remove)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
                 let manifest = store.build_manifest(target_tree).map_err(map_cas_error)?;
                 let written_entries = manifest.entries.len() as u64;
                 let archive_tar_gz = store
@@ -462,7 +493,8 @@ impl WorkspaceCasManager {
                     guest_path,
                     incremental: false,
                     archive_tar_gz,
-                    deletes: Vec::new(),
+                    deletes,
+                    pre_remove_paths,
                     written_entries,
                     unchanged_entries: 0,
                     host_repo_path,
@@ -486,6 +518,7 @@ impl WorkspaceCasManager {
             head_commit: push.commit_id.clone(),
             tree: push.tree,
             host_repo_path: push.host_repo_path.clone(),
+            updated_seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
         };
         let info = state.to_proto();
         self.synced
@@ -601,6 +634,7 @@ impl WorkspaceCasManager {
             head_commit: commit_hex,
             tree: new_tree,
             host_repo_path,
+            updated_seq: self.next_seq.fetch_add(1, Ordering::Relaxed),
         };
         let info = state.to_proto();
         guard.insert(key, state);
@@ -738,6 +772,16 @@ impl WorkspaceCasManager {
                     };
                     if req.dry_run {
                         let status = inspect_git_repo(&host_dir).map_err(map_cas_error)?;
+                        if allow_dirty == AllowDirtyWorktree::No && !status.is_clean {
+                            return Err(map_cas_error(CasError::Git {
+                                command: "status".to_owned(),
+                                message: format!(
+                                    "working tree has {} dirty path(s): {}",
+                                    status.dirty_paths.len(),
+                                    status.dirty_paths.join(", ")
+                                ),
+                            }));
+                        }
                         let plan = store
                             .plan_merge_back(base_tree, target_tree, &status.repo_root, &opts)
                             .map_err(map_cas_error)?;
@@ -788,7 +832,18 @@ impl WorkspaceCasManager {
                 WorkspaceGitMergeMode::NewBranch => {
                     let branch_name = BranchName::parse(&req.git_branch).map_err(map_cas_error)?;
                     if req.dry_run {
-                        let _status = inspect_git_repo(&host_dir).map_err(map_cas_error)?;
+                        let status = inspect_git_repo(&host_dir).map_err(map_cas_error)?;
+                        if branch_name.as_str() == "HEAD" {
+                            return Err(map_cas_error(CasError::InvalidBranchName(
+                                "refusing ambiguous Git branch name 'HEAD'".to_owned(),
+                            )));
+                        }
+                        let rev = if req.git_base_rev.is_empty() {
+                            "HEAD"
+                        } else {
+                            req.git_base_rev.as_str()
+                        };
+                        validate_git_dry_run_new_branch(&status.repo_root, &branch_name, rev)?;
                         let diff = store
                             .diff_trees(base_tree, target_tree)
                             .map_err(map_cas_error)?;
@@ -865,13 +920,22 @@ impl WorkspaceCasManager {
         }
     }
 
+    /// Invalidate cached sync tracking for a single `(sandbox_id, guest_path)` mount (e.g. after a
+    /// partial push failure so the next push performs a safe full sync).
+    pub fn invalidate_sandbox_path(&self, sandbox_id: &str, guest_path: &str) {
+        if let Ok(mut guard) = self.synced.write() {
+            guard.remove(&(sandbox_id.to_string(), guest_path.to_string()));
+        }
+    }
+
     /// Return the most recently synced workspace metadata for `sandbox_id`, if any.
     #[must_use]
     pub fn get_sandbox_info(&self, sandbox_id: &str) -> Option<SandboxWorkspaceInfo> {
         let guard = self.synced.read().ok()?;
         guard
             .iter()
-            .find(|((sb, _), _)| sb == sandbox_id)
+            .filter(|((sb, _), _)| sb == sandbox_id)
+            .max_by_key(|(_, state)| state.updated_seq)
             .map(|(_, state)| state.to_proto())
     }
 }
@@ -899,37 +963,50 @@ impl SandboxManager {
             )
             .await?;
 
-        if !push.deletes.is_empty() {
-            let mut argv = Vec::with_capacity(push.deletes.len() + 3);
-            argv.push("/bin/rm".to_string());
-            argv.push("-rf".to_string());
-            argv.push("--".to_string());
-            for rel in &push.deletes {
-                argv.push(format!("{}/{}", push.guest_path, rel.as_str()));
-            }
-            let mut rx = self
-                .run_command(RunCommandParams {
-                    sandbox_id: sandbox_id.to_string(),
-                    argv,
-                    env: HashMap::new(),
-                    cwd: String::new(),
-                    timeout_ms: 30_000,
-                })
-                .await?;
-            while let Some(item) = rx.recv().await {
-                let ev = item.map_err(|s| {
-                    SandboxError::Internal(format!(
-                        "workspace incremental delete failed inside sandbox `{sandbox_id}`: {}",
-                        s.message()
-                    ))
-                })?;
-                if let Some(run_command_event::Event::Exit(exit)) = ev.event
-                    && exit.exit_code != 0
+        let mut mutated_guest = false;
+        if !push.pre_remove_paths.is_empty() {
+            for argv in chunk_remove_paths(&push.guest_path, &push.pre_remove_paths) {
+                mutated_guest = true;
+                let mut rx = match self
+                    .run_command(RunCommandParams {
+                        sandbox_id: sandbox_id.to_string(),
+                        argv,
+                        env: HashMap::new(),
+                        cwd: String::new(),
+                        timeout_ms: 30_000,
+                    })
+                    .await
                 {
-                    return Err(SandboxError::Internal(format!(
-                        "workspace incremental delete exited with status {} ({})",
-                        exit.exit_code, exit.error_message
-                    )));
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        self.workspaces
+                            .invalidate_sandbox_path(sandbox_id, &push.guest_path);
+                        return Err(err);
+                    }
+                };
+                while let Some(item) = rx.recv().await {
+                    let ev = match item {
+                        Ok(ev) => ev,
+                        Err(s) => {
+                            self.workspaces
+                                .invalidate_sandbox_path(sandbox_id, &push.guest_path);
+                            return Err(SandboxError::Internal(format!(
+                                "workspace incremental delete failed inside sandbox \
+                                 `{sandbox_id}`: {}",
+                                s.message()
+                            )));
+                        }
+                    };
+                    if let Some(run_command_event::Event::Exit(exit)) = ev.event
+                        && exit.exit_code != 0
+                    {
+                        self.workspaces
+                            .invalidate_sandbox_path(sandbox_id, &push.guest_path);
+                        return Err(SandboxError::Internal(format!(
+                            "workspace incremental delete exited with status {} ({})",
+                            exit.exit_code, exit.error_message
+                        )));
+                    }
                 }
             }
         }
@@ -946,7 +1023,7 @@ impl SandboxManager {
                     }
                 }
             });
-            let done = self
+            let copy_res = self
                 .copy_to_sandbox(
                     sandbox_id,
                     push.guest_path.clone(),
@@ -955,8 +1032,18 @@ impl SandboxManager {
                     total_bytes,
                     rx,
                 )
-                .await?;
+                .await;
             let _ = pump.await;
+            let done = match copy_res {
+                Ok(done) => done,
+                Err(err) => {
+                    if mutated_guest {
+                        self.workspaces
+                            .invalidate_sandbox_path(sandbox_id, &push.guest_path);
+                    }
+                    return Err(err);
+                }
+            };
             bytes_transferred = if done.bytes_transferred > 0 {
                 done.bytes_transferred
             } else {
@@ -1032,6 +1119,108 @@ pub fn normalize_workspace_guest_path(raw: &str) -> Result<String, SandboxError>
         ));
     }
     Ok(trimmed.to_string())
+}
+
+fn collect_pre_remove_paths(deletes: &[RelPath], writes: &[DeltaWrite]) -> Vec<RelPath> {
+    let mut set: BTreeSet<RelPath> = deletes.iter().cloned().collect();
+    for write in writes {
+        if let Some(ref prev) = write.previous
+            && std::mem::discriminant(prev) != std::mem::discriminant(&write.entry)
+        {
+            set.insert(write.path.clone());
+        }
+    }
+    let mut paths: Vec<RelPath> = set.into_iter().collect();
+    paths.sort_by(|a, b| {
+        b.as_str()
+            .matches('/')
+            .count()
+            .cmp(&a.as_str().matches('/').count())
+            .then_with(|| b.as_str().cmp(a.as_str()))
+    });
+    paths
+}
+
+fn chunk_remove_paths(guest_path: &str, paths: &[RelPath]) -> Vec<Vec<String>> {
+    let mut batches = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    let mut current_bytes = 0usize;
+
+    for rel in paths {
+        let full = format!("{guest_path}/{}", rel.as_str());
+        let item_bytes = full.len() + 8;
+        let would_exceed = !current.is_empty()
+            && (current.len() >= MAX_DELETE_PATHS_PER_BATCH
+                || current_bytes.saturating_add(item_bytes) > MAX_DELETE_ARG_BYTES);
+        if would_exceed {
+            let mut argv = Vec::with_capacity(current.len() + 3);
+            argv.push("/bin/rm".to_string());
+            argv.push("-rf".to_string());
+            argv.push("--".to_string());
+            argv.extend(std::mem::take(&mut current));
+            batches.push(argv);
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(item_bytes);
+        current.push(full);
+    }
+
+    if !current.is_empty() {
+        let mut argv = Vec::with_capacity(current.len() + 3);
+        argv.push("/bin/rm".to_string());
+        argv.push("-rf".to_string());
+        argv.push("--".to_string());
+        argv.extend(current);
+        batches.push(argv);
+    }
+    batches
+}
+
+fn validate_git_dry_run_new_branch(
+    repo_root: &Path,
+    branch_name: &BranchName,
+    rev: &str,
+) -> Result<(), SandboxError> {
+    if rev.is_empty()
+        || rev.starts_with('-')
+        || rev
+            .bytes()
+            .any(|b| b == 0 || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err(SandboxError::InvalidArgument(format!(
+            "invalid git_base_rev `{rev}`"
+        )));
+    }
+
+    let rev_check = StdCommand::new("git")
+        .current_dir(repo_root)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{rev}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|err| SandboxError::Internal(format!("failed to invoke git rev-parse: {err}")))?;
+    if !rev_check.status.success() {
+        return Err(map_cas_error(CasError::Git {
+            command: "rev-parse".to_owned(),
+            message: format!("base revision `{rev}` does not resolve to a commit"),
+        }));
+    }
+
+    let ref_name = format!("refs/heads/{branch_name}");
+    let ref_check = StdCommand::new("git")
+        .current_dir(repo_root)
+        .args(["show-ref", "--verify", "--quiet", &ref_name])
+        .output()
+        .map_err(|err| SandboxError::Internal(format!("failed to invoke git show-ref: {err}")))?;
+    if ref_check.status.success() {
+        return Err(map_cas_error(CasError::BranchExists(
+            branch_name.as_str().to_owned(),
+        )));
+    }
+    Ok(())
 }
 
 async fn run_blocking<F, T>(f: F) -> Result<T, SandboxError>
@@ -1426,5 +1615,258 @@ mod tests {
             normalize_workspace_guest_path("/workspace/").unwrap(),
             "/workspace"
         );
+    }
+
+    #[test]
+    fn rejects_orphaned_workspace_config_fields() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = WorkspaceCasManager::open(tmp.path().join("cas")).unwrap();
+
+        assert!(
+            mgr.validate_workspace_config(&WorkspaceConfig::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            mgr.validate_workspace_config(&WorkspaceConfig {
+                mount_path: "/repo".to_string(),
+                ..Default::default()
+            }),
+            Err(SandboxError::InvalidArgument(_))
+        ));
+        assert!(matches!(
+            mgr.validate_workspace_config(&WorkspaceConfig {
+                git_repo: true,
+                ..Default::default()
+            }),
+            Err(SandboxError::InvalidArgument(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn pre_remove_paths_handles_type_changes_full_sync_and_batch_chunking() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = WorkspaceCasManager::open(tmp.path().join("cas")).unwrap();
+
+        let dir_v1 = tmp.path().join("v1");
+        fs::create_dir_all(dir_v1.join("swap_dir")).unwrap();
+        fs::write(dir_v1.join("swap_dir/inner.txt"), "inside dir\n").unwrap();
+        fs::write(dir_v1.join("swap_file"), "was a file\n").unwrap();
+        fs::write(dir_v1.join("removed.txt"), "delete me\n").unwrap();
+
+        mgr.snapshot_workspace(SnapshotWorkspaceRequest {
+            host_path: dir_v1.to_string_lossy().into_owned(),
+            branch: "v1".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let dir_v2 = tmp.path().join("v2");
+        fs::create_dir_all(dir_v2.join("swap_file")).unwrap();
+        fs::write(dir_v2.join("swap_file/nested.txt"), "now a dir\n").unwrap();
+        fs::write(dir_v2.join("swap_dir"), "now a file\n").unwrap();
+
+        mgr.snapshot_workspace(SnapshotWorkspaceRequest {
+            host_path: dir_v2.to_string_lossy().into_owned(),
+            branch: "v2".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let push1 = mgr
+            .prepare_push_to_sandbox("sb-tc", "v1", "/workspace", false, None)
+            .await
+            .unwrap();
+        assert!(!push1.incremental);
+        assert!(push1.pre_remove_paths.is_empty());
+        mgr.record_push_complete("sb-tc", &push1).unwrap();
+
+        // Incremental push v1 -> v2 must include both true deletes AND type-changed paths in
+        // `pre_remove_paths`, while reporting only true deletes in `deletes`.
+        let push2 = mgr
+            .prepare_push_to_sandbox("sb-tc", "v2", "/workspace", false, None)
+            .await
+            .unwrap();
+        assert!(push2.incremental);
+        let pre_strs: Vec<&str> = push2.pre_remove_paths.iter().map(RelPath::as_str).collect();
+        assert!(
+            pre_strs.contains(&"removed.txt"),
+            "pre_remove: {pre_strs:?}"
+        );
+        assert!(pre_strs.contains(&"swap_dir"), "pre_remove: {pre_strs:?}");
+        assert!(pre_strs.contains(&"swap_file"), "pre_remove: {pre_strs:?}");
+        assert!(
+            pre_strs.contains(&"swap_dir/inner.txt"),
+            "pre_remove: {pre_strs:?}"
+        );
+
+        // Full sync v1 -> v2 against an already-synced mount must ALSO populate `pre_remove_paths`
+        // so deleted and type-changed paths do not survive in the guest.
+        let full_push = mgr
+            .prepare_push_to_sandbox("sb-tc", "v2", "/workspace", true, None)
+            .await
+            .unwrap();
+        assert!(!full_push.incremental);
+        let full_pre: Vec<&str> = full_push
+            .pre_remove_paths
+            .iter()
+            .map(RelPath::as_str)
+            .collect();
+        assert!(full_pre.contains(&"removed.txt"), "full_pre: {full_pre:?}");
+        assert!(full_pre.contains(&"swap_dir"), "full_pre: {full_pre:?}");
+        assert!(full_pre.contains(&"swap_file"), "full_pre: {full_pre:?}");
+
+        // Multiple mounts on one sandbox: `get_sandbox_info` deterministically returns the most
+        // recently updated mount.
+        let push_second_mount = mgr
+            .prepare_push_to_sandbox("sb-tc", "v2", "/workspace-b", false, None)
+            .await
+            .unwrap();
+        mgr.record_push_complete("sb-tc", &push_second_mount)
+            .unwrap();
+        let latest = mgr.get_sandbox_info("sb-tc").unwrap();
+        assert_eq!(latest.mount_path, "/workspace-b");
+        assert_eq!(latest.branch, "v2");
+
+        // Batch chunking splits > MAX_DELETE_PATHS_PER_BATCH into multiple bounded `/bin/rm`
+        // batches.
+        let many: Vec<RelPath> = (0..300)
+            .map(|i| RelPath::parse(&format!("dir/file-{i:04}.txt")).unwrap())
+            .collect();
+        let batches = chunk_remove_paths("/workspace", &many);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 3 + MAX_DELETE_PATHS_PER_BATCH);
+        assert_eq!(batches[1].len(), 3 + MAX_DELETE_PATHS_PER_BATCH);
+        assert_eq!(batches[2].len(), 3 + (300 - 2 * MAX_DELETE_PATHS_PER_BATCH));
+        for batch in &batches {
+            assert_eq!(&batch[..3], &["/bin/rm", "-rf", "--"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn git_merge_back_dry_run_enforces_dirty_and_branch_preconditions() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("git-repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "tester@example.com"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let mgr = WorkspaceCasManager::open(tmp.path().join("cas")).unwrap();
+        mgr.snapshot_workspace(SnapshotWorkspaceRequest {
+            host_path: repo.to_string_lossy().into_owned(),
+            branch: "base".to_string(),
+            git_repo: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let edited = tmp.path().join("edited");
+        fs::create_dir_all(&edited).unwrap();
+        fs::write(edited.join("a.txt"), "v2\n").unwrap();
+        mgr.snapshot_workspace(SnapshotWorkspaceRequest {
+            host_path: edited.to_string_lossy().into_owned(),
+            branch: "agent".to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        // NewBranch dry-run must reject existing Git branch `main`, ambiguous `HEAD`, and invalid
+        // `git_base_rev` just like non-dry-run execution.
+        let exists_err = mgr
+            .merge_back(MergeBackWorkspaceRequest {
+                base_ref: "base".to_string(),
+                target_ref: "agent".to_string(),
+                host_dir: repo.to_string_lossy().into_owned(),
+                dry_run: true,
+                git_mode: WorkspaceGitMergeMode::NewBranch as i32,
+                git_branch: "main".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(exists_err, SandboxError::FailedPrecondition(_)));
+
+        let head_err = mgr
+            .merge_back(MergeBackWorkspaceRequest {
+                base_ref: "base".to_string(),
+                target_ref: "agent".to_string(),
+                host_dir: repo.to_string_lossy().into_owned(),
+                dry_run: true,
+                git_mode: WorkspaceGitMergeMode::NewBranch as i32,
+                git_branch: "HEAD".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(head_err, SandboxError::InvalidArgument(_)));
+
+        let bad_rev_err = mgr
+            .merge_back(MergeBackWorkspaceRequest {
+                base_ref: "base".to_string(),
+                target_ref: "agent".to_string(),
+                host_dir: repo.to_string_lossy().into_owned(),
+                dry_run: true,
+                git_mode: WorkspaceGitMergeMode::NewBranch as i32,
+                git_branch: "pumice/new-branch".to_string(),
+                git_base_rev: "--bad-flag".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_rev_err, SandboxError::InvalidArgument(_)));
+
+        // Dirty worktree must fail `WorkingTree` dry-run when `git_allow_dirty == false`, and
+        // succeed when `git_allow_dirty == true`.
+        fs::write(repo.join("untracked.txt"), "dirty\n").unwrap();
+        let dirty_err = mgr
+            .merge_back(MergeBackWorkspaceRequest {
+                base_ref: "base".to_string(),
+                target_ref: "agent".to_string(),
+                host_dir: repo.to_string_lossy().into_owned(),
+                dry_run: true,
+                git_mode: WorkspaceGitMergeMode::WorkingTree as i32,
+                git_allow_dirty: false,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(dirty_err, SandboxError::FailedPrecondition(_)));
+
+        let allowed = mgr
+            .merge_back(MergeBackWorkspaceRequest {
+                base_ref: "base".to_string(),
+                target_ref: "agent".to_string(),
+                host_dir: repo.to_string_lossy().into_owned(),
+                dry_run: true,
+                git_mode: WorkspaceGitMergeMode::WorkingTree as i32,
+                git_allow_dirty: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(allowed.dry_run);
+        assert!(!allowed.applied);
     }
 }
