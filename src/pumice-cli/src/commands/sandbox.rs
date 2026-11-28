@@ -970,18 +970,14 @@ pub async fn run_attach(ctx: &CommandContext, args: AttachArgs) -> Result<ExitCo
     };
 
     let detected_winsize = winsize_fd.and_then(query_terminal_winsize);
-    let (cols, rows) = if args.cols.is_some() || args.rows.is_some() || detected_winsize.is_some() {
-        (
-            args.cols
-                .or_else(|| detected_winsize.map(|(c, _)| c))
-                .unwrap_or(80),
-            args.rows
-                .or_else(|| detected_winsize.map(|(_, r)| r))
-                .unwrap_or(24),
-        )
-    } else {
-        (0, 0)
-    };
+    let cols = args
+        .cols
+        .or_else(|| detected_winsize.map(|(c, _)| c))
+        .unwrap_or(0);
+    let rows = args
+        .rows
+        .or_else(|| detected_winsize.map(|(_, r)| r))
+        .unwrap_or(0);
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let start_req = RunCommandRequest {

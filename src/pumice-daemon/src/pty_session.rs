@@ -369,7 +369,10 @@ impl PtySession {
     }
 
     /// Detach the current viewer only if `viewer_id` is still the active viewer.
-    pub fn detach_if_viewer(&self, viewer_id: u64) {
+    ///
+    /// Returns `true` if this call detached `viewer_id`, or `false` if another viewer had already
+    /// superseded it (or the session was already detached/terminated).
+    pub fn detach_if_viewer(&self, viewer_id: u64) -> bool {
         let mut inner = self.inner.lock().expect("pty session lock poisoned");
         let matches_viewer = inner
             .viewer
@@ -380,7 +383,20 @@ impl PtySession {
             if matches!(inner.lifecycle, SessionLifecycle::Attached) {
                 inner.lifecycle = SessionLifecycle::Detached;
             }
+            true
+        } else {
+            false
         }
+    }
+
+    /// Return `true` if `viewer_id` is still the currently attached viewer.
+    #[must_use]
+    pub fn is_current_viewer(&self, viewer_id: u64) -> bool {
+        let inner = self.inner.lock().expect("pty session lock poisoned");
+        inner
+            .viewer
+            .as_ref()
+            .is_some_and(|v| v.viewer_id == viewer_id)
     }
 
     /// Record the latest PTY window dimensions after a successful resize.
@@ -569,6 +585,12 @@ impl PtySession {
                                 Some(tokio::time::Instant::now() + Duration::from_millis(100));
                         }
                         Some(ExecWireEvent::Error(code, msg)) => {
+                            if code == ErrorCode::NotFound
+                                && let Some(exit) = pending_exit.take()
+                            {
+                                self.finish_with_exit(exit);
+                                break;
+                            }
                             if code != ErrorCode::Busy {
                                 let _ = console
                                     .cancel_exec(
@@ -665,5 +687,125 @@ mod tests {
         assert_eq!(ring.len(), 10);
         let big = ring.snapshot_tail(10);
         assert_eq!(big, vec![(PtyStreamKind::Stdout, b"3456789XYZ".to_vec())]);
+    }
+
+    #[tokio::test]
+    async fn pending_exit_survives_late_not_found_wire_error_during_drain() {
+        use pumice_proto::wire::{
+            ErrorPayload, ExecExitStatus, ExecStart, FLAG_NONE, Frame, MsgType,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("pty-pump-drain.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp_buf = [0u8; 4096];
+            let start = loop {
+                if let Some((f, n)) = Frame::decode_stream(&buf).unwrap() {
+                    buf.drain(..n);
+                    break f;
+                }
+                let n = conn.read(&mut tmp_buf).await.unwrap();
+                buf.extend_from_slice(&tmp_buf[..n]);
+            };
+            assert_eq!(start.header.msg_type, MsgType::ExecStart);
+
+            // Emit ExecExit without EOFs first (starts 100ms drain window), then immediately emit
+            // ErrorCode::NotFound as would happen from a racing PtyResize after child exit.
+            let exit_frame = Frame::new(
+                MsgType::ExecExit,
+                FLAG_NONE,
+                start.header.epoch_id,
+                start.header.req_id,
+                ExecExit {
+                    exit_code: 0,
+                    signal: 0,
+                    status: ExecExitStatus::Exited,
+                    duration_ms: 1,
+                    error_message: String::new(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            let err_frame = Frame::new(
+                MsgType::Error,
+                FLAG_NONE,
+                start.header.epoch_id,
+                start.header.req_id,
+                ErrorPayload {
+                    code: ErrorCode::NotFound,
+                    message: "no active execution for exec_id".to_string(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap()
+            .encode()
+            .unwrap();
+            conn.write_all(&[exit_frame, err_frame].concat())
+                .await
+                .unwrap();
+            while conn.read(&mut tmp_buf).await.unwrap_or(0) > 0 {}
+        });
+
+        let console = Arc::new(
+            ConsoleClient::connect_with_retry(&sock, Duration::from_secs(2))
+                .await
+                .unwrap(),
+        );
+        let exec_handle = console
+            .start_exec(ExecStart {
+                timeout_ms: 0,
+                cwd: "/".into(),
+                argv: vec!["/bin/sh".into()],
+                env: Vec::new(),
+                initial_data_credit: 0,
+                tty: true,
+                cols: 80,
+                rows: 24,
+            })
+            .await
+            .unwrap();
+        let session = PtySession::spawn_from_exec(
+            "sb".into(),
+            "dev".into(),
+            vec!["/bin/sh".into()],
+            80,
+            24,
+            "xterm-256color".into(),
+            true,
+            Arc::clone(&console),
+            exec_handle,
+            None,
+        );
+        let (_v_tx, _v_rx) = oneshot::channel();
+        let outcome = session.attach(0, _v_tx);
+        let mut live_rx = match outcome {
+            AttachOutcome::Attached { live_rx, .. } => live_rx,
+            other => panic!("expected Attached, got {other:?}"),
+        };
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), live_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(ev, PtyOutput::Exit(ref ex) if ex.exit_code == 0),
+            "expected Exit(0), got {ev:?}"
+        );
+        let info = session.info();
+        assert_eq!(info.state, PtySessionState::Exited as i32);
+        assert_eq!(info.exit.unwrap().exit_code, 0);
+
+        drop(console);
+        server.await.unwrap();
     }
 }

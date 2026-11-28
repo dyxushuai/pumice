@@ -1233,14 +1233,18 @@ impl SandboxService for MockSandboxService {
                     PtySessionState::Exited as i32
                 };
                 existing.info.last_attached_unix_ms = 1_700_000_004_500;
-                if existing.alive && pty_cfg.cols > 0 && pty_cfg.rows > 0 {
-                    existing.info.cols = pty_cfg.cols;
-                    existing.info.rows = pty_cfg.rows;
+                if existing.alive && (pty_cfg.cols > 0 || pty_cfg.rows > 0) {
+                    if pty_cfg.cols > 0 {
+                        existing.info.cols = pty_cfg.cols;
+                    }
+                    if pty_cfg.rows > 0 {
+                        existing.info.rows = pty_cfg.rows;
+                    }
                     self.state
                         .last_interactive_resizes
                         .lock()
                         .unwrap()
-                        .push((pty_cfg.cols, pty_cfg.rows));
+                        .push((existing.info.cols, existing.info.rows));
                 }
                 effective_detach = existing.info.detach_on_disconnect;
                 let max_replay = if pty_cfg.replay_bytes == 0 {
@@ -1538,8 +1542,19 @@ impl SandboxService for MockSandboxService {
         if req.sandbox_id.is_empty() {
             return Err(Status::invalid_argument("sandbox_id must not be empty"));
         }
-        if req.session_id.is_empty() {
-            return Err(Status::invalid_argument("session_id must not be empty"));
+        if req.session_id.is_empty()
+            || req.session_id.len() > 64
+            || req.session_id == "."
+            || req.session_id == ".."
+            || !req
+                .session_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(Status::invalid_argument(format!(
+                "invalid session_id '{}'",
+                req.session_id
+            )));
         }
         let mut db = self.state.db.lock().unwrap();
         if !db.sandboxes.contains_key(&req.sandbox_id) {

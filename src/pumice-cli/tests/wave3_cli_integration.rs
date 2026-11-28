@@ -1125,7 +1125,8 @@ mod tests {
         assert!(sess_human_str.contains("dev"));
         assert!(sess_human_str.contains("DETACHED"));
 
-        // 4. `pumice sandbox attach <id> dev --replay-bytes 4096 --cols 120 --rows 40`
+        // 4. `pumice sandbox attach <id> dev --replay-bytes 4096 --cols 120 --rows 40`, then SIGINT
+        //    to detach while preserving the new 120x40 dimensions.
         let mut child_attach = Command::new(pumice_bin())
             .arg("--socket")
             .arg(&server.socket_path)
@@ -1146,41 +1147,18 @@ mod tests {
             .stderr(Stdio::from(slave))
             .spawn()
             .expect("spawn pty attach");
+        let attach_pid = i32::try_from(child_attach.id().expect("attach pid")).unwrap();
 
         let replayed = read_until(&async_master, "BEFORE_DETACH").await;
         assert!(replayed.contains("BEFORE_DETACH"), "replayed={replayed}");
 
-        {
-            let mut guard = async_master.writable().await.unwrap();
-            guard
-                .try_io(|inner| {
-                    let payload = b"__EXIT__";
-                    // SAFETY: `inner` is valid and `payload` is a readable byte buffer.
-                    let n = unsafe {
-                        libc::write(
-                            inner.get_ref().as_raw_fd(),
-                            payload.as_ptr().cast(),
-                            payload.len(),
-                        )
-                    };
-                    if n < 0 {
-                        Err(std::io::Error::last_os_error())
-                    } else {
-                        Ok(usize::try_from(n).unwrap_or(0))
-                    }
-                })
-                .unwrap()
-                .unwrap();
-        }
-
+        // SAFETY: `attach_pid` is our live child process.
+        assert_eq!(unsafe { libc::kill(attach_pid, libc::SIGINT) }, 0);
         let attach_status = tokio::time::timeout(Duration::from_secs(5), child_attach.wait())
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            attach_status.success(),
-            "attach exited with {attach_status}"
-        );
+        assert_eq!(attach_status.code(), Some(130));
         drop(async_master);
 
         let resizes = server
@@ -1190,6 +1168,45 @@ mod tests {
             .unwrap()
             .clone();
         assert!(resizes.contains(&(120, 40)), "resizes={resizes:?}");
+
+        // 4b. Single-axis `--cols 132` (no TTY, no `--rows`) preserves `rows=40`, then exits
+        // cleanly.
+        let mut child_single = Command::new(pumice_bin())
+            .arg("--socket")
+            .arg(&server.socket_path)
+            .args(["sandbox", "attach", &sb_id, "dev", "--cols", "132"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn single-axis attach");
+        {
+            let mut stdin = child_single.stdin.take().unwrap();
+            stdin.write_all(b"__EXIT__").await.unwrap();
+            stdin.flush().await.unwrap();
+            let single_out =
+                tokio::time::timeout(Duration::from_secs(5), child_single.wait_with_output())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert!(single_out.status.success());
+        }
+        let resizes_single = server
+            .state
+            .last_interactive_resizes
+            .lock()
+            .unwrap()
+            .clone();
+        assert_eq!(resizes_single, vec![(132, 40)]);
+
+        // 4c. Reattaching to an EXITED session still replays scrollback and exits cleanly.
+        let exited_attach = run_pumice(
+            &server.socket_path,
+            &["sandbox", "attach", &sb_id, "dev", "--replay-bytes", "64"],
+        )
+        .await;
+        assert!(exited_attach.status.success());
+        assert!(String::from_utf8_lossy(&exited_attach.stdout).contains("BEFORE_DETACH"));
 
         // 5. `pumice sandbox close-session <id> dev --json`
         let close_out = run_pumice(

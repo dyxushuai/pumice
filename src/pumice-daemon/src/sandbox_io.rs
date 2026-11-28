@@ -620,6 +620,23 @@ impl SandboxManager {
                                     Some(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
                             Some(ExecWireEvent::Error(code, msg)) => {
+                                if code == ErrorCode::NotFound
+                                    && let Some(exit) = pending_exit.take()
+                                {
+                                    seq = seq.saturating_add(1);
+                                    let ev = RunCommandEvent {
+                                        event: Some(run_command_event::Event::Exit(CommandExit {
+                                            exit_code: exit.exit_code,
+                                            signal: exit.signal,
+                                            status: map_exit_status(exit.status) as i32,
+                                            duration_ms: exit.duration_ms,
+                                            error_message: exit.error_message,
+                                        })),
+                                        seq,
+                                    };
+                                    let _ = out_tx.send(Ok(ev)).await;
+                                    break;
+                                }
                                 if code != ErrorCode::Busy {
                                     let _ = console
                                         .cancel_exec(
@@ -698,6 +715,8 @@ impl SandboxManager {
                 old_active: Option<ActiveRunHandle>,
                 run_token: u64,
                 run_abort_rx: oneshot::Receiver<String>,
+                viewer_abort_rx: oneshot::Receiver<String>,
+                outcome: AttachOutcome,
             },
             Create {
                 console: Arc<ConsoleClient>,
@@ -775,12 +794,18 @@ impl SandboxManager {
                     session_id: Some(session_id.clone()),
                     abort_tx: run_abort_tx,
                 });
+                // Attach atomically under `sandboxes.write()` so concurrent reattaches cannot
+                // overtake each other out-of-order and abort the newer viewer.
+                let (v_tx, v_rx) = oneshot::channel::<String>();
+                let outcome = session.attach(resolved_pty.replay_bytes, v_tx);
                 Action::Reattach {
                     session,
                     console,
                     old_active,
                     run_token,
                     run_abort_rx,
+                    viewer_abort_rx: v_rx,
+                    outcome,
                 }
             } else {
                 if params.argv.is_empty() {
@@ -820,15 +845,17 @@ impl SandboxManager {
                 old_active,
                 run_token,
                 run_abort_rx,
+                viewer_abort_rx,
+                outcome,
             } => {
                 if let Some(prev) = old_active {
                     let _ = prev
                         .abort_tx
                         .send("PTY session attached by another viewer".to_string());
                 }
-                let (v_tx, v_rx) = oneshot::channel::<String>();
-                let outcome = session.attach(resolved_pty.replay_bytes, v_tx);
-                if session.is_alive()
+                if let AttachOutcome::Attached { viewer_id, .. } = &outcome
+                    && session.is_alive()
+                    && session.is_current_viewer(*viewer_id)
                     && (resolved_pty.requested_cols.is_some()
                         || resolved_pty.requested_rows.is_some())
                 {
@@ -839,11 +866,19 @@ impl SandboxManager {
                         .resize_pty(session.req_id(), new_cols, new_rows)
                         .await
                         .is_ok()
+                        && session.is_current_viewer(*viewer_id)
                     {
                         session.update_winsize(new_cols, new_rows);
                     }
                 }
-                (session, console, run_token, run_abort_rx, v_rx, outcome)
+                (
+                    session,
+                    console,
+                    run_token,
+                    run_abort_rx,
+                    viewer_abort_rx,
+                    outcome,
+                )
             }
             Action::Create {
                 console,
@@ -900,6 +935,8 @@ impl SandboxManager {
                     exec_handle,
                     vmm_exit_rx,
                 );
+                let (v_tx, v_rx) = oneshot::channel::<String>();
+                let outcome = session.attach(0, v_tx);
                 let (run_abort_tx, run_abort_rx) = oneshot::channel::<String>();
                 let run_token = self.alloc_run_token();
                 let installed = {
@@ -939,8 +976,6 @@ impl SandboxManager {
                         params.sandbox_id
                     )));
                 }
-                let (v_tx, v_rx) = oneshot::channel::<String>();
-                let outcome = session.attach(0, v_tx);
                 (session, console, run_token, run_abort_rx, v_rx, outcome)
             }
         };
@@ -968,6 +1003,24 @@ impl SandboxManager {
         {
             entry.pty_sessions.remove(session_id);
         }
+    }
+}
+
+async fn cleanup_on_viewer_exit(
+    mgr: &SandboxManager,
+    sandbox_id: &str,
+    session_id: &str,
+    session: &PtySession,
+    console: &ConsoleClient,
+    viewer_id: u64,
+    reason: &str,
+) {
+    let was_active = session.detach_if_viewer(viewer_id);
+    if was_active && !session.detach_on_disconnect() {
+        mgr.remove_pty_session_entry(sandbox_id, session_id);
+        session
+            .close_and_cancel(Some(console), libc::SIGKILL, reason.to_string())
+            .await;
     }
 }
 
@@ -1044,17 +1097,16 @@ fn spawn_pty_viewer_task(
                 .await
                 .is_err()
             {
-                session.detach_if_viewer(viewer_id);
-                if !session.detach_on_disconnect() {
-                    mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                    session
-                        .close_and_cancel(
-                            Some(&console),
-                            libc::SIGKILL,
-                            "PTY client disconnected".to_string(),
-                        )
-                        .await;
-                }
+                cleanup_on_viewer_exit(
+                    &mgr,
+                    &sandbox_id,
+                    &session_id,
+                    &session,
+                    &console,
+                    viewer_id,
+                    "PTY client disconnected",
+                )
+                .await;
                 mgr.finish_run_to_ready(&sandbox_id, run_token);
                 return;
             }
@@ -1116,34 +1168,32 @@ fn spawn_pty_viewer_task(
                     }
                 }
                 () = out_tx.closed() => {
-                    session.detach_if_viewer(viewer_id);
-                    if !session.detach_on_disconnect() {
-                        mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                        session
-                            .close_and_cancel(
-                                Some(&console),
-                                libc::SIGKILL,
-                                "PTY client disconnected".to_string(),
-                            )
-                            .await;
-                    }
+                    cleanup_on_viewer_exit(
+                        &mgr,
+                        &sandbox_id,
+                        &session_id,
+                        &session,
+                        &console,
+                        viewer_id,
+                        "PTY client disconnected",
+                    )
+                    .await;
                     break;
                 }
                 maybe_in = next_in => {
                     match maybe_in {
                         Some(Ok(req)) => match req.input {
                             Some(run_interactive_request::Input::Start(_)) => {
-                                session.detach_if_viewer(viewer_id);
-                                if !session.detach_on_disconnect() {
-                                    mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                                    session
-                                        .close_and_cancel(
-                                            Some(&console),
-                                            libc::SIGKILL,
-                                            "duplicate start frame".to_string(),
-                                        )
-                                        .await;
-                                }
+                                cleanup_on_viewer_exit(
+                                    &mgr,
+                                    &sandbox_id,
+                                    &session_id,
+                                    &session,
+                                    &console,
+                                    viewer_id,
+                                    "duplicate start frame",
+                                )
+                                .await;
                                 let _ = out_tx
                                     .send(Err(tonic::Status::invalid_argument(
                                         "duplicate `start` frame in RunInteractive stream",
@@ -1153,17 +1203,16 @@ fn spawn_pty_viewer_task(
                             }
                             Some(run_interactive_request::Input::Stdin(data)) => {
                                 if stdin_eof_sent {
-                                    session.detach_if_viewer(viewer_id);
-                                    if !session.detach_on_disconnect() {
-                                        mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                                        session
-                                            .close_and_cancel(
-                                                Some(&console),
-                                                libc::SIGKILL,
-                                                "stdin after stdin_eof".to_string(),
-                                            )
-                                            .await;
-                                    }
+                                    cleanup_on_viewer_exit(
+                                        &mgr,
+                                        &sandbox_id,
+                                        &session_id,
+                                        &session,
+                                        &console,
+                                        viewer_id,
+                                        "stdin after stdin_eof",
+                                    )
+                                    .await;
                                     let _ = out_tx
                                         .send(Err(tonic::Status::invalid_argument(
                                             "cannot send stdin after stdin_eof",
@@ -1179,7 +1228,16 @@ fn spawn_pty_viewer_task(
                                             map_console_err(err),
                                         )))
                                         .await;
-                                    session.detach_if_viewer(viewer_id);
+                                    cleanup_on_viewer_exit(
+                                        &mgr,
+                                        &sandbox_id,
+                                        &session_id,
+                                        &session,
+                                        &console,
+                                        viewer_id,
+                                        "PTY stdin send failed",
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
@@ -1195,7 +1253,16 @@ fn spawn_pty_viewer_task(
                                                 map_console_err(err),
                                             )))
                                             .await;
-                                        session.detach_if_viewer(viewer_id);
+                                        cleanup_on_viewer_exit(
+                                            &mgr,
+                                            &sandbox_id,
+                                            &session_id,
+                                            &session,
+                                            &console,
+                                            viewer_id,
+                                            "PTY stdin EOF send failed",
+                                        )
+                                        .await;
                                         break;
                                     }
                                 }
@@ -1204,7 +1271,16 @@ fn spawn_pty_viewer_task(
                                 let cols = u16::try_from(resize.cols).ok().filter(|&c| c > 0);
                                 let rows = u16::try_from(resize.rows).ok().filter(|&r| r > 0);
                                 let (Some(cols), Some(rows)) = (cols, rows) else {
-                                    session.detach_if_viewer(viewer_id);
+                                    cleanup_on_viewer_exit(
+                                        &mgr,
+                                        &sandbox_id,
+                                        &session_id,
+                                        &session,
+                                        &console,
+                                        viewer_id,
+                                        "invalid PTY resize dimensions",
+                                    )
+                                    .await;
                                     let _ = out_tx
                                         .send(Err(tonic::Status::invalid_argument(format!(
                                             "invalid PTY resize dimensions cols={} rows={}",
@@ -1220,14 +1296,32 @@ fn spawn_pty_viewer_task(
                                                 map_console_err(err),
                                             )))
                                             .await;
-                                        session.detach_if_viewer(viewer_id);
+                                        cleanup_on_viewer_exit(
+                                            &mgr,
+                                            &sandbox_id,
+                                            &session_id,
+                                            &session,
+                                            &console,
+                                            viewer_id,
+                                            "PTY resize failed",
+                                        )
+                                        .await;
                                         break;
                                     }
                                     session.update_winsize(cols, rows);
                                 }
                             }
                             None => {
-                                session.detach_if_viewer(viewer_id);
+                                cleanup_on_viewer_exit(
+                                    &mgr,
+                                    &sandbox_id,
+                                    &session_id,
+                                    &session,
+                                    &console,
+                                    viewer_id,
+                                    "empty RunInteractiveRequest frame",
+                                )
+                                .await;
                                 let _ = out_tx
                                     .send(Err(tonic::Status::invalid_argument(
                                         "empty RunInteractiveRequest frame",
@@ -1237,17 +1331,16 @@ fn spawn_pty_viewer_task(
                             }
                         },
                         Some(Err(_status)) => {
-                            session.detach_if_viewer(viewer_id);
-                            if !session.detach_on_disconnect() {
-                                mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                                session
-                                    .close_and_cancel(
-                                        Some(&console),
-                                        libc::SIGKILL,
-                                        "PTY client stream error".to_string(),
-                                    )
-                                    .await;
-                            }
+                            cleanup_on_viewer_exit(
+                                &mgr,
+                                &sandbox_id,
+                                &session_id,
+                                &session,
+                                &console,
+                                viewer_id,
+                                "PTY client stream error",
+                            )
+                            .await;
                             break;
                         }
                         None => {
@@ -1280,17 +1373,16 @@ fn spawn_pty_viewer_task(
                                 .await
                                 .is_err()
                             {
-                                session.detach_if_viewer(viewer_id);
-                                if !session.detach_on_disconnect() {
-                                    mgr.remove_pty_session_entry(&sandbox_id, &session_id);
-                                    session
-                                        .close_and_cancel(
-                                            Some(&console),
-                                            libc::SIGKILL,
-                                            "PTY client disconnected".to_string(),
-                                        )
-                                        .await;
-                                }
+                                cleanup_on_viewer_exit(
+                                    &mgr,
+                                    &sandbox_id,
+                                    &session_id,
+                                    &session,
+                                    &console,
+                                    viewer_id,
+                                    "PTY client disconnected",
+                                )
+                                .await;
                                 break;
                             }
                         }

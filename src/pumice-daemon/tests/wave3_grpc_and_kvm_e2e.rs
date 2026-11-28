@@ -2002,6 +2002,89 @@ async fn grpc_named_pty_session_validation_detach_reattach_and_close() {
         Some(run_command_event::Event::Stdout(b)) if b == b"LIVE_OK\n"
     ));
 
+    // 3b. Concurrent viewer handoff: keep ev2 open while ev3 attaches to "dev".
+    // ev2 must receive Status::aborted, ev3 receives replay + live echo, and sandbox stays Running.
+    let (tx3, rx3) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx3.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: "sb-named-pty".into(),
+            argv: Vec::new(),
+            pty: Some(PtyConfig {
+                enabled: true,
+                cols: 132,
+                rows: 0, // single-axis resize preserves rows=24
+                session_id: "dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 8, // "LIVE_OK\n"
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut ev3 = client
+        .run_interactive(ReceiverStream::new(rx3))
+        .await
+        .unwrap()
+        .into_inner();
+    let ev2_aborted = loop {
+        match tokio::time::timeout(Duration::from_secs(2), ev2.next())
+            .await
+            .unwrap()
+        {
+            Some(Err(status)) => break status,
+            Some(Ok(_)) => continue,
+            None => panic!("ev2 closed without Aborted status on handoff"),
+        }
+    };
+    assert_eq!(ev2_aborted.code(), Code::Aborted);
+    drop(ev2);
+    drop(tx2);
+
+    let replay3 = ev3.next().await.unwrap().unwrap();
+    assert!(matches!(
+        replay3.event,
+        Some(run_command_event::Event::Stdout(b)) if b == b"LIVE_OK\n"
+    ));
+    assert_eq!(
+        client
+            .get_sandbox(GetSandboxRequest {
+                sandbox_id: "sb-named-pty".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sandbox
+            .unwrap()
+            .state,
+        SandboxState::Running as i32
+    );
+    let sess_handoff = client
+        .list_pty_sessions(ListPtySessionsRequest {
+            sandbox_id: "sb-named-pty".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sessions;
+    assert_eq!(sess_handoff[0].cols, 132);
+    assert_eq!(sess_handoff[0].rows, 24);
+
+    tx3.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Stdin(
+            b"HANDOFF_OK\n".to_vec(),
+        )),
+    })
+    .await
+    .unwrap();
+    assert_eq!(got_stdin_rx.recv().await.unwrap(), b"HANDOFF_OK\n");
+    let live3 = ev3.next().await.unwrap().unwrap();
+    assert!(matches!(
+        live3.event,
+        Some(run_command_event::Event::Stdout(b)) if b == b"HANDOFF_OK\n"
+    ));
+
     let close_resp = client
         .close_pty_session(ClosePtySessionRequest {
             sandbox_id: "sb-named-pty".into(),
@@ -2040,8 +2123,73 @@ async fn grpc_named_pty_session_validation_detach_reattach_and_close() {
         .unwrap_err();
     assert_eq!(close_again.code(), Code::NotFound);
 
-    drop(ev2);
-    drop(tx2);
+    drop(ev3);
+    drop(tx3);
+
+    // 4. Non-detachable named session: error disconnect cleans up guest session instead of leaking
+    //    it in Detached state.
+    let (tx_nd, rx_nd) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_nd
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: "sb-named-pty".into(),
+                argv: vec!["/bin/sh".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    session_id: "ephem-named".into(),
+                    detach_on_disconnect: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut ev_nd = client
+        .run_interactive(ReceiverStream::new(rx_nd))
+        .await
+        .unwrap()
+        .into_inner();
+    let _ = ev_nd.next().await.unwrap().unwrap();
+    tx_nd
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Resize(PtyResizeRequest {
+                cols: 0,
+                rows: 24,
+            })),
+        })
+        .await
+        .unwrap();
+    let err_nd = tokio::time::timeout(Duration::from_secs(2), ev_nd.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(err_nd.code(), Code::InvalidArgument);
+    drop(ev_nd);
+    drop(tx_nd);
+    let mut cleaned_nd = false;
+    for _ in 0..40 {
+        if client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: "sb-named-pty".into(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions
+            .is_empty()
+        {
+            cleaned_nd = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cleaned_nd,
+        "non-detachable session leaked after error disconnect"
+    );
+
     mgr.remove_sandbox("sb-named-pty", true).await.unwrap();
     drop(console);
     mock_agent.await.unwrap();
@@ -2251,6 +2399,122 @@ async fn live_kvm_e2e_named_persistent_pty_session() {
 
     drop(events2);
     drop(tx2);
+
+    // 3b. Scrollback ring wrap-around (> 256 KiB) + bounded replay_bytes on reattach.
+    let (tx_wrap, rx_wrap) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_wrap
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: sb.id.clone(),
+                argv: vec!["/bin/sh".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    session_id: "wrap".into(),
+                    detach_on_disconnect: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut ev_wrap = client
+        .run_interactive(ReceiverStream::new(rx_wrap))
+        .await
+        .unwrap()
+        .into_inner();
+    tx_wrap
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Stdin(
+                b"i=0; while [ $i -lt 5500 ]; do echo \"WRAP_LINE_${i}_0123456789ABCDEF0123456789ABCDEF0123456789\"; i=$((i+1)); done; echo WRAP_TAIL'_'DONE\n".to_vec(),
+            )),
+        })
+        .await
+        .unwrap();
+    let mut wrap_out = String::new();
+    while !wrap_out.contains("WRAP_TAIL_DONE") {
+        let ev = tokio::time::timeout(Duration::from_secs(15), ev_wrap.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            wrap_out.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+    drop(ev_wrap);
+    drop(tx_wrap);
+
+    let mut wrap_detached = None;
+    for _ in 0..50 {
+        let sessions = client
+            .list_pty_sessions(ListPtySessionsRequest {
+                sandbox_id: sb.id.clone(),
+            })
+            .await
+            .unwrap()
+            .into_inner()
+            .sessions;
+        if let Some(s) = sessions.into_iter().find(|s| s.session_id == "wrap")
+            && s.state == PtySessionState::Detached as i32
+        {
+            wrap_detached = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let wrap_detached = wrap_detached.expect("wrap session did not detach");
+    assert_eq!(wrap_detached.buffered_bytes, 256 * 1024);
+
+    let (tx_wrap2, rx_wrap2) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_wrap2
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: sb.id.clone(),
+                argv: Vec::new(),
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    session_id: "wrap".into(),
+                    detach_on_disconnect: true,
+                    replay_bytes: 512,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut ev_wrap2 = client
+        .run_interactive(ReceiverStream::new(rx_wrap2))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut tail_replay = Vec::new();
+    while !String::from_utf8_lossy(&tail_replay).contains("WRAP_TAIL_DONE") {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ev_wrap2.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            tail_replay.extend_from_slice(&b);
+        }
+    }
+    assert!(
+        tail_replay.len() <= 512,
+        "expected <= 512 replayed bytes, got {}",
+        tail_replay.len()
+    );
+    drop(ev_wrap2);
+    drop(tx_wrap2);
+    client
+        .close_pty_session(ClosePtySessionRequest {
+            sandbox_id: sb.id.clone(),
+            session_id: "wrap".into(),
+            signal: 0,
+        })
+        .await
+        .unwrap();
 
     // 4. ClosePtySession cleanup removes the exited session.
     let close_resp = client
