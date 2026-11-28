@@ -24,8 +24,9 @@ const EROFS_SUPER_MAGIC_LE: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
 const EROFS_BLKSZBITS_OFFSET: usize = EROFS_SUPER_OFFSET + 12;
 const EROFS_FEATURE_INCOMPAT_OFFSET: usize = EROFS_SUPER_OFFSET + 80;
 const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x04;
-/// Compression-related incompat flags incompatible with direct `FS_DAX` page mapping.
-const EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK: u32 = 0x02 | 0x10 | 0x20;
+/// Compression-related incompat flags incompatible with direct `FS_DAX` page mapping
+/// (`COMPR_CFGS | BIG_PCLUSTER | ZTAILPACKING | FRAGMENTS | DEDUPE`).
+const EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK: u32 = 0x02 | 0x08 | 0x10 | 0x20 | 0x40;
 
 /// ext4 on-disk superblock constants (`fs/ext4/ext4.h`).
 const EXT4_SUPER_OFFSET: usize = 1024;
@@ -633,7 +634,15 @@ fn verify_rootfs_file(
             path.display()
         );
     }
-    if fs_type == RootfsFs::Erofs || detect_rootfs_superblock_fs(path)? == Some(RootfsFs::Erofs) {
+    if let Some(detected) = detect_rootfs_superblock_fs(path)?
+        && detected != fs_type
+    {
+        bail!(
+            "rootfs image {} has {detected} superblock, expected {fs_type}",
+            path.display()
+        );
+    }
+    if fs_type == RootfsFs::Erofs {
         validate_erofs_dax_superblock(path)?;
     }
     Ok(sha)
@@ -666,7 +675,7 @@ fn verify_secondary_rootfs_entries(
         ),
     ];
 
-    for (default_name, entry_opt, default_fs) in secondary_entries {
+    for (default_name, entry_opt, _default_fs) in secondary_entries {
         if let Some(entry) = entry_opt {
             let filename = entry.filename.as_deref().unwrap_or(default_name);
             if !checked.insert(filename.to_string()) {
@@ -676,7 +685,7 @@ fn verify_secondary_rootfs_entries(
             if !path.exists() {
                 continue;
             }
-            let fs_type = infer_entry_fs(assets_dir, Some(entry), filename).unwrap_or(default_fs);
+            let fs_type = infer_entry_fs(assets_dir, Some(entry), filename)?;
             let expected_sha = entry
                 .sha256
                 .as_deref()
@@ -687,7 +696,7 @@ fn verify_secondary_rootfs_entries(
             if path.exists() && manifest.sha256.contains_key(default_name) {
                 verify_rootfs_file(
                     &path,
-                    default_fs,
+                    _default_fs,
                     manifest.sha256.get(default_name).map(String::as_str),
                     None,
                 )?;
@@ -1125,5 +1134,73 @@ mod tests {
             ensure_kernel_cmdline_for_fs("console=ttyS0 rootfstype=ext4 ro", RootfsFs::Erofs),
             "console=ttyS0 rootfstype=erofs ro"
         );
+    }
+
+    #[test]
+    fn verify_assets_rejects_superblock_mismatch_and_bad_erofs_kconfig() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kernel = tmp.path().join("vmlinux");
+        let kconfig = tmp.path().join("vmlinux.config");
+        let ext4_path = tmp.path().join("rootfs.ext4");
+        let erofs_path = tmp.path().join("rootfs.erofs");
+
+        fs::write(&kernel, b"fake-vmlinux-bytes").unwrap();
+        // Write an EROFS superblock into `rootfs.ext4` -> Ext4 verification must reject it.
+        write_erofs_fixture(
+            &ext4_path,
+            2 * 1024 * 1024,
+            12,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
+        );
+        let k_sha = compute_sha256_hex(&kernel).unwrap();
+        let spoof_sha = compute_sha256_hex(&ext4_path).unwrap();
+        let spoof_manifest = serde_json::json!({
+            "asset_version": "spoof-v1",
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "rootfs": { "filename": "rootfs.ext4", "fs_type": "ext4", "size_bytes": 2 * 1024 * 1024, "sha256": spoof_sha }
+            }
+        });
+        fs::write(tmp.path().join("manifest.json"), spoof_manifest.to_string()).unwrap();
+        let mismatch_err = verify_assets_with_fs(tmp.path(), RootfsFsMode::Ext4).unwrap_err();
+        assert!(
+            mismatch_err.to_string().contains("expected ext4"),
+            "err={mismatch_err}"
+        );
+
+        // EROFS-only manifest with `CONFIG_EROFS_FS=m` (not built-in `=y`) must fail.
+        fs::remove_file(&ext4_path).unwrap();
+        write_erofs_fixture(
+            &erofs_path,
+            2 * 1024 * 1024,
+            12,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
+        );
+        fs::write(&kconfig, "CONFIG_EROFS_FS=m\nCONFIG_FS_DAX=y\n").unwrap();
+        let erofs_sha = compute_sha256_hex(&erofs_path).unwrap();
+        let erofs_manifest = serde_json::json!({
+            "asset_version": "erofs-only-v1",
+            "kernel_cmdline": "console=ttyS0 root=/dev/pmem0 ro rootflags=dax",
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 18, "sha256": k_sha },
+                "kernel_config": { "filename": "vmlinux.config", "size_bytes": kconfig.metadata().unwrap().len() },
+                "rootfs": { "filename": "rootfs.erofs", "fs_type": "erofs", "size_bytes": 2 * 1024 * 1024, "sha256": erofs_sha }
+            }
+        });
+        fs::write(tmp.path().join("manifest.json"), erofs_manifest.to_string()).unwrap();
+        let kcfg_err = verify_assets_with_fs(tmp.path(), RootfsFsMode::Erofs).unwrap_err();
+        assert!(
+            kcfg_err.to_string().contains("CONFIG_EROFS_FS=y"),
+            "err={kcfg_err}"
+        );
+
+        // Fixing vmlinux.config makes both Auto and Erofs succeed on EROFS-only manifests.
+        fs::write(&kconfig, "CONFIG_EROFS_FS=y\nCONFIG_FS_DAX=y\n").unwrap();
+        let verified_auto = verify_assets_with_fs(tmp.path(), RootfsFsMode::Auto).unwrap();
+        assert_eq!(
+            verified_auto.rootfs_path.file_name().unwrap(),
+            "rootfs.erofs"
+        );
+        assert!(verified_auto.kernel_cmdline.contains("rootfstype=erofs"));
     }
 }

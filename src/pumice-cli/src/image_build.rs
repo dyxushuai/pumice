@@ -45,7 +45,7 @@ const EROFS_SUPER_MAGIC_LE: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
 const EROFS_BLKSZBITS_OFFSET: usize = EROFS_SUPER_OFFSET + 12;
 const EROFS_FEATURE_INCOMPAT_OFFSET: usize = EROFS_SUPER_OFFSET + 80;
 const EROFS_FEATURE_INCOMPAT_CHUNKED_FILE: u32 = 0x04;
-const EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK: u32 = 0x02 | 0x10 | 0x20;
+const EROFS_FEATURE_INCOMPAT_COMPRESSED_MASK: u32 = 0x02 | 0x08 | 0x10 | 0x20 | 0x40;
 
 /// Rootfs filesystem format supported by `pumice image import`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, ValueEnum)]
@@ -950,6 +950,18 @@ fn build_aligned_erofs(
             let out_dir = out_img
                 .parent()
                 .ok_or_else(|| anyhow!("invalid EROFS output path {}", out_img.display()))?;
+            let abs_rootfs_dir = fs::canonicalize(rootfs_dir).with_context(|| {
+                format!(
+                    "failed to canonicalize staging rootfs {}",
+                    rootfs_dir.display()
+                )
+            })?;
+            let abs_out_dir = fs::canonicalize(out_dir).with_context(|| {
+                format!(
+                    "failed to canonicalize EROFS output dir {}",
+                    out_dir.display()
+                )
+            })?;
             let out_name = out_img
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -973,9 +985,9 @@ fn build_aligned_erofs(
 
             let mut child = Command::new(docker_bin)
                 .args(["run", "--rm", "-i", "-v"])
-                .arg(format!("{}:/in:ro", rootfs_dir.display()))
+                .arg(format!("{}:/in:ro", abs_rootfs_dir.display()))
                 .arg("-v")
-                .arg(format!("{}:/out", out_dir.display()))
+                .arg(format!("{}:/out", abs_out_dir.display()))
                 .args([image.as_str(), "/bin/sh", "-eu"])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

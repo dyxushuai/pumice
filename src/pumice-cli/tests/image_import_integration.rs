@@ -497,5 +497,37 @@ mod tests {
                 .unwrap()
                 .contains("rootfstype=erofs")
         );
+
+        // Relative `--images-dir` must work with Docker fallback (`-v` requires absolute host
+        // paths).
+        let rel_import_out = Command::new(pumice_bin)
+            .current_dir(tmp.path())
+            .args([
+                "--json",
+                "image",
+                "import",
+                docker_tgz.to_str().unwrap(),
+                "--name",
+                "demo-erofs-rel",
+                "--fs",
+                "erofs",
+                "--images-dir",
+                "rel-images",
+                "--agent-bin",
+                fake_agent.to_str().unwrap(),
+                "--kernel",
+                fake_kernel.to_str().unwrap(),
+            ])
+            .output()
+            .expect("run pumice image import --fs erofs with relative --images-dir");
+        assert!(
+            rel_import_out.status.success(),
+            "relative --images-dir erofs import failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&rel_import_out.stdout),
+            String::from_utf8_lossy(&rel_import_out.stderr)
+        );
+        let rel_erofs = tmp.path().join("rel-images/demo-erofs-rel/rootfs.erofs");
+        pumice_cli::image_build::validate_erofs_dax_superblock(&rel_erofs)
+            .expect("relative-dir imported rootfs.erofs must pass DAX superblock validation");
     }
 }

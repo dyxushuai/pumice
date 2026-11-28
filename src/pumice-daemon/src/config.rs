@@ -500,4 +500,18 @@ mod tests {
             PathBuf::from("/run/user/1000/pumice/pumiced.lock")
         );
     }
+
+    #[test]
+    fn cli_args_parse_rootfs_fs_modes_with_auto_default() {
+        use clap::Parser;
+
+        let default_args = CliArgs::parse_from(["pumiced"]);
+        assert_eq!(default_args.rootfs_fs, RootfsFsMode::Auto);
+
+        let ext4_args = CliArgs::parse_from(["pumiced", "--rootfs-fs", "ext4"]);
+        assert_eq!(ext4_args.rootfs_fs, RootfsFsMode::Ext4);
+
+        let erofs_args = CliArgs::parse_from(["pumiced", "--rootfs-fs", "erofs"]);
+        assert_eq!(erofs_args.rootfs_fs, RootfsFsMode::Erofs);
+    }
 }

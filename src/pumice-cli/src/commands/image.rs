@@ -261,7 +261,10 @@ fn run_ls(ctx: &CommandContext, args: ListImagesArgs) -> Result<ExitCode> {
     } else if images.is_empty() {
         println!("No imported images found in {}", images_dir.display());
     } else {
-        println!("{:<24} {:<10} {:<16} SOURCE", "NAME", "SIZE", "WORKDIR");
+        println!(
+            "{:<24} {:<7} {:<10} {:<16} SOURCE",
+            "NAME", "FS", "SIZE", "WORKDIR"
+        );
         for img in &images {
             let size = format!(
                 "{:.1} MiB",
@@ -269,7 +272,14 @@ fn run_ls(ctx: &CommandContext, args: ListImagesArgs) -> Result<ExitCode> {
             );
             let wd = img.working_dir.as_deref().unwrap_or("/");
             let src = img.source_ref.as_deref().unwrap_or("-");
-            println!("{:<24} {:<10} {:<16} {}", img.name, size, wd, src);
+            println!(
+                "{:<24} {:<7} {:<10} {:<16} {}",
+                img.name,
+                img.rootfs_fs.as_str(),
+                size,
+                wd,
+                src
+            );
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -284,6 +294,7 @@ fn run_inspect(ctx: &CommandContext, args: InspectImageArgs) -> Result<ExitCode>
         println!("Name:        {}", view.name);
         println!("Version:     {}", view.asset_version);
         println!("Directory:   {}", view.image_dir);
+        println!("Rootfs FS:   {}", view.rootfs_fs);
         println!(
             "Rootfs Size: {:.1} MiB ({} bytes)",
             view.rootfs_size_bytes as f64 / (1024.0 * 1024.0),
