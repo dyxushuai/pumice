@@ -1111,6 +1111,8 @@ async fn grpc_rollback_invalidates_workspace_sync_and_type_change_incremental_sy
             id: "cp-parent".into(),
             name: "parent".into(),
             source_sandbox_id: "sb-0".into(),
+            parent_checkpoint_id: String::new(),
+            depth: 0,
             vcpu_count: 2,
             mem_size_mib: 512,
             memory_file_bytes: 3,
@@ -1125,6 +1127,8 @@ async fn grpc_rollback_invalidates_workspace_sync_and_type_change_incremental_sy
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
         })
         .unwrap();
     mgr.register_managed_sandbox("sb-rb-ws".into(), "cp-parent".into(), None, Some(console))
