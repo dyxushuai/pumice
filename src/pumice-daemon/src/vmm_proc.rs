@@ -21,6 +21,10 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
+use crate::cgroup::{
+    CgroupApplyReport, CgroupDelegationState, CgroupGovernor, SandboxCgroupGuard,
+    SandboxCgroupLimits,
+};
 use crate::config::ensure_private_dir;
 use crate::doctor::{RootfsFs, detect_rootfs_superblock_fs, ensure_kernel_cmdline_for_fs};
 pub use crate::vmm_http::{VmmApiClient, http_request_uds};
@@ -143,6 +147,7 @@ pub struct VmmProcess {
     intentional_stop: Arc<AtomicBool>,
     exit_rx: watch::Receiver<Option<VmmExitEvent>>,
     supervisor_task: Mutex<Option<JoinHandle<()>>>,
+    cgroup: Mutex<Option<SandboxCgroupGuard>>,
 }
 
 impl VmmProcess {
@@ -292,6 +297,7 @@ impl VmmProcess {
             intentional_stop,
             exit_rx,
             supervisor_task: Mutex::new(Some(supervisor_task)),
+            cgroup: Mutex::new(None),
         };
 
         if wait_for_api_sock
@@ -577,6 +583,67 @@ impl VmmProcess {
             .context("PUT /vm/rollback failed")
     }
 
+    /// Apply per-sandbox cgroup v2 resource limits (`cpu.max`, `memory.max`, optional `io.max`)
+    /// to this VMM child process using the host [`CgroupGovernor`]. Degrades gracefully on
+    /// restricted or unprivileged hosts without failing sandbox creation.
+    pub fn attach_cgroup(
+        &self,
+        sandbox_id: &str,
+        limits: &SandboxCgroupLimits,
+    ) -> CgroupApplyReport {
+        let governor = CgroupGovernor::open_default();
+        self.attach_cgroup_with_governor(&governor, sandbox_id, limits)
+    }
+
+    /// Apply per-sandbox cgroup v2 resource limits using an explicit [`CgroupGovernor`].
+    pub fn attach_cgroup_with_governor(
+        &self,
+        governor: &CgroupGovernor,
+        sandbox_id: &str,
+        limits: &SandboxCgroupLimits,
+    ) -> CgroupApplyReport {
+        let (guard_opt, report) = governor.apply_for_pid(self.pid, sandbox_id, limits);
+        if let Some(guard) = guard_opt
+            && let Ok(mut slot) = self.cgroup.lock()
+        {
+            *slot = Some(guard);
+        }
+        match report.state {
+            CgroupDelegationState::Writable => {
+                debug!(
+                    sandbox_id,
+                    pid = self.pid,
+                    cgroup_dir = ?report.cgroup_dir,
+                    cpu_max = ?report.cpu_max_written,
+                    memory_max = ?report.memory_max_written,
+                    io_max = ?report.io_max_written,
+                    warnings = ?report.warnings,
+                    "enrolled VMM process into per-sandbox cgroup v2"
+                );
+            }
+            CgroupDelegationState::DegradedReadOnlyOrRestricted
+            | CgroupDelegationState::Unavailable => {
+                warn!(
+                    sandbox_id,
+                    pid = self.pid,
+                    state = ?report.state,
+                    reason = ?report.degraded_reason,
+                    "cgroup v2 per-sandbox governance degraded; continuing without cgroup limits"
+                );
+            }
+        }
+        report
+    }
+
+    /// Path to the attached per-sandbox cgroup v2 directory, if enforced.
+    #[must_use]
+    pub fn cgroup_path(&self) -> Option<PathBuf> {
+        self.cgroup
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|cg| cg.dir().map(Path::to_path_buf)))
+    }
+
     /// Terminate this VMM process cleanly and reap it.
     pub async fn kill_and_reap(&self) {
         self.intentional_stop.store(true, Ordering::Release);
@@ -593,6 +660,12 @@ impl VmmProcess {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
         let _ = fs::remove_dir_all(&self.workdir);
+        let cgroup_guard = self.cgroup.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut guard) = cgroup_guard
+            && let Err(err) = guard.cleanup_async().await
+        {
+            warn!(pid = self.pid, error = %err, "failed to remove per-sandbox cgroup directory");
+        }
     }
 
     async fn api_request_bytes(&self, method: &str, path: &str, payload: &[u8]) -> Result<()> {
@@ -641,6 +714,11 @@ impl Drop for VmmProcess {
             && let Some(task) = guard.take()
         {
             task.abort();
+        }
+        if let Ok(mut slot) = self.cgroup.lock()
+            && let Some(mut guard) = slot.take()
+        {
+            let _ = guard.cleanup_now();
         }
     }
 }
@@ -881,5 +959,56 @@ mod tests {
             ),
             "console=ttyS0 root=/dev/pmem0 ro"
         );
+    }
+
+    #[tokio::test]
+    async fn attach_cgroup_with_governor_enrolls_pid_and_cleans_up_on_kill_and_reap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mount = tmp.path().join("cgroup_mount");
+        let deleg = mount.join("pumice.slice");
+        let sb_dir = deleg.join("pumice-sb-vmm-cg");
+        fs::create_dir_all(&sb_dir).unwrap();
+        fs::write(mount.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        fs::write(deleg.join("cgroup.controllers"), "cpu memory\n").unwrap();
+        fs::write(deleg.join("cgroup.subtree_control"), "cpu memory\n").unwrap();
+        fs::write(deleg.join("cgroup.procs"), "").unwrap();
+        for f in ["cpu.max", "memory.max", "cgroup.procs"] {
+            fs::write(sb_dir.join(f), "").unwrap();
+        }
+        let proc_cgroup = tmp.path().join("proc_cgroup");
+        fs::write(&proc_cgroup, "0::/pumice.slice\n").unwrap();
+
+        let proc = VmmProcess::spawn_supervised(
+            Path::new("/bin/sleep"),
+            &["30"],
+            tmp.path().join("vm-cg"),
+        )
+        .await
+        .unwrap();
+
+        let gov = CgroupGovernor::with_paths(&mount, &proc_cgroup, None);
+        let limits = SandboxCgroupLimits::from_sandbox_config(
+            2,
+            256,
+            &std::collections::HashMap::new(),
+            None,
+            None,
+        );
+        let report = proc.attach_cgroup_with_governor(&gov, "sb-vmm-cg", &limits);
+        assert_eq!(report.state, CgroupDelegationState::Writable);
+        assert!(report.enrolled_pid);
+        assert_eq!(proc.cgroup_path().as_deref(), Some(sb_dir.as_path()));
+        assert_eq!(
+            fs::read_to_string(sb_dir.join("cgroup.procs")).unwrap(),
+            format!("{}\n", proc.pid())
+        );
+
+        // Remove simulated control files so `rmdir` succeeds like kernel cgroupfs after reaping.
+        for f in ["cpu.max", "memory.max", "cgroup.procs"] {
+            fs::remove_file(sb_dir.join(f)).unwrap();
+        }
+        proc.kill_and_reap().await;
+        assert!(!sb_dir.exists());
+        assert_eq!(proc.cgroup_path(), None);
     }
 }

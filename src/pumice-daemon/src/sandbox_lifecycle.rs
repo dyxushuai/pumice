@@ -10,14 +10,15 @@ use pumice_proto::v1::{SandboxDiskInfo, SandboxInfo};
 use tracing::{info, warn};
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
+use crate::cgroup::SandboxCgroupLimits;
 use crate::console_client::ConsoleClient;
-use crate::disk_manager::ValidatedDiskSpec;
+use crate::disk_manager::{CheckpointDiskUnmount, DiskCheckpointMode, ValidatedDiskSpec};
 use crate::doctor::{
     RootfsFsMode, VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets_with_fs,
 };
 use crate::proxy_manager::{GUEST_LOOPBACK_PROXY_URL, ValidatedNetworkSpec};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
-use crate::sandbox_io::{install_mitm_ca, mount_guest_disk, unmount_guest_disk};
+use crate::sandbox_io::{install_mitm_ca, mount_guest_disk, run_internal_guest_exec};
 use crate::sandbox_state::{
     CreateSandboxParams, ForkSandboxParams, SandboxError, SandboxPhase, short_uuid,
 };
@@ -89,6 +90,14 @@ impl SandboxManager {
             self.spare_pool.spawn_fresh(&temp_id).await.map_err(|e| {
                 SandboxError::Internal(format!("failed to spawn baseline VMM: {e}"))
             })?;
+        let cgroup_limits = SandboxCgroupLimits::from_sandbox_config(
+            vcpu_count,
+            mem_size_mib,
+            &HashMap::new(),
+            None,
+            Some(self.config.state_dir.as_path()),
+        );
+        let _ = vmm.attach_cgroup(&temp_id, &cgroup_limits);
 
         let boot_cfg = ColdBootConfig {
             vcpu_count,
@@ -280,6 +289,16 @@ impl SandboxManager {
             None => None,
         };
 
+        let cgroup_limits = SandboxCgroupLimits::from_sandbox_config(
+            vcpu_count,
+            mem_size_mib,
+            &params.labels,
+            disk_attachment
+                .as_ref()
+                .map(|(_, _, host_path)| host_path.as_path()),
+            Some(self.config.state_dir.as_path()),
+        );
+
         let mut default_env = verified.default_env.clone();
         default_env.extend(params.env);
         let proxy_reg = match network_spec {
@@ -352,6 +371,7 @@ impl SandboxManager {
                     .map_err(|e| SandboxError::Internal(e.to_string()))?,
             );
             self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
+            let _ = vmm.attach_cgroup(&sandbox_id, &cgroup_limits);
 
             let mut kernel_cmdline = verified.kernel_cmdline.clone();
             if !kernel_cmdline.contains("cryptomgr.notests") {
@@ -558,6 +578,16 @@ impl SandboxManager {
             )
         });
 
+        let cgroup_limits = SandboxCgroupLimits::from_sandbox_config(
+            cp.vcpu_count,
+            cp.mem_size_mib,
+            &params.labels,
+            disk_attachment
+                .as_ref()
+                .map(|(_, _, host_path)| host_path.as_path()),
+            Some(self.config.state_dir.as_path()),
+        );
+
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
             params.name,
@@ -611,6 +641,7 @@ impl SandboxManager {
             {
                 let vmm = Arc::new(standby.vmm);
                 self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
+                let _ = vmm.attach_cgroup(&sandbox_id, &cgroup_limits);
                 vmm.resume()
                     .await
                     .map_err(|e| SandboxError::Internal(e.to_string()))?;
@@ -623,6 +654,7 @@ impl SandboxManager {
                         .map_err(|e| SandboxError::Internal(e.to_string()))?,
                 );
                 self.attach_vmm(&sandbox_id, Arc::clone(&vmm))?;
+                let _ = vmm.attach_cgroup(&sandbox_id, &cgroup_limits);
 
                 vmm.load_snapshot_with_overrides(
                     &cp.snapshot_path,
@@ -719,6 +751,7 @@ impl SandboxManager {
         labels: HashMap<String, String>,
     ) -> Result<(CheckpointRecord, u64), SandboxError> {
         let started = Instant::now();
+        let disk_cp_mode = self.disks.resolve_checkpoint_mode(&labels)?;
         let (
             vmm,
             console,
@@ -762,15 +795,66 @@ impl SandboxManager {
             )
         };
 
-        if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref()) {
-            unmount_guest_disk(c, &disk.mount_path).await;
-        }
+        let disk_unmount_outcome = if let Some(disk) = disk_info.as_ref() {
+            match console.as_ref() {
+                Some(c) => {
+                    let exec_res = sync_and_unmount_disk_for_checkpoint(c, &disk.mount_path).await;
+                    match self.disks.evaluate_checkpoint_unmount(
+                        disk_cp_mode,
+                        sandbox_id,
+                        &disk.disk_id,
+                        &disk.mount_path,
+                        exec_res,
+                    ) {
+                        Ok(outcome) => outcome,
+                        Err(err) => {
+                            if let Ok(mut guard) = self.sandboxes.write()
+                                && let Some(entry) = guard.get_mut(sandbox_id)
+                                && entry.phase == SandboxPhase::Checkpointing
+                            {
+                                entry.phase = SandboxPhase::Ready;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+                None => match disk_cp_mode {
+                    DiskCheckpointMode::Strict => {
+                        if let Ok(mut guard) = self.sandboxes.write()
+                            && let Some(entry) = guard.get_mut(sandbox_id)
+                            && entry.phase == SandboxPhase::Checkpointing
+                        {
+                            entry.phase = SandboxPhase::Ready;
+                        }
+                        return Err(SandboxError::FailedPrecondition(format!(
+                            "cannot checkpoint sandbox '{sandbox_id}' with attached persistent \
+                             disk '{}' at '{}': no active console to sync and unmount cleanly",
+                            disk.disk_id, disk.mount_path
+                        )));
+                    }
+                    DiskCheckpointMode::BestEffort => {
+                        warn!(
+                            sandbox_id,
+                            disk_id = %disk.disk_id,
+                            mount_path = %disk.mount_path,
+                            "best-effort disk checkpoint proceeding without active console"
+                        );
+                        CheckpointDiskUnmount::SkippedBusy
+                    }
+                },
+            }
+        } else {
+            CheckpointDiskUnmount::AlreadyUnmounted
+        };
+        let did_unmount_disk = disk_unmount_outcome.did_unmount();
 
         let cp_id = format!("cp-{}", short_uuid());
         let (snap_path, mem_path) = match self.checkpoints.prepare_checkpoint_paths(&cp_id) {
             Ok(paths) => paths,
             Err(err) => {
-                if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref()) {
+                if did_unmount_disk
+                    && let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
+                {
                     let _ = mount_guest_disk(c, &disk.mount_path, disk.read_only).await;
                 }
                 if let Ok(mut guard) = self.sandboxes.write()
@@ -807,7 +891,8 @@ impl SandboxManager {
             return Err(SandboxError::Internal(reason));
         }
 
-        if let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
+        if did_unmount_disk
+            && let (Some(disk), Some(c)) = (disk_info.as_ref(), console.as_ref())
             && let Err(err) = mount_guest_disk(c, &disk.mount_path, disk.read_only).await
         {
             warn!(
@@ -880,4 +965,73 @@ impl SandboxManager {
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((record, elapsed_us))
     }
+}
+
+const CHECKPOINT_DISK_UMOUNT_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn sync_and_unmount_disk_for_checkpoint(
+    console: &ConsoleClient,
+    mount_path: &str,
+) -> Result<(i32, String, String), SandboxError> {
+    let script = r#"
+mount_path="$1"
+sync
+if err_out=$(umount -- "$mount_path" 2>&1); then
+    sync
+    echo "PUMICE_UNMOUNTED"
+    exit 0
+fi
+found=0
+while IFS=' ' read -r _dev mp _rest; do
+    if [ "$mp" = "$mount_path" ]; then
+        found=1
+        break
+    fi
+done < /proc/mounts
+if [ "$found" -eq 0 ]; then
+    echo "PUMICE_NOT_MOUNTED"
+    exit 0
+fi
+holders=""
+count=0
+for p in /proc/[0-9]*; do
+    [ "$count" -ge 5 ] && break
+    pid=${p#/proc/}
+    [ -r "$p/comm" ] || continue
+    comm=$(cat "$p/comm" 2>/dev/null || true)
+    if cwd=$(readlink "$p/cwd" 2>/dev/null); then
+        case "$cwd" in
+            "$mount_path"|"$mount_path"/*)
+                holders="$holders pid=$pid($comm):cwd=$cwd"
+                count=$((count + 1))
+                ;;
+        esac
+    fi
+    for fd in "$p"/fd/*; do
+        [ "$count" -ge 5 ] && break
+        [ -L "$fd" ] || continue
+        target=$(readlink "$fd" 2>/dev/null || true)
+        case "$target" in
+            "$mount_path"|"$mount_path"/*)
+                holders="$holders pid=$pid($comm):fd=$target"
+                count=$((count + 1))
+                ;;
+        esac
+    done
+done
+echo "PUMICE_UMOUNT_BUSY|err=$err_out|holders=$holders" >&2
+exit 16
+"#;
+    run_internal_guest_exec(
+        console,
+        vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            script.to_string(),
+            "pumice-checkpoint-umount".to_string(),
+            mount_path.to_string(),
+        ],
+        CHECKPOINT_DISK_UMOUNT_TIMEOUT,
+    )
+    .await
 }

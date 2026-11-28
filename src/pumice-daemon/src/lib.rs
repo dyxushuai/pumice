@@ -3,6 +3,7 @@
 pub mod archive;
 mod archive_extract;
 pub mod baseline;
+pub mod cgroup;
 pub mod config;
 pub mod console_client;
 mod console_transport;

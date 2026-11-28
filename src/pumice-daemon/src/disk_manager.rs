@@ -5,8 +5,10 @@
 //! attached, and executes blocking `DiskStore` calls off the Tokio async executor.
 
 use std::collections::{BTreeSet, HashMap};
+use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -28,6 +30,60 @@ use crate::sandbox_state::{SandboxError, short_uuid};
 
 /// Default guest mount directory when [`PersistentDiskConfig::mount_path`] is left empty.
 pub const DEFAULT_DISK_MOUNT_PATH: &str = "/data";
+/// Environment variable controlling whether `CreateCheckpoint` requires a clean persistent disk
+/// unmount (`1`/`true`/`strict`, default) or falls back to best-effort (`0`/`false`/`best_effort`).
+pub const ENV_STRICT_DISK_CHECKPOINT: &str = "PUMICE_STRICT_DISK_CHECKPOINT";
+/// Optional checkpoint label key overriding the daemon's default disk checkpoint mode
+/// (`"strict"` or `"best_effort"`).
+pub const LABEL_DISK_CHECKPOINT_MODE: &str = "pumice.disk.checkpoint_mode";
+
+/// Policy governing `CreateCheckpoint` when a persistent disk is attached and guest unmount fails
+/// (for example due to open file descriptors or an active working directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DiskCheckpointMode {
+    /// Refuse to snapshot a dirty mount: return `FailedPrecondition` if sync/unmount fails.
+    #[default]
+    Strict = 0,
+    /// Log a structured warning and proceed with snapshot even if unmount returns busy.
+    BestEffort = 1,
+}
+
+impl DiskCheckpointMode {
+    const fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::BestEffort,
+            _ => Self::Strict,
+        }
+    }
+
+    fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" | "strict" => Some(Self::Strict),
+            "0" | "false" | "no" | "off" | "best_effort" | "best-effort" => Some(Self::BestEffort),
+            _ => None,
+        }
+    }
+}
+
+/// Outcome of preparing an attached persistent disk for `CreateCheckpoint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckpointDiskUnmount {
+    /// Guest `sync && umount` succeeded; the disk should be re-mounted after VMM resume.
+    Unmounted,
+    /// The disk was already unmounted inside the guest prior to checkpointing.
+    AlreadyUnmounted,
+    /// Unmount failed (e.g. open FDs), but `BestEffort` mode permitted continuing.
+    SkippedBusy,
+}
+
+impl CheckpointDiskUnmount {
+    /// Whether the disk was unmounted by checkpoint preparation and should be re-mounted on resume.
+    #[must_use]
+    pub const fn did_unmount(self) -> bool {
+        matches!(self, Self::Unmounted)
+    }
+}
 
 /// Subdirectory inside the disk store root holding per-disk sidecar metadata (`label`,
 /// `created_at_unix_ms`).
@@ -125,6 +181,7 @@ pub struct DiskManager {
     store: Arc<DiskStore>,
     meta_dir: PathBuf,
     locks: Arc<Mutex<HashMap<String, DiskLockState>>>,
+    checkpoint_mode: AtomicU8,
 }
 
 impl DiskManager {
@@ -136,11 +193,109 @@ impl DiskManager {
         let store = DiskStore::open(root)?;
         let meta_dir = store.root().join(META_DIR);
         ensure_private_dir(&meta_dir)?;
+        let default_mode = env::var(ENV_STRICT_DISK_CHECKPOINT)
+            .ok()
+            .and_then(|raw| DiskCheckpointMode::parse_str(&raw))
+            .unwrap_or(DiskCheckpointMode::Strict);
         Ok(Self {
             store: Arc::new(store),
             meta_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
+            checkpoint_mode: AtomicU8::new(default_mode as u8),
         })
+    }
+
+    /// Return the configured persistent disk checkpoint unmount policy.
+    #[must_use]
+    pub fn checkpoint_mode(&self) -> DiskCheckpointMode {
+        DiskCheckpointMode::from_u8(self.checkpoint_mode.load(Ordering::Acquire))
+    }
+
+    /// Override the persistent disk checkpoint unmount policy (`Strict` vs `BestEffort`).
+    pub fn set_checkpoint_mode(&self, mode: DiskCheckpointMode) {
+        self.checkpoint_mode.store(mode as u8, Ordering::Release);
+    }
+
+    /// Resolve effective checkpoint mode for a `CreateCheckpoint` request, honoring an explicit
+    /// `pumice.disk.checkpoint_mode` label if provided or falling back to [`Self::checkpoint_mode`].
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`] if the label has an unrecognized value.
+    pub fn resolve_checkpoint_mode(
+        &self,
+        labels: &HashMap<String, String>,
+    ) -> Result<DiskCheckpointMode, SandboxError> {
+        if let Some(raw) = labels.get(LABEL_DISK_CHECKPOINT_MODE) {
+            return DiskCheckpointMode::parse_str(raw).ok_or_else(|| {
+                SandboxError::InvalidArgument(format!(
+                    "invalid {LABEL_DISK_CHECKPOINT_MODE} value {raw:?} (expected 'strict' or \
+                     'best_effort')"
+                ))
+            });
+        }
+        Ok(self.checkpoint_mode())
+    }
+
+    /// Evaluate the result of guest `sync && umount` during `CreateCheckpoint`, enforcing strict vs
+    /// best-effort semantics.
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::FailedPrecondition`] in [`DiskCheckpointMode::Strict`] if clean
+    /// unmount could not be verified (for example due to open FDs keeping the mount busy).
+    pub fn evaluate_checkpoint_unmount(
+        &self,
+        mode: DiskCheckpointMode,
+        sandbox_id: &str,
+        disk_id: &str,
+        mount_path: &str,
+        exec_res: Result<(i32, String, String), SandboxError>,
+    ) -> Result<CheckpointDiskUnmount, SandboxError> {
+        match exec_res {
+            Ok((0, stdout, _)) => {
+                if stdout.contains("PUMICE_NOT_MOUNTED") {
+                    Ok(CheckpointDiskUnmount::AlreadyUnmounted)
+                } else {
+                    Ok(CheckpointDiskUnmount::Unmounted)
+                }
+            }
+            Ok((code, stdout, stderr)) => {
+                let detail = format_unmount_failure_detail(code, &stdout, &stderr);
+                match mode {
+                    DiskCheckpointMode::Strict => Err(SandboxError::FailedPrecondition(format!(
+                        "cannot checkpoint sandbox '{sandbox_id}' with attached persistent disk \
+                         '{disk_id}' at '{mount_path}': clean unmount failed (open file \
+                         descriptors or busy mount): {detail}"
+                    ))),
+                    DiskCheckpointMode::BestEffort => {
+                        tracing::warn!(
+                            sandbox_id,
+                            disk_id,
+                            mount_path,
+                            exit_code = code,
+                            detail = %detail,
+                            "best-effort disk checkpoint proceeding despite failed guest unmount"
+                        );
+                        Ok(CheckpointDiskUnmount::SkippedBusy)
+                    }
+                }
+            }
+            Err(err) => match mode {
+                DiskCheckpointMode::Strict => Err(SandboxError::FailedPrecondition(format!(
+                    "cannot checkpoint sandbox '{sandbox_id}' with attached persistent disk \
+                     '{disk_id}' at '{mount_path}': guest sync/unmount failed: {err}"
+                ))),
+                DiskCheckpointMode::BestEffort => {
+                    tracing::warn!(
+                        sandbox_id,
+                        disk_id,
+                        mount_path,
+                        error = %err,
+                        "best-effort disk checkpoint proceeding despite guest unmount error"
+                    );
+                    Ok(CheckpointDiskUnmount::SkippedBusy)
+                }
+            },
+        }
     }
 
     /// Borrow the underlying [`DiskStore`].
@@ -917,6 +1072,24 @@ const fn map_clone_method(method: CloneMethod) -> DiskCloneMethod {
     }
 }
 
+fn format_unmount_failure_detail(code: i32, stdout: &str, stderr: &str) -> String {
+    let err_trimmed = stderr.trim();
+    let out_trimmed = stdout.trim();
+    if let Some(rest) = err_trimmed.strip_prefix("PUMICE_UMOUNT_BUSY|") {
+        let cleaned = rest.replace('|', "; ");
+        if !cleaned.is_empty() {
+            return cleaned;
+        }
+    }
+    if !err_trimmed.is_empty() {
+        return format!("exit={code}: {err_trimmed}");
+    }
+    if !out_trimmed.is_empty() {
+        return format!("exit={code}: {out_trimmed}");
+    }
+    format!("exit={code}")
+}
+
 /// Map a [`DiskError`] into the appropriate [`SandboxError`] status code.
 #[must_use]
 pub fn map_disk_error(err: DiskError) -> SandboxError {
@@ -1096,5 +1269,91 @@ mod tests {
         mgr.delete_disk("work").await.unwrap();
         mgr.delete_disk("work-from-snap").await.unwrap();
         mgr.delete_disk("work-from-snap-while-rw").await.unwrap();
+    }
+
+    #[test]
+    fn checkpoint_unmount_enforces_strict_vs_best_effort_policies() {
+        let tmp = TempDir::new().unwrap();
+        let mgr = DiskManager::open(tmp.path()).unwrap();
+        assert_eq!(mgr.checkpoint_mode(), DiskCheckpointMode::Strict);
+
+        let mut labels = HashMap::new();
+        assert_eq!(
+            mgr.resolve_checkpoint_mode(&labels).unwrap(),
+            DiskCheckpointMode::Strict
+        );
+        labels.insert(
+            LABEL_DISK_CHECKPOINT_MODE.to_string(),
+            "best_effort".to_string(),
+        );
+        assert_eq!(
+            mgr.resolve_checkpoint_mode(&labels).unwrap(),
+            DiskCheckpointMode::BestEffort
+        );
+        labels.insert(LABEL_DISK_CHECKPOINT_MODE.to_string(), "bogus".to_string());
+        assert!(matches!(
+            mgr.resolve_checkpoint_mode(&labels),
+            Err(SandboxError::InvalidArgument(_))
+        ));
+
+        assert_eq!(
+            mgr.evaluate_checkpoint_unmount(
+                DiskCheckpointMode::Strict,
+                "sb-1",
+                "d-1",
+                "/data",
+                Ok((0, "PUMICE_UNMOUNTED\n".to_string(), String::new())),
+            )
+            .unwrap(),
+            CheckpointDiskUnmount::Unmounted
+        );
+        assert_eq!(
+            mgr.evaluate_checkpoint_unmount(
+                DiskCheckpointMode::Strict,
+                "sb-1",
+                "d-1",
+                "/data",
+                Ok((0, "PUMICE_NOT_MOUNTED\n".to_string(), String::new())),
+            )
+            .unwrap(),
+            CheckpointDiskUnmount::AlreadyUnmounted
+        );
+
+        let busy_res = || {
+            Ok((
+                16,
+                String::new(),
+                "PUMICE_UMOUNT_BUSY|err=umount: /data: target is busy|holders=pid=123(sh):fd=/data/held.lock"
+                    .to_string(),
+            ))
+        };
+        let strict_err = mgr
+            .evaluate_checkpoint_unmount(
+                DiskCheckpointMode::Strict,
+                "sb-1",
+                "d-1",
+                "/data",
+                busy_res(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(strict_err, SandboxError::FailedPrecondition(ref m) if m.contains("open file descriptors") && m.contains("target is busy")),
+            "unexpected strict err: {strict_err:?}"
+        );
+
+        let best_effort_out = mgr
+            .evaluate_checkpoint_unmount(
+                DiskCheckpointMode::BestEffort,
+                "sb-1",
+                "d-1",
+                "/data",
+                busy_res(),
+            )
+            .unwrap();
+        assert_eq!(best_effort_out, CheckpointDiskUnmount::SkippedBusy);
+        assert!(!best_effort_out.did_unmount());
+
+        mgr.set_checkpoint_mode(DiskCheckpointMode::BestEffort);
+        assert_eq!(mgr.checkpoint_mode(), DiskCheckpointMode::BestEffort);
     }
 }
