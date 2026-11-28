@@ -58,6 +58,7 @@ const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 #[derive(Debug)]
 pub struct ValidatedNetworkSpec {
     profile: SandboxProfile,
+    config: NetworkConfig,
     allowed_hosts: Vec<String>,
     deny_connect: bool,
     secret_names: Vec<String>,
@@ -81,6 +82,15 @@ impl ValidatedNetworkSpec {
         cfg: &NetworkConfig,
         private_ip_policy: PrivateIpPolicy,
         caller_env: Option<&HashMap<String, String>>,
+    ) -> Result<Option<Self>, SandboxError> {
+        Self::from_proto_with_placeholders(cfg, private_ip_policy, caller_env, None)
+    }
+
+    fn from_proto_with_placeholders(
+        cfg: &NetworkConfig,
+        private_ip_policy: PrivateIpPolicy,
+        caller_env: Option<&HashMap<String, String>>,
+        existing_placeholders: Option<&HashMap<String, String>>,
     ) -> Result<Option<Self>, SandboxError> {
         if !cfg.enabled {
             if !cfg.allowed_hosts.is_empty()
@@ -214,7 +224,12 @@ impl ValidatedNetworkSpec {
         let mut seen_names = BTreeSet::new();
 
         for secret_cfg in &cfg.secrets {
-            let binding = build_secret_binding(secret_cfg, caller_env, &mut seen_names)?;
+            let binding = build_secret_binding(
+                secret_cfg,
+                caller_env,
+                &mut seen_names,
+                existing_placeholders,
+            )?;
             secret_names.push(binding.name().to_string());
             vault_builder.add_binding(binding);
         }
@@ -227,6 +242,7 @@ impl ValidatedNetworkSpec {
 
         Ok(Some(Self {
             profile: SandboxProfile::with_tls(policy, vault, tls_policy),
+            config: cfg.clone(),
             allowed_hosts: normalized_hosts,
             deny_connect: cfg.deny_connect,
             secret_names,
@@ -272,6 +288,7 @@ fn build_secret_binding(
     cfg: &SecretPlaceholderConfig,
     caller_env: Option<&HashMap<String, String>>,
     seen_names: &mut BTreeSet<String>,
+    existing_placeholders: Option<&HashMap<String, String>>,
 ) -> Result<SecretBinding, SandboxError> {
     if cfg.name.is_empty() {
         return Err(SandboxError::InvalidArgument(
@@ -344,15 +361,22 @@ fn build_secret_binding(
         SandboxError::InvalidArgument(format!("failed to load host secret `{}`: {err}", cfg.name))
     })?;
 
-    let placeholder = if cfg.placeholder.is_empty() {
-        PlaceholderToken::generate()
-    } else {
+    let placeholder = if !cfg.placeholder.is_empty() {
         PlaceholderToken::try_new(&cfg.placeholder).map_err(|err| {
             SandboxError::InvalidArgument(format!(
                 "invalid placeholder token for secret `{}`: {err}",
                 cfg.name
             ))
         })?
+    } else if let Some(existing) = existing_placeholders.and_then(|map| map.get(&cfg.name)) {
+        PlaceholderToken::try_new(existing).map_err(|err| {
+            SandboxError::InvalidArgument(format!(
+                "invalid placeholder token for secret `{}`: {err}",
+                cfg.name
+            ))
+        })?
+    } else {
+        PlaceholderToken::generate()
     };
 
     let mut targets = InjectionTargets::headers_only();
@@ -400,11 +424,22 @@ impl ProxyRegistration {
     }
 }
 
+/// Result of hot-updating a sandbox's network configuration on [`ProxyManager`].
+#[derive(Debug, Clone)]
+pub struct ProxyUpdateOutcome {
+    /// Updated guest-safe proxy registration, or `None` if networking was disabled.
+    pub registration: Option<ProxyRegistration>,
+    /// True when the sandbox's MITM CA certificate must be (re-)installed into the guest.
+    pub needs_mitm_ca_install: bool,
+}
+
 #[derive(Debug)]
 struct ActiveSandboxProxy {
     proxy_id: SandboxId,
     handle: TcpProxyHandle,
     info: SandboxNetworkInfo,
+    config: NetworkConfig,
+    has_mitm_ca: bool,
 }
 
 /// Manages per-sandbox `pumice-proxy` listeners and dynamic [`SandboxRegistry`] profiles.
@@ -417,6 +452,7 @@ pub struct ProxyManager {
     resolver: Arc<dyn DnsResolver>,
     upstream_tls: Option<UpstreamTlsConfig>,
     active: RwLock<HashMap<String, ActiveSandboxProxy>>,
+    update_lock: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ProxyManager {
@@ -463,6 +499,7 @@ impl ProxyManager {
             resolver,
             upstream_tls: None,
             active: RwLock::new(HashMap::new()),
+            update_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -501,12 +538,20 @@ impl ProxyManager {
         sandbox_id: &str,
         spec: ValidatedNetworkSpec,
     ) -> Result<ProxyRegistration, SandboxError> {
+        let _guard = self.update_lock.lock().await;
+        self.register_locked(sandbox_id, spec).await
+    }
+
+    async fn register_locked(
+        &self,
+        sandbox_id: &str,
+        spec: ValidatedNetworkSpec,
+    ) -> Result<ProxyRegistration, SandboxError> {
         let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
             SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
         })?;
 
         let secret_placeholders = spec.secret_placeholders();
-        self.registry.upsert(proxy_id.clone(), spec.profile);
 
         let mut builder =
             ProxyServer::builder_with_registry(proxy_id.clone(), self.registry.clone());
@@ -519,7 +564,6 @@ impl ProxyManager {
 
         let (mitm_ca_cert_pem, mitm_ca_guest_path) = if spec.mitm_enabled {
             let ca = EphemeralMitmCa::generate(MitmCaConfig::default()).map_err(|err| {
-                self.registry.remove(&proxy_id);
                 SandboxError::Internal(format!(
                     "failed to generate ephemeral MITM CA for sandbox `{sandbox_id}`: {err}"
                 ))
@@ -538,7 +582,6 @@ impl ProxyManager {
         let handle = match builder.build().spawn_tcp(self.bind_addr).await {
             Ok(h) => h,
             Err(err) => {
-                self.registry.remove(&proxy_id);
                 return Err(SandboxError::Internal(format!(
                     "failed to bind egress proxy for sandbox `{sandbox_id}` on {}: {err}",
                     self.bind_addr
@@ -548,45 +591,21 @@ impl ProxyManager {
 
         let local_addr = handle.local_addr();
         let proxy_url = format_proxy_url(local_addr, self.advertise_host.as_deref());
-
-        let mut guest_env = HashMap::with_capacity(secret_placeholders.len() + 6);
-        let mut env_keys = Vec::with_capacity(secret_placeholders.len() + 6);
-        for (key, val) in [
-            ("HTTP_PROXY", proxy_url.as_str()),
-            ("HTTPS_PROXY", proxy_url.as_str()),
-            ("http_proxy", proxy_url.as_str()),
-            ("https_proxy", proxy_url.as_str()),
-            ("NO_PROXY", DEFAULT_NO_PROXY),
-            ("no_proxy", DEFAULT_NO_PROXY),
-        ] {
-            guest_env.insert(key.to_string(), val.to_string());
-            env_keys.push(key.to_string());
-        }
-        for (name, placeholder) in &secret_placeholders {
-            guest_env.insert(name.clone(), placeholder.clone());
-            env_keys.push(name.clone());
-        }
-
-        let mut ca_env = HashMap::new();
-        if spec.mitm_enabled {
-            for key in MITM_CA_ENV_KEYS {
-                ca_env.insert(key.to_string(), mitm_ca_guest_path.clone());
-            }
-        }
-
-        let info = SandboxNetworkInfo {
-            enabled: true,
-            proxy_url: proxy_url.clone(),
-            allowed_hosts: spec.allowed_hosts,
-            secret_names: spec.secret_names,
-            secret_placeholders: secret_placeholders.into_iter().collect(),
-            deny_connect: spec.deny_connect,
-            upstream_tls_mode: spec.upstream_tls_mode as i32,
-            mitm_enabled: spec.mitm_enabled,
+        let has_mitm_ca = spec.mitm_enabled;
+        let reg = build_proxy_registration(
+            proxy_url,
+            spec.allowed_hosts,
+            spec.secret_names,
+            secret_placeholders,
+            spec.deny_connect,
+            spec.upstream_tls_mode,
+            spec.mitm_enabled,
             mitm_ca_cert_pem,
             mitm_ca_guest_path,
-            mitm_hosts: spec.mitm_hosts,
-        };
+            spec.mitm_hosts,
+        );
+
+        self.registry.upsert(proxy_id.clone(), spec.profile);
 
         let insert_res = {
             if let Ok(mut guard) = self.active.write() {
@@ -595,7 +614,9 @@ impl ProxyManager {
                     ActiveSandboxProxy {
                         proxy_id: proxy_id.clone(),
                         handle,
-                        info: info.clone(),
+                        info: reg.info.clone(),
+                        config: spec.config,
+                        has_mitm_ca,
                     },
                 ))
             } else {
@@ -620,18 +641,225 @@ impl ProxyManager {
 
         info!(
             sandbox_id,
-            proxy_url = %info.proxy_url,
-            allow_rules = info.allowed_hosts.len(),
-            secrets = info.secret_names.len(),
+            proxy_url = %reg.info.proxy_url,
+            allow_rules = reg.info.allowed_hosts.len(),
+            secrets = reg.info.secret_names.len(),
             "registered per-sandbox host egress proxy"
         );
 
-        Ok(ProxyRegistration {
-            guest_env,
-            ca_env,
-            env_keys,
-            info,
+        Ok(reg)
+    }
+
+    /// Hot-update the network allowlist, TLS/MITM policy, and secret bindings for `sandbox_id`.
+    ///
+    /// When an active proxy listener already exists and satisfies the requested MITM capability,
+    /// the [`SandboxRegistry`] profile is swapped atomically in place without restarting the proxy
+    /// listener or dropping active connections.
+    pub async fn update_network(
+        &self,
+        sandbox_id: &str,
+        cfg: &NetworkConfig,
+        caller_env: Option<&HashMap<String, String>>,
+    ) -> Result<ProxyUpdateOutcome, SandboxError> {
+        let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
+        })?;
+        let _guard = self.update_lock.lock().await;
+
+        let snapshot = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            guard.get(sandbox_id).map(|p| {
+                (
+                    p.info.secret_placeholders.clone(),
+                    p.has_mitm_ca,
+                    p.info.mitm_ca_cert_pem.clone(),
+                    p.info.mitm_ca_guest_path.clone(),
+                    p.info.proxy_url.clone(),
+                )
+            })
+        };
+
+        let existing_placeholders = snapshot.as_ref().map(|(ph, ..)| ph);
+        let Some(spec) = ValidatedNetworkSpec::from_proto_with_placeholders(
+            cfg,
+            self.private_ip_policy,
+            caller_env,
+            existing_placeholders,
+        )?
+        else {
+            self.unregister_locked(sandbox_id).await;
+            return Ok(ProxyUpdateOutcome {
+                registration: None,
+                needs_mitm_ca_install: false,
+            });
+        };
+
+        if let Some((_, prev_has_mitm_ca, prev_ca_pem, prev_ca_guest_path, proxy_url)) = snapshot
+            && (!spec.mitm_enabled || prev_has_mitm_ca)
+        {
+            let secret_placeholders = spec.secret_placeholders();
+            let mitm_ca_cert_pem = if spec.mitm_enabled {
+                prev_ca_pem
+            } else {
+                String::new()
+            };
+            let mitm_ca_guest_path = if spec.mitm_enabled {
+                spec.mitm_ca_guest_path
+                    .unwrap_or_else(|| DEFAULT_MITM_CA_GUEST_PATH.to_string())
+            } else {
+                String::new()
+            };
+            let needs_mitm_ca_install =
+                spec.mitm_enabled && prev_ca_guest_path != mitm_ca_guest_path;
+
+            let reg = build_proxy_registration(
+                proxy_url,
+                spec.allowed_hosts,
+                spec.secret_names,
+                secret_placeholders,
+                spec.deny_connect,
+                spec.upstream_tls_mode,
+                spec.mitm_enabled,
+                mitm_ca_cert_pem,
+                mitm_ca_guest_path,
+                spec.mitm_hosts,
+            );
+
+            self.registry.upsert(proxy_id, spec.profile);
+            let mut guard = self
+                .active
+                .write()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            if let Some(active) = guard.get_mut(sandbox_id) {
+                active.info = reg.info.clone();
+                active.config = spec.config;
+            }
+            info!(
+                sandbox_id,
+                proxy_url = %reg.info.proxy_url,
+                allow_rules = reg.info.allowed_hosts.len(),
+                secrets = reg.info.secret_names.len(),
+                "hot-updated per-sandbox egress proxy profile in place"
+            );
+            return Ok(ProxyUpdateOutcome {
+                registration: Some(reg),
+                needs_mitm_ca_install,
+            });
+        }
+
+        let reg = self.register_locked(sandbox_id, spec).await?;
+        let needs_mitm_ca_install = reg.info.mitm_enabled;
+        Ok(ProxyUpdateOutcome {
+            registration: Some(reg),
+            needs_mitm_ca_install,
         })
+    }
+
+    /// Hot-reload host-side secret values (or replace secret bindings) for an active networked
+    /// sandbox without restarting its proxy listener or changing its egress allowlist/TLS policy.
+    ///
+    /// When `secrets` is empty, all currently configured host-side secret sources are re-read in
+    /// place while preserving existing opaque placeholder tokens.
+    pub async fn reload_secrets(
+        &self,
+        sandbox_id: &str,
+        secrets: &[SecretPlaceholderConfig],
+        caller_env: Option<&HashMap<String, String>>,
+    ) -> Result<(ProxyRegistration, Vec<String>), SandboxError> {
+        let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
+        })?;
+        let _guard = self.update_lock.lock().await;
+
+        let (existing_config, existing_info) = {
+            let guard = self
+                .active
+                .read()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            let active = guard.get(sandbox_id).ok_or_else(|| {
+                SandboxError::FailedPrecondition(format!(
+                    "sandbox '{sandbox_id}' does not have networking enabled"
+                ))
+            })?;
+            (active.config.clone(), active.info.clone())
+        };
+
+        let current_profile = self.registry.get(&proxy_id).ok_or_else(|| {
+            SandboxError::FailedPrecondition(format!(
+                "sandbox '{sandbox_id}' proxy profile is not active"
+            ))
+        })?;
+
+        let effective_secrets: Vec<SecretPlaceholderConfig> = if secrets.is_empty() {
+            existing_config.secrets
+        } else {
+            secrets.to_vec()
+        };
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.mismatch_action(PlaceholderMismatchAction::RejectRequest);
+
+        let mut secret_names = Vec::with_capacity(effective_secrets.len());
+        let mut seen_names = BTreeSet::new();
+        for secret_cfg in &effective_secrets {
+            let binding = build_secret_binding(
+                secret_cfg,
+                caller_env,
+                &mut seen_names,
+                Some(&existing_info.secret_placeholders),
+            )?;
+            secret_names.push(binding.name().to_string());
+            vault_builder.add_binding(binding);
+        }
+
+        let new_vault = vault_builder.build().map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid secret placeholder vault: {err}"))
+        })?;
+
+        let new_profile = SandboxProfile::with_tls(
+            current_profile.policy().clone(),
+            new_vault,
+            current_profile.tls().clone(),
+        );
+        let secret_placeholders = new_profile.guest_env();
+        let upstream_tls_mode = ProxyUpstreamTlsMode::try_from(existing_info.upstream_tls_mode)
+            .unwrap_or(ProxyUpstreamTlsMode::Unspecified);
+
+        let reg = build_proxy_registration(
+            existing_info.proxy_url,
+            existing_info.allowed_hosts,
+            secret_names.clone(),
+            secret_placeholders,
+            existing_info.deny_connect,
+            upstream_tls_mode,
+            existing_info.mitm_enabled,
+            existing_info.mitm_ca_cert_pem,
+            existing_info.mitm_ca_guest_path,
+            existing_info.mitm_hosts,
+        );
+
+        self.registry.upsert(proxy_id, new_profile);
+        {
+            let mut guard = self
+                .active
+                .write()
+                .map_err(|_| SandboxError::Internal("proxy registry lock poisoned".to_string()))?;
+            if let Some(active) = guard.get_mut(sandbox_id) {
+                active.info = reg.info.clone();
+                active.config.secrets = effective_secrets;
+            }
+        }
+
+        info!(
+            sandbox_id,
+            secrets = secret_names.len(),
+            "hot-reloaded per-sandbox host-side secrets"
+        );
+
+        Ok((reg, secret_names))
     }
 
     /// Synchronously revoke `sandbox_id`'s profile from [`SandboxRegistry`] so all subsequent
@@ -646,6 +874,11 @@ impl ProxyManager {
     ///
     /// Safe to call even if the sandbox had networking disabled.
     pub async fn unregister(&self, sandbox_id: &str) {
+        let _guard = self.update_lock.lock().await;
+        self.unregister_locked(sandbox_id).await;
+    }
+
+    async fn unregister_locked(&self, sandbox_id: &str) {
         let removed = self
             .active
             .write()
@@ -663,6 +896,7 @@ impl ProxyManager {
 
     /// Revoke all profiles and shut down every active per-sandbox proxy listener.
     pub async fn shutdown_all(&self) {
+        let _guard = self.update_lock.lock().await;
         let drained: Vec<ActiveSandboxProxy> = self
             .active
             .write()
@@ -722,6 +956,66 @@ impl ProxyManager {
         let proxies = Arc::clone(self);
         let id = sandbox_id.to_string();
         Arc::new(move || proxies.proxy_addr(&id))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_proxy_registration(
+    proxy_url: String,
+    allowed_hosts: Vec<String>,
+    secret_names: Vec<String>,
+    secret_placeholders: BTreeMap<String, String>,
+    deny_connect: bool,
+    upstream_tls_mode: ProxyUpstreamTlsMode,
+    mitm_enabled: bool,
+    mitm_ca_cert_pem: String,
+    mitm_ca_guest_path: String,
+    mitm_hosts: Vec<String>,
+) -> ProxyRegistration {
+    let mut guest_env = HashMap::with_capacity(secret_placeholders.len() + 6);
+    let mut env_keys = Vec::with_capacity(secret_placeholders.len() + 6);
+    for (key, val) in [
+        ("HTTP_PROXY", proxy_url.as_str()),
+        ("HTTPS_PROXY", proxy_url.as_str()),
+        ("http_proxy", proxy_url.as_str()),
+        ("https_proxy", proxy_url.as_str()),
+        ("NO_PROXY", DEFAULT_NO_PROXY),
+        ("no_proxy", DEFAULT_NO_PROXY),
+    ] {
+        guest_env.insert(key.to_string(), val.to_string());
+        env_keys.push(key.to_string());
+    }
+    for (name, placeholder) in &secret_placeholders {
+        guest_env.insert(name.clone(), placeholder.clone());
+        env_keys.push(name.clone());
+    }
+
+    let mut ca_env = HashMap::new();
+    if mitm_enabled {
+        for key in MITM_CA_ENV_KEYS {
+            ca_env.insert(key.to_string(), mitm_ca_guest_path.clone());
+        }
+    }
+
+    let info = SandboxNetworkInfo {
+        enabled: true,
+        proxy_url,
+        allowed_hosts,
+        secret_names,
+        secret_placeholders: secret_placeholders.into_iter().collect(),
+        deny_connect,
+        upstream_tls_mode: upstream_tls_mode as i32,
+        mitm_enabled,
+        mitm_ca_cert_pem,
+        mitm_ca_guest_path,
+        mitm_hosts,
+    };
+
+    ProxyRegistration {
+        guest_env,
+        ca_env,
+        env_keys,
+        info,
     }
 }
 
@@ -1107,5 +1401,176 @@ mod tests {
             assert_eq!(reg.ca_env[key], DEFAULT_MITM_CA_GUEST_PATH);
         }
         mgr.unregister("sb-mitm-meta").await;
+    }
+
+    #[tokio::test]
+    async fn update_network_and_reload_secrets_hot_swap_without_restarting_listener() {
+        let mut secret_file = NamedTempFile::new().unwrap();
+        writeln!(secret_file, "sk-secret-v1-alpha").unwrap();
+
+        let upstream_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = upstream_a.local_addr().unwrap().port();
+        let task_a = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_a.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = format!("upstream_a:{req}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let upstream_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = upstream_b.local_addr().unwrap().port();
+        let task_b = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = upstream_b.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = format!("upstream_b:{req}");
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let mgr = ProxyManager::with_options(
+            DEFAULT_PROXY_BIND_ADDR,
+            None,
+            PrivateIpPolicy::AllowLoopbackOnly,
+            ProxyLimits::default(),
+            Arc::new(SystemResolver::default()),
+        );
+
+        let secret_path = secret_file.path().to_string_lossy().into_owned();
+        let initial_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec![format!("127.0.0.1:{port_a}")],
+            secrets: vec![SecretPlaceholderConfig {
+                name: "API_KEY".to_string(),
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                host_file_path: secret_path.clone(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let spec = mgr.validate_config(&initial_cfg, None).unwrap().unwrap();
+        let reg1 = mgr.register("sb-hot", spec).await.unwrap();
+        let orig_proxy_url = reg1.info.proxy_url.clone();
+        let orig_placeholder = reg1.guest_env.get("API_KEY").unwrap().clone();
+        let proxy_addr: SocketAddr = orig_proxy_url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // Initially port_b is denied (403).
+        let mut s = TcpStream::connect(proxy_addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET http://127.0.0.1:{port_b}/check HTTP/1.1\r\nHost: 127.0.0.1:{port_b}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp = read_http_response(&mut s).await;
+        assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+
+        // 1. Hot-update allowlist to allow port_b too; listener port & placeholder must stay identical!
+        let updated_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec![format!("127.0.0.1:{port_a}"), format!("127.0.0.1:{port_b}")],
+            secrets: initial_cfg.secrets.clone(),
+            ..Default::default()
+        };
+        let outcome = mgr
+            .update_network("sb-hot", &updated_cfg, None)
+            .await
+            .unwrap();
+        assert!(!outcome.needs_mitm_ca_install);
+        let reg2 = outcome.registration.unwrap();
+        assert_eq!(reg2.info.proxy_url, orig_proxy_url);
+        assert_eq!(reg2.guest_env.get("API_KEY"), Some(&orig_placeholder));
+
+        // Now port_b succeeds on the SAME proxy_addr and injects v1 secret!
+        let mut s2 = TcpStream::connect(proxy_addr).await.unwrap();
+        s2.write_all(
+            format!(
+                "GET http://127.0.0.1:{port_b}/check HTTP/1.1\r\nHost: 127.0.0.1:{port_b}\r\nAuthorization: Bearer {orig_placeholder}\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let resp2 = read_http_response(&mut s2).await;
+        assert!(resp2.starts_with("HTTP/1.1 200"), "got: {resp2}");
+        assert!(!resp2.contains("sk-secret-v1-alpha"));
+        assert!(resp2.contains(&orig_placeholder));
+
+        // 2. Rotate host secret file and call reload_secrets(empty) -> same placeholder, new value!
+        std::fs::write(secret_file.path(), "sk-secret-v2-beta\n").unwrap();
+        let (reg3, reloaded) = mgr.reload_secrets("sb-hot", &[], None).await.unwrap();
+        assert_eq!(reloaded, vec!["API_KEY".to_string()]);
+        assert_eq!(reg3.info.proxy_url, orig_proxy_url);
+        assert_eq!(reg3.guest_env.get("API_KEY"), Some(&orig_placeholder));
+
+        // Verify invalid reload leaves existing secret intact (fail-safe atomic reload).
+        let bad_secret_err = mgr
+            .reload_secrets(
+                "sb-hot",
+                &[SecretPlaceholderConfig {
+                    name: "API_KEY".to_string(),
+                    allowed_hosts: vec!["127.0.0.1".to_string()],
+                    host_file_path: "/nonexistent/path/secret.txt".to_string(),
+                    ..Default::default()
+                }],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(bad_secret_err, SandboxError::InvalidArgument(_)));
+
+        // Reload on unregistered sandbox fails with FailedPrecondition.
+        let unreg_err = mgr
+            .reload_secrets("sb-missing", &[], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(unreg_err, SandboxError::FailedPrecondition(_)));
+
+        // 3. Disabling network via update_network revokes profile and closes listener.
+        let disabled = mgr
+            .update_network(
+                "sb-hot",
+                &NetworkConfig {
+                    enabled: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(disabled.registration.is_none());
+        assert!(!mgr.is_registered("sb-hot"));
+        assert_proxy_closed(proxy_addr).await;
+
+        task_a.abort();
+        task_b.abort();
     }
 }

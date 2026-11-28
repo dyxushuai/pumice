@@ -98,6 +98,14 @@ service SandboxService {
 
   // Roll back a persistent disk in place to one of its snapshots.
   rpc RollbackDisk(RollbackDiskRequest) returns (RollbackDiskResponse);
+
+  // Hot-update network allowlist, TLS/MITM policy, and/or secret configuration for a running
+  // sandbox without restarting its microVM or dropping active PTY sessions.
+  rpc UpdateSandboxNetwork(UpdateSandboxNetworkRequest) returns (UpdateSandboxNetworkResponse);
+
+  // Hot-reload host-side secret values (or replace secret placeholder bindings) for a running
+  // networked sandbox without restarting its microVM or dropping active PTY sessions.
+  rpc ReloadSecrets(ReloadSecretsRequest) returns (ReloadSecretsResponse);
 }
 
 enum SandboxState {
@@ -862,5 +870,34 @@ message ClosePtySessionResponse {
   string sandbox_id = 1;
   string session_id = 2;
   bool closed = 3;
+  reserved 10 to 19;
+}
+
+// --- Runtime Network Policy & Secret Hot-Reload RPC Messages ---
+
+message UpdateSandboxNetworkRequest {
+  string sandbox_id = 1;
+  NetworkConfig network = 2;
+  reserved 10 to 19;
+}
+
+message UpdateSandboxNetworkResponse {
+  SandboxInfo sandbox = 1;
+  SandboxNetworkInfo network = 2;
+  reserved 10 to 19;
+}
+
+message ReloadSecretsRequest {
+  string sandbox_id = 1;
+  // Optional replacement secret bindings. When empty, all currently configured host-side
+  // secret sources for this sandbox are re-read in place preserving existing placeholders.
+  repeated SecretPlaceholderConfig secrets = 2;
+  reserved 10 to 19;
+}
+
+message ReloadSecretsResponse {
+  SandboxInfo sandbox = 1;
+  SandboxNetworkInfo network = 2;
+  repeated string reloaded_secret_names = 3;
   reserved 10 to 19;
 }
