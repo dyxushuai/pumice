@@ -300,9 +300,7 @@ def test_live_kvm_persistent_disk_lifecycle():
 
         try:
             disk_cfg = PersistentDiskConfig(disk_id=disk_id, mount_path="/mnt/persist")
-            with client.fork(
-                LIVE_CHECKPOINT, name=f"disk-sb1-{suffix}", disk=disk_cfg
-            ) as sb1:
+            with client.create(name=f"disk-sb1-{suffix}", disk=disk_cfg) as sb1:
                 assert sb1.disk is not None and sb1.disk.disk_id == disk_id
                 w = sb1.run(
                     ["/bin/sh", "-c", "echo v1-persistent > /mnt/persist/state.txt"]
@@ -313,9 +311,7 @@ def test_live_kvm_persistent_disk_lifecycle():
             assert snap.snapshot_id == "snap-v1"
 
             # Attach to a brand-new sandbox and verify state persisted across replacement.
-            with client.fork(
-                LIVE_CHECKPOINT, name=f"disk-sb2-{suffix}", disk=disk_cfg
-            ) as sb2:
+            with client.create(name=f"disk-sb2-{suffix}", disk=disk_cfg) as sb2:
                 r = sb2.run(
                     [
                         "/bin/sh",
@@ -328,9 +324,7 @@ def test_live_kvm_persistent_disk_lifecycle():
 
             # Roll disk back to snap-v1 and verify dirty mutations are reverted.
             client.rollback_disk(disk_id, "snap-v1")
-            with client.fork(
-                LIVE_CHECKPOINT, name=f"disk-sb3-{suffix}", disk=disk_cfg
-            ) as sb3:
+            with client.create(name=f"disk-sb3-{suffix}", disk=disk_cfg) as sb3:
                 check = sb3.run(
                     [
                         "/bin/sh",
