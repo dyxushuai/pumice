@@ -940,7 +940,62 @@ async fn live_kvm_e2e_tls_mode1_and_mode2_mitm() {
         );
     }
 
-    // Default MITM CA path check as well.
+    // Fork from cp-mitm with default mitm_ca_guest_path and verify CA copy + env injection + MITM
+    // work on fork too.
+    let sb_fork_mitm = client
+        .fork_sandbox(ForkSandboxRequest {
+            checkpoint_id: cp.id.clone(),
+            name: "fork-mitm-default".into(),
+            network: Some(NetworkConfig {
+                enabled: true,
+                allowed_hosts: vec![format!("tls.local.test:{upstream_port}")],
+                enable_mitm: true,
+                mitm_hosts: vec![format!("tls.local.test:{upstream_port}")],
+                secrets: vec![SecretPlaceholderConfig {
+                    name: "OPENAI_API_KEY".into(),
+                    allowed_hosts: vec!["tls.local.test".into()],
+                    host_file_path: secret_file.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+    let fork_net = sb_fork_mitm.network.unwrap();
+    assert_eq!(fork_net.mitm_ca_guest_path, DEFAULT_MITM_CA_GUEST_PATH);
+    assert_ne!(fork_net.mitm_ca_cert_pem, net2.mitm_ca_cert_pem);
+
+    let fork_script = format!(
+        "set -eu\n\
+         test \"$SSL_CERT_FILE\" = '{DEFAULT_MITM_CA_GUEST_PATH}'\n\
+         git -c http.sslCAInfo=\"$SSL_CERT_FILE\" -c http.extraHeader=\"Authorization: Bearer $OPENAI_API_KEY\" ls-remote https://tls.local.test:{upstream_port}/repo.git\n\
+         echo FORK_MITM_OK=1\n"
+    );
+    let (out_fm, err_fm, code_fm) = run_command_collect(
+        &mut client,
+        RunCommandRequest {
+            sandbox_id: sb_fork_mitm.id.clone(),
+            argv: vec!["/bin/sh".into(), "-c".into(), fork_script],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(code_fm, 0, "fork_mitm out={out_fm}\nerr={err_fm}");
+    assert!(out_fm.contains("FORK_MITM_OK=1"), "out_fm={out_fm}");
+    assert!(!out_fm.contains(real_secret), "real secret leaked on fork!");
+
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: sb_fork_mitm.id,
+            force: false,
+        })
+        .await
+        .unwrap();
     let _ = client
         .remove_sandbox(RemoveSandboxRequest {
             sandbox_id: sb_mode2.id,
@@ -956,7 +1011,6 @@ async fn live_kvm_e2e_tls_mode1_and_mode2_mitm() {
         })
         .await
         .unwrap();
-    let _ = DEFAULT_MITM_CA_GUEST_PATH;
 
     let _ = spawned.shutdown_tx.send(());
     let _ = spawned.task.await;
@@ -1050,8 +1104,8 @@ async fn live_kvm_e2e_cow_persistent_disk() {
     assert_eq!(code1, 0, "out={out1} err={err1}");
     assert_eq!(out1.trim(), "persisted-wave3-v1");
 
-    // Checkpoint while disk is attached, then verify RollbackSandbox is rejected on forked disk
-    // sandbox.
+    // Checkpoint while disk is attached, confirm standby pool does NOT preload disk checkpoints,
+    // then verify RollbackSandbox is rejected on forked disk sandbox.
     let cp_disk = client
         .create_checkpoint(CreateCheckpointRequest {
             sandbox_id: sb1.id.clone(),
@@ -1063,6 +1117,14 @@ async fn live_kvm_e2e_cow_persistent_disk() {
         .into_inner()
         .checkpoint
         .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        mgr.spare_pool()
+            .acquire_standby(&cp_disk.id)
+            .await
+            .is_none(),
+        "disk-backed checkpoint must not be preloaded in standby pool without drive_overrides"
+    );
 
     // Remove sandbox 1 (sync + umount /data, kill VMM, release lease).
     client
@@ -1459,10 +1521,151 @@ async fn live_kvm_e2e_interactive_pty() {
         "expected hex 6103620463:DONE in raw_buf={raw_buf}"
     );
 
+    // 3. RollbackSandbox cleanly aborts an active RunInteractive session and advances epoch.
+    let cp_pty = client
+        .create_checkpoint(CreateCheckpointRequest {
+            sandbox_id: sb.id.clone(),
+            name: "cp-pty".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoint
+        .unwrap();
+
+    let sb_fork = client
+        .fork_sandbox(ForkSandboxRequest {
+            checkpoint_id: cp_pty.id.clone(),
+            name: "pty-rollback-fork".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .sandbox
+        .unwrap();
+
+    let (tx_rb, rx_rb) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_rb
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: sb_fork.id.clone(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo READY_RB && cat".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    cols: 80,
+                    rows: 24,
+                    term: String::new(),
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    let mut rb_events = client
+        .run_interactive(ReceiverStream::new(rx_rb))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut rb_buf = String::new();
+    while !rb_buf.contains("READY_RB") {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rb_events.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Some(run_command_event::Event::Stdout(b)) = ev.event {
+            rb_buf.push_str(&String::from_utf8_lossy(&b));
+        }
+    }
+
+    let rb_resp = client
+        .rollback_sandbox(RollbackSandboxRequest {
+            sandbox_id: sb_fork.id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(rb_resp.epoch_id > sb_fork.epoch_id);
+
+    // Active RunInteractive stream must terminate with Aborted.
+    let mut saw_aborted = false;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(5), rb_events.next())
+        .await
+        .unwrap()
+    {
+        if let Err(status) = item {
+            assert_eq!(status.code(), Code::Aborted);
+            saw_aborted = true;
+            break;
+        }
+    }
+    assert!(
+        saw_aborted,
+        "RunInteractive should receive Aborted on RollbackSandbox"
+    );
+
+    // Subsequent RunInteractive at the new epoch works cleanly.
+    let (tx_after, rx_after) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx_after
+        .send(RunInteractiveRequest {
+            input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+                sandbox_id: sb_fork.id.clone(),
+                argv: vec!["/bin/sh".into(), "-c".into(), "echo AFTER_RB_OK".into()],
+                pty: Some(PtyConfig {
+                    enabled: true,
+                    cols: 80,
+                    rows: 24,
+                    term: String::new(),
+                }),
+                ..Default::default()
+            })),
+        })
+        .await
+        .unwrap();
+    drop(tx_after);
+    let mut after_events = client
+        .run_interactive(ReceiverStream::new(rx_after))
+        .await
+        .unwrap()
+        .into_inner();
+    let mut after_buf = String::new();
+    let mut after_exit = None;
+    while let Some(item) = tokio::time::timeout(Duration::from_secs(5), after_events.next())
+        .await
+        .unwrap()
+    {
+        match item.unwrap().event {
+            Some(run_command_event::Event::Stdout(b)) => {
+                after_buf.push_str(&String::from_utf8_lossy(&b));
+            }
+            Some(run_command_event::Event::Exit(ex)) => after_exit = Some(ex.exit_code),
+            _ => {}
+        }
+    }
+    assert_eq!(after_exit, Some(0));
+    assert!(after_buf.contains("AFTER_RB_OK"), "after_buf={after_buf}");
+
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: sb_fork.id,
+            force: false,
+        })
+        .await
+        .unwrap();
     client
         .remove_sandbox(RemoveSandboxRequest {
             sandbox_id: sb.id,
             force: false,
+        })
+        .await
+        .unwrap();
+    client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: cp_pty.id,
+            force: false,
+            recursive: false,
         })
         .await
         .unwrap();

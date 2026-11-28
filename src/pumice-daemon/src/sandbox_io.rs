@@ -240,8 +240,10 @@ impl SandboxManager {
             let mut stdin_eof_sent = false;
 
             loop {
-                if pending_exit.is_some() && stdout_eof && stderr_eof {
-                    let exit = pending_exit.take().unwrap();
+                if stdout_eof
+                    && stderr_eof
+                    && let Some(exit) = pending_exit.take()
+                {
                     seq = seq.saturating_add(1);
                     let ev = RunCommandEvent {
                         event: Some(run_command_event::Event::Exit(CommandExit {
@@ -462,6 +464,15 @@ impl SandboxManager {
                                     Some(tokio::time::Instant::now() + Duration::from_millis(100));
                             }
                             Some(ExecWireEvent::Error(code, msg)) => {
+                                if code != ErrorCode::Busy {
+                                    let _ = console
+                                        .cancel_exec(
+                                            req_id,
+                                            libc::SIGKILL,
+                                            CancelReason::UserCancelled,
+                                        )
+                                        .await;
+                                }
                                 let _ = out_tx.send(Err(map_wire_error_to_status(code, msg))).await;
                                 break;
                             }

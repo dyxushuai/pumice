@@ -788,8 +788,8 @@ impl SandboxManager {
                 let _ = fs::remove_dir_all(dir);
             }
             let reason = format!("checkpoint pause failed: {err}");
-            self.proxies.unregister(sandbox_id).await;
-            self.mark_failed_with_reason(sandbox_id, reason.clone());
+            self.fail_sandbox_and_stop_vmm(sandbox_id, reason.clone())
+                .await;
             return Err(SandboxError::Internal(reason));
         }
 
@@ -802,8 +802,8 @@ impl SandboxManager {
             }
             let reason =
                 format!("checkpoint resume failed (VMM left paused/unresponsive): {resume_err}");
-            self.proxies.unregister(sandbox_id).await;
-            self.mark_failed_with_reason(sandbox_id, reason.clone());
+            self.fail_sandbox_and_stop_vmm(sandbox_id, reason.clone())
+                .await;
             return Err(SandboxError::Internal(reason));
         }
 
@@ -869,12 +869,14 @@ impl SandboxManager {
                 return Err(SandboxError::Internal(err.to_string()));
             }
         };
-        self.spare_pool.prewarm_checkpoint(
-            record.id.clone(),
-            record.snapshot_path.clone(),
-            record.mem_file_path.clone(),
-            record.epoch_id,
-        );
+        if !record.has_data_drive {
+            self.spare_pool.prewarm_checkpoint(
+                record.id.clone(),
+                record.snapshot_path.clone(),
+                record.mem_file_path.clone(),
+                record.epoch_id,
+            );
+        }
         let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
         Ok((record, elapsed_us))
     }

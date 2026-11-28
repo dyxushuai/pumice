@@ -310,7 +310,7 @@ impl DiskManager {
         };
         opts.validate().map_err(map_disk_error)?;
 
-        let _maint = self.acquire_maint(
+        let maint = self.acquire_maint(
             disk_id.as_str(),
             "create",
             true,
@@ -318,22 +318,25 @@ impl DiskManager {
         )?;
 
         let store = Arc::clone(&self.store);
+        let meta_dir = self.meta_dir.clone();
         let disk_id_clone = disk_id.clone();
         let created = run_blocking(move || {
-            store
+            let _maint = maint;
+            let created = store
                 .create_disk(&disk_id_clone, size_bytes, &opts)
-                .map_err(map_disk_error)
+                .map_err(map_disk_error)?;
+            let created_at = now_unix_ms();
+            write_meta_at(
+                &meta_dir,
+                disk_id_clone.as_str(),
+                &DiskSidecarMeta {
+                    label,
+                    created_at_unix_ms: created_at,
+                },
+            )?;
+            Ok(created)
         })
         .await?;
-
-        let created_at = now_unix_ms();
-        self.write_meta(
-            disk_id.as_str(),
-            &DiskSidecarMeta {
-                label,
-                created_at_unix_ms: created_at,
-            },
-        )?;
 
         let info = self.build_disk_info(
             &disk_id,
@@ -432,7 +435,7 @@ impl DiskManager {
         let disk_id = DiskId::try_new(raw_id)
             .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk_id: {e}")))?;
 
-        let _maint = self.acquire_maint(
+        let maint = self.acquire_maint(
             disk_id.as_str(),
             "delete",
             true,
@@ -440,9 +443,15 @@ impl DiskManager {
         )?;
 
         let store = Arc::clone(&self.store);
+        let meta_dir = self.meta_dir.clone();
         let disk_id_clone = disk_id.clone();
-        run_blocking(move || store.delete_disk(&disk_id_clone).map_err(map_disk_error)).await?;
-        self.remove_meta(disk_id.as_str());
+        run_blocking(move || {
+            let _maint = maint;
+            store.delete_disk(&disk_id_clone).map_err(map_disk_error)?;
+            remove_meta_at(&meta_dir, disk_id_clone.as_str());
+            Ok(())
+        })
+        .await?;
 
         Ok(DeleteDiskResponse {
             disk_id: disk_id.as_str().to_string(),
@@ -476,7 +485,7 @@ impl DiskManager {
         let snap_id = SnapshotId::try_new(&snap_id_str)
             .map_err(|e| SandboxError::InvalidArgument(format!("invalid snapshot_id: {e}")))?;
 
-        let _maint = self.acquire_maint(
+        let maint = self.acquire_maint(
             disk_id.as_str(),
             "snapshot",
             false,
@@ -487,6 +496,7 @@ impl DiskManager {
         let disk_id_clone = disk_id.clone();
         let snap_id_clone = snap_id.clone();
         let report = run_blocking(move || {
+            let _maint = maint;
             store
                 .snapshot(&disk_id_clone, &snap_id_clone)
                 .map_err(map_disk_error)
@@ -541,7 +551,7 @@ impl DiskManager {
             )));
         }
 
-        let _maint = if src_snap.is_none() {
+        let maint = if src_snap.is_none() {
             self.acquire_maint_pair(
                 src_id.as_str(),
                 dst_id.as_str(),
@@ -554,30 +564,37 @@ impl DiskManager {
                 src_id.as_str(),
                 dst_id.as_str(),
                 "clone",
-                false,
+                true,
                 "source or destination disk is busy",
             )?
         };
 
         let store = Arc::clone(&self.store);
+        let meta_dir = self.meta_dir.clone();
         let src_id_clone = src_id.clone();
         let dst_id_clone = dst_id.clone();
-        let report = run_blocking(move || match src_snap {
-            None => store
-                .clone_disk(&src_id_clone, &dst_id_clone)
-                .map_err(map_disk_error),
-            Some(snap_id) => clone_from_snapshot(&store, &src_id_clone, &snap_id, &dst_id_clone),
+        let report = run_blocking(move || {
+            let _maint = maint;
+            let report = match src_snap {
+                None => store
+                    .clone_disk(&src_id_clone, &dst_id_clone)
+                    .map_err(map_disk_error)?,
+                Some(snap_id) => {
+                    clone_from_snapshot(&store, &src_id_clone, &snap_id, &dst_id_clone)?
+                }
+            };
+            let src_meta = read_meta_at(&meta_dir, src_id_clone.as_str());
+            write_meta_at(
+                &meta_dir,
+                dst_id_clone.as_str(),
+                &DiskSidecarMeta {
+                    label: src_meta.map(|m| m.label).unwrap_or_default(),
+                    created_at_unix_ms: now_unix_ms(),
+                },
+            )?;
+            Ok(report)
         })
         .await?;
-
-        let src_meta = self.read_meta(src_id.as_str());
-        self.write_meta(
-            dst_id.as_str(),
-            &DiskSidecarMeta {
-                label: src_meta.map(|m| m.label).unwrap_or_default(),
-                created_at_unix_ms: now_unix_ms(),
-            },
-        )?;
 
         let info = self.build_disk_info(
             &dst_id,
@@ -615,7 +632,7 @@ impl DiskManager {
         let snap_id = SnapshotId::try_new(raw_snap_id)
             .map_err(|e| SandboxError::InvalidArgument(format!("invalid snapshot_id: {e}")))?;
 
-        let _maint = self.acquire_maint(
+        let maint = self.acquire_maint(
             disk_id.as_str(),
             "rollback",
             true,
@@ -626,6 +643,7 @@ impl DiskManager {
         let disk_id_clone = disk_id.clone();
         let snap_id_clone = snap_id.clone();
         let (report, snaps) = run_blocking(move || {
+            let _maint = maint;
             let report = store
                 .rollback(&disk_id_clone, &snap_id_clone)
                 .map_err(map_disk_error)?;
@@ -734,29 +752,8 @@ impl DiskManager {
         })
     }
 
-    fn meta_path(&self, disk_id: &str) -> PathBuf {
-        self.meta_dir.join(format!("{disk_id}.json"))
-    }
-
     fn read_meta(&self, disk_id: &str) -> Option<DiskSidecarMeta> {
-        let raw = fs::read(self.meta_path(disk_id)).ok()?;
-        serde_json::from_slice(&raw).ok()
-    }
-
-    fn write_meta(&self, disk_id: &str, meta: &DiskSidecarMeta) -> Result<(), SandboxError> {
-        let bytes = serde_json::to_vec_pretty(meta)
-            .map_err(|e| SandboxError::Internal(format!("failed to serialize disk meta: {e}")))?;
-        let path = self.meta_path(disk_id);
-        let tmp = self.meta_dir.join(format!(".{disk_id}.json.tmp"));
-        fs::write(&tmp, bytes)
-            .map_err(|e| SandboxError::Internal(format!("failed to write disk meta: {e}")))?;
-        fs::rename(&tmp, &path)
-            .map_err(|e| SandboxError::Internal(format!("failed to rename disk meta: {e}")))?;
-        Ok(())
-    }
-
-    fn remove_meta(&self, disk_id: &str) {
-        let _ = fs::remove_file(self.meta_path(disk_id));
+        read_meta_at(&self.meta_dir, disk_id)
     }
 
     fn attached_sandbox_id(&self, disk_id: &str) -> String {
@@ -809,6 +806,31 @@ impl DiskManager {
             snapshots: snapshots.to_vec(),
         })
     }
+}
+
+fn read_meta_at(meta_dir: &Path, disk_id: &str) -> Option<DiskSidecarMeta> {
+    let raw = fs::read(meta_dir.join(format!("{disk_id}.json"))).ok()?;
+    serde_json::from_slice(&raw).ok()
+}
+
+fn write_meta_at(
+    meta_dir: &Path,
+    disk_id: &str,
+    meta: &DiskSidecarMeta,
+) -> Result<(), SandboxError> {
+    let bytes = serde_json::to_vec_pretty(meta)
+        .map_err(|e| SandboxError::Internal(format!("failed to serialize disk meta: {e}")))?;
+    let path = meta_dir.join(format!("{disk_id}.json"));
+    let tmp = meta_dir.join(format!(".{disk_id}.json.tmp"));
+    fs::write(&tmp, bytes)
+        .map_err(|e| SandboxError::Internal(format!("failed to write disk meta: {e}")))?;
+    fs::rename(&tmp, &path)
+        .map_err(|e| SandboxError::Internal(format!("failed to rename disk meta: {e}")))?;
+    Ok(())
+}
+
+fn remove_meta_at(meta_dir: &Path, disk_id: &str) {
+    let _ = fs::remove_file(meta_dir.join(format!("{disk_id}.json")));
 }
 
 fn clone_from_snapshot(
@@ -1052,7 +1074,7 @@ mod tests {
             SandboxError::FailedPrecondition(_)
         ));
 
-        // Cloning from snapshot works even while RO-attached.
+        // Cloning from snapshot works even while RO-attached OR RW-attached.
         let cloned = mgr
             .clone_disk("work", "s1", "work-from-snap")
             .await
@@ -1062,8 +1084,17 @@ mod tests {
         drop(ro_lease_1);
         drop(ro_lease_2);
 
+        let (_p4, rw_lease_2) = mgr.acquire_attachment(&rw_spec, "sb-rw-2").unwrap();
+        let cloned_while_rw = mgr
+            .clone_disk("work", "s1", "work-from-snap-while-rw")
+            .await
+            .unwrap();
+        assert_eq!(cloned_while_rw.disk.unwrap().id, "work-from-snap-while-rw");
+        drop(rw_lease_2);
+
         mgr.rollback_disk("work", "s1").await.unwrap();
         mgr.delete_disk("work").await.unwrap();
         mgr.delete_disk("work-from-snap").await.unwrap();
+        mgr.delete_disk("work-from-snap-while-rw").await.unwrap();
     }
 }
