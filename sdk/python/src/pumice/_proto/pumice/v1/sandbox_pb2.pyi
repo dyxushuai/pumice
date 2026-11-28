@@ -124,7 +124,7 @@ class SandboxInfo(_message.Message):
     def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., state: _Optional[_Union[SandboxState, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., epoch_id: _Optional[int] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., vmm_pid: _Optional[int] = ..., exit_reason: _Optional[str] = ..., serial_log_tail: _Optional[str] = ..., rollback_count: _Optional[int] = ..., last_rollback_us: _Optional[int] = ...) -> None: ...
 
 class CheckpointInfo(_message.Message):
-    __slots__ = ("id", "name", "source_sandbox_id", "vcpu_count", "mem_size_mib", "memory_file_bytes", "created_at_unix_ms", "ref_count", "labels", "asset_version")
+    __slots__ = ("id", "name", "source_sandbox_id", "vcpu_count", "mem_size_mib", "memory_file_bytes", "created_at_unix_ms", "ref_count", "labels", "asset_version", "parent_checkpoint_id", "depth", "child_count", "descendant_ref_count")
     class LabelsEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -142,6 +142,10 @@ class CheckpointInfo(_message.Message):
     REF_COUNT_FIELD_NUMBER: _ClassVar[int]
     LABELS_FIELD_NUMBER: _ClassVar[int]
     ASSET_VERSION_FIELD_NUMBER: _ClassVar[int]
+    PARENT_CHECKPOINT_ID_FIELD_NUMBER: _ClassVar[int]
+    DEPTH_FIELD_NUMBER: _ClassVar[int]
+    CHILD_COUNT_FIELD_NUMBER: _ClassVar[int]
+    DESCENDANT_REF_COUNT_FIELD_NUMBER: _ClassVar[int]
     id: str
     name: str
     source_sandbox_id: str
@@ -152,7 +156,11 @@ class CheckpointInfo(_message.Message):
     ref_count: int
     labels: _containers.ScalarMap[str, str]
     asset_version: str
-    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., source_sandbox_id: _Optional[str] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., memory_file_bytes: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., ref_count: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., asset_version: _Optional[str] = ...) -> None: ...
+    parent_checkpoint_id: str
+    depth: int
+    child_count: int
+    descendant_ref_count: int
+    def __init__(self, id: _Optional[str] = ..., name: _Optional[str] = ..., source_sandbox_id: _Optional[str] = ..., vcpu_count: _Optional[int] = ..., mem_size_mib: _Optional[int] = ..., memory_file_bytes: _Optional[int] = ..., created_at_unix_ms: _Optional[int] = ..., ref_count: _Optional[int] = ..., labels: _Optional[_Mapping[str, str]] = ..., asset_version: _Optional[str] = ..., parent_checkpoint_id: _Optional[str] = ..., depth: _Optional[int] = ..., child_count: _Optional[int] = ..., descendant_ref_count: _Optional[int] = ...) -> None: ...
 
 class GetCapabilitiesRequest(_message.Message):
     __slots__ = ()
@@ -446,7 +454,7 @@ class CreateCheckpointResponse(_message.Message):
     def __init__(self, checkpoint: _Optional[_Union[CheckpointInfo, _Mapping]] = ..., checkpoint_us: _Optional[int] = ...) -> None: ...
 
 class ListCheckpointsRequest(_message.Message):
-    __slots__ = ("label_selector",)
+    __slots__ = ("label_selector", "parent_checkpoint_id", "ancestor_checkpoint_id")
     class LabelSelectorEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -455,8 +463,12 @@ class ListCheckpointsRequest(_message.Message):
         value: str
         def __init__(self, key: _Optional[str] = ..., value: _Optional[str] = ...) -> None: ...
     LABEL_SELECTOR_FIELD_NUMBER: _ClassVar[int]
+    PARENT_CHECKPOINT_ID_FIELD_NUMBER: _ClassVar[int]
+    ANCESTOR_CHECKPOINT_ID_FIELD_NUMBER: _ClassVar[int]
     label_selector: _containers.ScalarMap[str, str]
-    def __init__(self, label_selector: _Optional[_Mapping[str, str]] = ...) -> None: ...
+    parent_checkpoint_id: str
+    ancestor_checkpoint_id: str
+    def __init__(self, label_selector: _Optional[_Mapping[str, str]] = ..., parent_checkpoint_id: _Optional[str] = ..., ancestor_checkpoint_id: _Optional[str] = ...) -> None: ...
 
 class ListCheckpointsResponse(_message.Message):
     __slots__ = ("checkpoints",)
@@ -465,18 +477,22 @@ class ListCheckpointsResponse(_message.Message):
     def __init__(self, checkpoints: _Optional[_Iterable[_Union[CheckpointInfo, _Mapping]]] = ...) -> None: ...
 
 class RemoveCheckpointRequest(_message.Message):
-    __slots__ = ("checkpoint_id", "force")
+    __slots__ = ("checkpoint_id", "force", "recursive")
     CHECKPOINT_ID_FIELD_NUMBER: _ClassVar[int]
     FORCE_FIELD_NUMBER: _ClassVar[int]
+    RECURSIVE_FIELD_NUMBER: _ClassVar[int]
     checkpoint_id: str
     force: bool
-    def __init__(self, checkpoint_id: _Optional[str] = ..., force: _Optional[bool] = ...) -> None: ...
+    recursive: bool
+    def __init__(self, checkpoint_id: _Optional[str] = ..., force: _Optional[bool] = ..., recursive: _Optional[bool] = ...) -> None: ...
 
 class RemoveCheckpointResponse(_message.Message):
-    __slots__ = ("checkpoint_id",)
+    __slots__ = ("checkpoint_id", "removed_checkpoint_ids")
     CHECKPOINT_ID_FIELD_NUMBER: _ClassVar[int]
+    REMOVED_CHECKPOINT_IDS_FIELD_NUMBER: _ClassVar[int]
     checkpoint_id: str
-    def __init__(self, checkpoint_id: _Optional[str] = ...) -> None: ...
+    removed_checkpoint_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, checkpoint_id: _Optional[str] = ..., removed_checkpoint_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ForkSandboxRequest(_message.Message):
     __slots__ = ("checkpoint_id", "name", "labels", "prewarm_hot_pages", "network", "workspace")

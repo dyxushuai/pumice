@@ -28,7 +28,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Request, Response, Status, Streaming};
 
 use crate::archive::{ExtractLimits, validate_guest_path};
-use crate::baseline::CheckpointError;
+use crate::baseline::{CheckpointError, RemoveOptions};
 use crate::console_client::COPY_CHUNK_SIZE;
 use crate::sandbox::{
     CreateSandboxParams, ForkSandboxParams, RunCommandParams, SandboxError, SandboxManager,
@@ -361,7 +361,11 @@ impl SandboxService for SandboxServiceImpl {
         let checkpoints = self
             .manager
             .checkpoints()
-            .list(&req.label_selector)
+            .list_filtered(
+                &req.label_selector,
+                &req.parent_checkpoint_id,
+                &req.ancestor_checkpoint_id,
+            )
             .into_iter()
             .map(|c| c.to_proto())
             .collect();
@@ -376,16 +380,23 @@ impl SandboxService for SandboxServiceImpl {
         if req.checkpoint_id.is_empty() {
             return Err(Status::invalid_argument("checkpoint_id must not be empty"));
         }
-        self.manager
+        let removed_checkpoint_ids = self
+            .manager
             .checkpoints()
-            .remove(&req.checkpoint_id, req.force)
+            .remove_with_options(
+                &req.checkpoint_id,
+                RemoveOptions {
+                    force: req.force,
+                    recursive: req.recursive,
+                },
+            )
             .map_err(|e| map_sandbox_error(SandboxError::Checkpoint(e)))?;
-        self.manager
-            .spare_pool()
-            .evict_checkpoint(&req.checkpoint_id)
-            .await;
+        for removed_id in &removed_checkpoint_ids {
+            self.manager.spare_pool().evict_checkpoint(removed_id).await;
+        }
         Ok(Response::new(RemoveCheckpointResponse {
             checkpoint_id: req.checkpoint_id,
+            removed_checkpoint_ids,
         }))
     }
 
@@ -568,6 +579,19 @@ fn map_sandbox_error(err: SandboxError) -> Status {
             }
             CheckpointError::InUse { id, ref_count } => Status::failed_precondition(format!(
                 "checkpoint '{id}' is still referenced by {ref_count} live sandbox(es)"
+            )),
+            CheckpointError::HasChildren { id, child_count } => {
+                Status::failed_precondition(format!(
+                    "checkpoint '{id}' has {child_count} child checkpoint(s) \
+                     (remove children first or pass recursive=true)"
+                ))
+            }
+            CheckpointError::SubtreeInUse {
+                id,
+                descendant_ref_count,
+            } => Status::failed_precondition(format!(
+                "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) \
+                 referencing descendant checkpoint(s)"
             )),
             CheckpointError::ActiveBaseline(id) => Status::failed_precondition(format!(
                 "checkpoint '{id}' is the active warm baseline C0 (pass force=true to remove)"

@@ -911,6 +911,7 @@ impl KvmVm {
         mem_file_path: &Path,
         snapshot_type: SnapshotType,
         sync_snapshot_files: bool,
+        preserve_dirty_bitmap: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::*;
 
@@ -957,18 +958,29 @@ impl KvmVm {
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
         if snapshot_type == SnapshotType::Full && initial_file_len == 0 {
-            self.snapshot_memory_to_file_sparse(&mut file, sync_snapshot_files)
+            self.snapshot_memory_to_file_sparse(
+                &mut file,
+                sync_snapshot_files,
+                preserve_dirty_bitmap,
+            )
         } else {
-            self.snapshot_memory_to_file(&mut file, snapshot_type, sync_snapshot_files)
+            self.snapshot_memory_to_file_with_options(
+                &mut file,
+                snapshot_type,
+                sync_snapshot_files,
+                preserve_dirty_bitmap,
+            )
         }
     }
 
     /// Writes a brand-new `Full` snapshot sparsely (seeking over zero pages), clearing dirty
-    /// tracking if enabled.
+    /// tracking if enabled (or retaining the bitmap in guest memory when `preserve_dirty_bitmap`
+    /// is set for rollback-eligible VMs).
     fn snapshot_memory_to_file_sparse<F: MemoryFile>(
         &self,
         file: &mut F,
         sync_snapshot_files: bool,
+        preserve_dirty_bitmap: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
@@ -992,17 +1004,31 @@ impl KvmVm {
                 .map_err(|err| MemoryBackingFile("sync_all", err))
                 .inspect_err(put_back)?;
         }
+        if preserve_dirty_bitmap {
+            guest_memory.store_dirty_bitmap(&dirty_bitmap);
+        }
         Ok(())
     }
 
     /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty pages it
     /// covers, then flushes it and, if asked, syncs it. If any of that fails, the pages taken are
     /// marked dirty again.
+    #[cfg(test)]
     fn snapshot_memory_to_file<F: MemoryFile>(
         &self,
         file: &mut F,
         snapshot_type: SnapshotType,
         sync_snapshot_files: bool,
+    ) -> Result<(), CreateSnapshotError> {
+        self.snapshot_memory_to_file_with_options(file, snapshot_type, sync_snapshot_files, false)
+    }
+
+    fn snapshot_memory_to_file_with_options<F: MemoryFile>(
+        &self,
+        file: &mut F,
+        snapshot_type: SnapshotType,
+        sync_snapshot_files: bool,
+        preserve_dirty_bitmap: bool,
     ) -> Result<(), CreateSnapshotError> {
         use self::CreateSnapshotError::{Memory, MemoryBackingFile};
 
@@ -1027,6 +1053,9 @@ impl KvmVm {
             file.sync_all()
                 .map_err(|err| MemoryBackingFile("sync_all", err))
                 .inspect_err(put_back)?;
+        }
+        if preserve_dirty_bitmap {
+            guest_memory.store_dirty_bitmap(&dirty_bitmap);
         }
         Ok(())
     }

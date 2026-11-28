@@ -1,6 +1,7 @@
 //! Human-readable and `--json` / NDJSON output formatting for Pumice CLI.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
 use anyhow::Result;
@@ -176,11 +177,15 @@ pub struct CheckpointView {
     pub id: String,
     pub name: String,
     pub source_sandbox_id: String,
+    pub parent_checkpoint_id: String,
+    pub depth: u32,
+    pub child_count: u32,
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
     pub memory_file_bytes: u64,
     pub created_at_unix_ms: u64,
     pub ref_count: u32,
+    pub descendant_ref_count: u32,
     pub labels: BTreeMap<String, String>,
     pub asset_version: String,
 }
@@ -191,11 +196,15 @@ impl From<&CheckpointInfo> for CheckpointView {
             id: info.id.clone(),
             name: info.name.clone(),
             source_sandbox_id: info.source_sandbox_id.clone(),
+            parent_checkpoint_id: info.parent_checkpoint_id.clone(),
+            depth: info.depth,
+            child_count: info.child_count,
             vcpu_count: info.vcpu_count,
             mem_size_mib: info.mem_size_mib,
             memory_file_bytes: info.memory_file_bytes,
             created_at_unix_ms: info.created_at_unix_ms,
             ref_count: info.ref_count,
+            descendant_ref_count: info.descendant_ref_count,
             labels: info
                 .labels
                 .iter()
@@ -533,18 +542,23 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
     }
 }
 
-/// Format a human-readable table of checkpoints.
+/// Format a human-readable table of checkpoints including tree lineage columns.
 pub fn print_checkpoint_table(checkpoints: &[CheckpointInfo]) {
     if checkpoints.is_empty() {
         println!("No checkpoints.");
         return;
     }
     println!(
-        "{:<18} {:<16} {:<18} {:<8} {:<6} {:<12}",
-        "ID", "NAME", "SOURCE_SANDBOX", "MEM_MIB", "REFS", "ASSET_VER"
+        "{:<18} {:<16} {:<18} {:<18} {:<8} {:<8} {:<10} {:<12}",
+        "ID", "NAME", "PARENT", "SOURCE_SANDBOX", "MEM_MIB", "CHILDREN", "REFS", "ASSET_VER"
     );
     for cp in checkpoints {
         let name = if cp.name.is_empty() { "-" } else { &cp.name };
+        let parent = if cp.parent_checkpoint_id.is_empty() {
+            "-"
+        } else {
+            &cp.parent_checkpoint_id
+        };
         let src = if cp.source_sandbox_id.is_empty() {
             "-"
         } else {
@@ -555,9 +569,165 @@ pub fn print_checkpoint_table(checkpoints: &[CheckpointInfo]) {
         } else {
             &cp.asset_version
         };
+        let refs = if cp.descendant_ref_count > 0 {
+            format!("{} (+{})", cp.ref_count, cp.descendant_ref_count)
+        } else {
+            cp.ref_count.to_string()
+        };
         println!(
-            "{:<18} {:<16} {:<18} {:<8} {:<6} {:<12}",
-            cp.id, name, src, cp.mem_size_mib, cp.ref_count, ver
+            "{:<18} {:<16} {:<18} {:<18} {:<8} {:<8} {:<10} {:<12}",
+            cp.id, name, parent, src, cp.mem_size_mib, cp.child_count, refs, ver
         );
+    }
+}
+
+/// Format checkpoints as an indented Unicode tree (`C0 -> C1 -> C2`).
+#[must_use]
+pub fn format_checkpoint_tree(checkpoints: &[CheckpointInfo]) -> String {
+    if checkpoints.is_empty() {
+        return "No checkpoints.\n".to_string();
+    }
+
+    let by_id: HashMap<&str, &CheckpointInfo> =
+        checkpoints.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut children: HashMap<&str, Vec<&CheckpointInfo>> = HashMap::new();
+    let mut roots: Vec<&CheckpointInfo> = Vec::new();
+
+    for cp in checkpoints {
+        if !cp.parent_checkpoint_id.is_empty()
+            && by_id.contains_key(cp.parent_checkpoint_id.as_str())
+        {
+            children
+                .entry(cp.parent_checkpoint_id.as_str())
+                .or_default()
+                .push(cp);
+        } else {
+            roots.push(cp);
+        }
+    }
+
+    let sort_nodes = |nodes: &mut Vec<&CheckpointInfo>| {
+        nodes.sort_by(|a, b| {
+            a.created_at_unix_ms
+                .cmp(&b.created_at_unix_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    };
+    sort_nodes(&mut roots);
+    for kids in children.values_mut() {
+        sort_nodes(kids);
+    }
+
+    fn format_node_summary(cp: &CheckpointInfo, show_parent: bool) -> String {
+        let mut meta = Vec::new();
+        if show_parent && !cp.parent_checkpoint_id.is_empty() {
+            meta.push(format!("parent={}", cp.parent_checkpoint_id));
+        }
+        meta.push(format!("depth={}", cp.depth));
+        meta.push(format!("refs={}", cp.ref_count));
+        if cp.descendant_ref_count > 0 {
+            meta.push(format!("desc_refs={}", cp.descendant_ref_count));
+        }
+        if cp.child_count > 0 {
+            meta.push(format!("children={}", cp.child_count));
+        }
+        meta.push(format!("{} MiB", cp.mem_size_mib));
+        if cp.name.is_empty() || cp.name == cp.id {
+            format!("{} [{}]", cp.id, meta.join(", "))
+        } else {
+            format!("{} ({}) [{}]", cp.id, cp.name, meta.join(", "))
+        }
+    }
+
+    fn render_children<'a>(
+        parent_id: &'a str,
+        prefix: &str,
+        children: &HashMap<&'a str, Vec<&'a CheckpointInfo>>,
+        visited: &mut HashSet<&'a str>,
+        out: &mut String,
+    ) {
+        let Some(kids) = children.get(parent_id) else {
+            return;
+        };
+        for (idx, kid) in kids.iter().enumerate() {
+            if !visited.insert(kid.id.as_str()) {
+                continue;
+            }
+            let is_last = idx + 1 == kids.len();
+            let branch = if is_last { "└── " } else { "├── " };
+            let _ = writeln!(out, "{prefix}{branch}{}", format_node_summary(kid, false));
+            let next_prefix = if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}│   ")
+            };
+            render_children(kid.id.as_str(), &next_prefix, children, visited, out);
+        }
+    }
+
+    let mut out = String::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    for root in roots {
+        if !visited.insert(root.id.as_str()) {
+            continue;
+        }
+        let _ = writeln!(out, "{}", format_node_summary(root, true));
+        render_children(root.id.as_str(), "", &children, &mut visited, &mut out);
+    }
+    out
+}
+
+/// Print checkpoints as an indented Unicode tree (`C0 -> C1 -> C2`).
+pub fn print_checkpoint_tree(checkpoints: &[CheckpointInfo]) {
+    print!("{}", format_checkpoint_tree(checkpoints));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_cp(
+        id: &str,
+        parent: &str,
+        depth: u32,
+        child_count: u32,
+        refs: (u32, u32),
+        ts: u64,
+    ) -> CheckpointInfo {
+        let name = id.strip_prefix("cp-").unwrap_or(id);
+        CheckpointInfo {
+            id: id.to_string(),
+            name: name.to_string(),
+            source_sandbox_id: "sb-1".to_string(),
+            vcpu_count: 2,
+            mem_size_mib: 256,
+            memory_file_bytes: 256 * 1024 * 1024,
+            created_at_unix_ms: ts,
+            ref_count: refs.0,
+            labels: HashMap::new(),
+            asset_version: "v1".to_string(),
+            parent_checkpoint_id: parent.to_string(),
+            depth,
+            child_count,
+            descendant_ref_count: refs.1,
+        }
+    }
+
+    #[test]
+    fn format_checkpoint_tree_renders_multilevel_hierarchy() {
+        let cps = vec![
+            make_cp("cp-c0", "", 0, 2, (0, 1), 100),
+            make_cp("cp-c1", "cp-c0", 1, 1, (0, 1), 200),
+            make_cp("cp-c1b", "cp-c0", 1, 0, (0, 0), 250),
+            make_cp("cp-c2", "cp-c1", 2, 0, (1, 0), 300),
+        ];
+        let rendered = format_checkpoint_tree(&cps);
+        let expected = "\
+cp-c0 (c0) [depth=0, refs=0, desc_refs=1, children=2, 256 MiB]
+├── cp-c1 (c1) [depth=1, refs=0, desc_refs=1, children=1, 256 MiB]
+│   └── cp-c2 (c2) [depth=2, refs=1, 256 MiB]
+└── cp-c1b (c1b) [depth=1, refs=0, 256 MiB]
+";
+        assert_eq!(rendered, expected);
     }
 }

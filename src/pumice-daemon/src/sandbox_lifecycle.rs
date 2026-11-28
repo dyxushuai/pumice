@@ -131,6 +131,8 @@ impl SandboxManager {
                 id: cp_id,
                 name: "default-c0".to_string(),
                 source_sandbox_id: temp_id,
+                parent_checkpoint_id: String::new(),
+                depth: 0,
                 vcpu_count,
                 mem_size_mib,
                 memory_file_bytes: mem_bytes,
@@ -145,6 +147,8 @@ impl SandboxManager {
                 snapshot_path: snap_path,
                 mem_file_path: mem_path,
                 ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
             };
             self.checkpoints
                 .insert(rec)
@@ -514,7 +518,9 @@ impl SandboxManager {
         }
     }
 
-    /// Capture a warm baseline checkpoint from a `Ready` sandbox.
+    /// Capture a checkpoint from a `Ready` sandbox, linking `parent_checkpoint_id` to the
+    /// sandbox's parent checkpoint so forked sandboxes form a multi-level checkpoint tree
+    /// (`C0 -> C1 -> C2 -> ...`).
     pub async fn create_checkpoint(
         &self,
         sandbox_id: &str,
@@ -524,6 +530,7 @@ impl SandboxManager {
         let started = Instant::now();
         let (
             vmm,
+            parent_checkpoint_id,
             vcpu_count,
             mem_size_mib,
             asset_version,
@@ -549,6 +556,7 @@ impl SandboxManager {
             })?;
             (
                 vmm,
+                entry.parent_checkpoint_id.clone(),
                 entry.vcpu_count,
                 entry.mem_size_mib,
                 entry.asset_version.clone(),
@@ -574,6 +582,9 @@ impl SandboxManager {
         };
 
         if let Err(err) = vmm.pause().await {
+            if let Some(dir) = snap_path.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
             let reason = format!("checkpoint pause failed: {err}");
             self.proxies.unregister(sandbox_id).await;
             self.mark_failed_with_reason(sandbox_id, reason.clone());
@@ -584,6 +595,9 @@ impl SandboxManager {
         let resume_res = vmm.resume().await;
 
         if let Err(resume_err) = resume_res {
+            if let Some(dir) = snap_path.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
             let reason =
                 format!("checkpoint resume failed (VMM left paused/unresponsive): {resume_err}");
             self.proxies.unregister(sandbox_id).await;
@@ -600,13 +614,20 @@ impl SandboxManager {
             entry.phase = SandboxPhase::Ready;
         }
 
-        snap_res.map_err(|e| SandboxError::Internal(e.to_string()))?;
+        if let Err(err) = snap_res {
+            if let Some(dir) = snap_path.parent() {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(SandboxError::Internal(err.to_string()));
+        }
 
         let mem_bytes = fs::metadata(&mem_path).map(|m| m.len()).unwrap_or(0);
         let rec = CheckpointRecord {
             id: cp_id.clone(),
             name: if name.is_empty() { cp_id.clone() } else { name },
             source_sandbox_id: sandbox_id.to_string(),
+            parent_checkpoint_id,
+            depth: 0,
             vcpu_count,
             mem_size_mib,
             memory_file_bytes: mem_bytes,
@@ -618,14 +639,21 @@ impl SandboxManager {
             default_env,
             default_cwd,
             is_default_baseline: false,
-            snapshot_path: snap_path,
+            snapshot_path: snap_path.clone(),
             mem_file_path: mem_path,
             ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
         };
-        let record = self
-            .checkpoints
-            .insert(rec)
-            .map_err(|e| SandboxError::Internal(e.to_string()))?;
+        let record = match self.checkpoints.insert(rec) {
+            Ok(record) => record,
+            Err(err) => {
+                if let Some(dir) = snap_path.parent() {
+                    let _ = fs::remove_dir_all(dir);
+                }
+                return Err(SandboxError::Internal(err.to_string()));
+            }
+        };
         self.spare_pool.prewarm_checkpoint(
             record.id.clone(),
             record.snapshot_path.clone(),

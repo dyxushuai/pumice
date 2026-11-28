@@ -22,7 +22,7 @@ use tokio::task::JoinHandle;
 use tracing::debug;
 
 use crate::config::ensure_private_dir;
-pub use crate::vmm_http::http_request_uds;
+pub use crate::vmm_http::{VmmApiClient, http_request_uds};
 
 /// Relative API socket filename inside each VMM's working directory.
 pub const API_SOCK_NAME: &str = "api.sock";
@@ -104,7 +104,10 @@ impl SerialTailBuffer {
     pub fn snapshot_string(&self) -> String {
         match self.inner.lock() {
             Ok(guard) => {
-                let bytes: Vec<u8> = guard.iter().copied().collect();
+                let (head, tail) = guard.as_slices();
+                let mut bytes = Vec::with_capacity(head.len() + tail.len());
+                bytes.extend_from_slice(head);
+                bytes.extend_from_slice(tail);
                 String::from_utf8_lossy(&bytes).into_owned()
             }
             Err(_) => String::new(),
@@ -118,6 +121,7 @@ pub struct VmmProcess {
     pid: u32,
     workdir: PathBuf,
     api_sock: PathBuf,
+    api_client: VmmApiClient,
     ctrl_sock: PathBuf,
     serial_tail: SerialTailBuffer,
     intentional_stop: Arc<AtomicBool>,
@@ -261,10 +265,12 @@ impl VmmProcess {
             let _ = exit_tx.send(Some(event));
         });
 
+        let api_client = VmmApiClient::new(api_sock.clone());
         let proc = Self {
             pid,
             workdir,
             api_sock,
+            api_client,
             ctrl_sock,
             serial_tail,
             intentional_stop,
@@ -293,7 +299,10 @@ impl VmmProcess {
                     ev.serial_log_tail.trim()
                 );
             }
-            if UnixStream::connect(&self.api_sock).await.is_ok() {
+            if let Ok(stream) = UnixStream::connect(&self.api_sock).await {
+                // Keep the already-connected UDS stream alive in `VmmApiClient` so the very first
+                // API request skips an extra `connect()`/`accept()` round-trip.
+                self.api_client.seed_stream(stream).await;
                 return Ok(());
             }
             if tokio::time::Instant::now() >= deadline {
@@ -409,18 +418,16 @@ impl VmmProcess {
 
     /// Pause all vCPUs (`PATCH /vm {"state":"Paused"}`).
     pub async fn pause(&self) -> Result<()> {
-        self.api_request("PATCH", "/vm", &json!({ "state": "Paused" }))
+        self.api_request_bytes("PATCH", "/vm", br#"{"state":"Paused"}"#)
             .await
-            .context("PATCH /vm Paused failed")?;
-        Ok(())
+            .context("PATCH /vm Paused failed")
     }
 
     /// Resume all vCPUs (`PATCH /vm {"state":"Resumed"}`).
     pub async fn resume(&self) -> Result<()> {
-        self.api_request("PATCH", "/vm", &json!({ "state": "Resumed" }))
+        self.api_request_bytes("PATCH", "/vm", br#"{"state":"Resumed"}"#)
             .await
-            .context("PATCH /vm Resumed failed")?;
-        Ok(())
+            .context("PATCH /vm Resumed failed")
     }
 
     /// Persist a full snapshot (`PUT /snapshot/create`) while paused.
@@ -480,22 +487,38 @@ impl VmmProcess {
     }
 
     /// Roll back this VMM in place to its loaded snapshot baseline (`PUT /vm/rollback`).
+    ///
+    /// Hot path: uses a stack-allocated JSON payload and the persistent HTTP/1.1 keep-alive
+    /// `VmmApiClient` connection with zero per-call heap allocations.
     pub async fn rollback(&self, epoch_id: u64) -> Result<VmmRollbackResponse> {
-        let body = self
-            .api_request("PUT", "/vm/rollback", &json!({ "epoch_id": epoch_id }))
+        let mut payload = [0u8; 48];
+        let mut cursor = std::io::Cursor::new(&mut payload[..]);
+        write!(&mut cursor, "{{\"epoch_id\":{epoch_id}}}")?;
+        let len = usize::try_from(cursor.position()).expect("small stack buffer fits in usize");
+
+        self.api_client
+            .request_with("PUT", "/vm/rollback", &payload[..len], |status, body| {
+                if !(200..300).contains(&status) {
+                    bail!(
+                        "Firecracker PUT /vm/rollback returned HTTP {status}: {}",
+                        String::from_utf8_lossy(body).trim()
+                    );
+                }
+                serde_json::from_slice(body).with_context(|| {
+                    format!(
+                        "invalid JSON response from PUT /vm/rollback: {}",
+                        String::from_utf8_lossy(body)
+                    )
+                })
+            })
             .await
-            .context("PUT /vm/rollback failed")?;
-        serde_json::from_slice(&body).with_context(|| {
-            format!(
-                "invalid JSON response from PUT /vm/rollback: {}",
-                String::from_utf8_lossy(&body)
-            )
-        })
+            .context("PUT /vm/rollback failed")
     }
 
     /// Terminate this VMM process cleanly and reap it.
     pub async fn kill_and_reap(&self) {
         self.intentional_stop.store(true, Ordering::Release);
+        self.api_client.close().await;
         if self.is_alive()
             && let Ok(raw_pid) = i32::try_from(self.pid)
             && raw_pid > 0
@@ -510,6 +533,20 @@ impl VmmProcess {
         let _ = fs::remove_dir_all(&self.workdir);
     }
 
+    async fn api_request_bytes(&self, method: &str, path: &str, payload: &[u8]) -> Result<()> {
+        self.api_client
+            .request_with(method, path, payload, |status, resp_body| {
+                if !(200..300).contains(&status) {
+                    bail!(
+                        "Firecracker {method} {path} returned HTTP {status}: {}",
+                        String::from_utf8_lossy(resp_body).trim()
+                    );
+                }
+                Ok(())
+            })
+            .await
+    }
+
     async fn api_request(
         &self,
         method: &str,
@@ -517,7 +554,7 @@ impl VmmProcess {
         body: &serde_json::Value,
     ) -> Result<Vec<u8>> {
         let payload = serde_json::to_vec(body)?;
-        let (status, resp_body) = http_request_uds(&self.api_sock, method, path, &payload).await?;
+        let (status, resp_body) = self.api_client.request(method, path, &payload).await?;
         if !(200..300).contains(&status) {
             bail!(
                 "Firecracker {method} {path} returned HTTP {status}: {}",

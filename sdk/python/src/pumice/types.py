@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 
@@ -137,6 +138,10 @@ class CheckpointInfo:
     labels: dict[str, str] = field(default_factory=dict)
     asset_version: str = ""
     checkpoint_us: int = 0
+    parent_checkpoint_id: str = ""
+    depth: int = 0
+    child_count: int = 0
+    descendant_ref_count: int = 0
 
     @classmethod
     def from_proto(
@@ -154,7 +159,54 @@ class CheckpointInfo:
             labels=dict(msg.labels),
             asset_version=msg.asset_version,
             checkpoint_us=checkpoint_us,
+            parent_checkpoint_id=msg.parent_checkpoint_id,
+            depth=msg.depth,
+            child_count=msg.child_count,
+            descendant_ref_count=msg.descendant_ref_count,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointNode:
+    """Tree node representing a checkpoint and its ordered direct child checkpoints."""
+
+    checkpoint: CheckpointInfo
+    children: tuple[CheckpointNode, ...] = ()
+
+    @property
+    def id(self) -> str:
+        return self.checkpoint.id
+
+
+def build_checkpoint_tree(checkpoints: Sequence[CheckpointInfo]) -> list[CheckpointNode]:
+    """Assemble a deterministic forest of [`CheckpointNode`]s from a flat checkpoint list."""
+    by_id: dict[str, CheckpointInfo] = {cp.id: cp for cp in checkpoints}
+    children_map: dict[str, list[CheckpointInfo]] = {}
+    roots: list[CheckpointInfo] = []
+
+    for cp in checkpoints:
+        if cp.parent_checkpoint_id and cp.parent_checkpoint_id in by_id:
+            children_map.setdefault(cp.parent_checkpoint_id, []).append(cp)
+        else:
+            roots.append(cp)
+
+    def _sort_key(cp: CheckpointInfo) -> tuple[int, str]:
+        return (cp.created_at_unix_ms, cp.id)
+
+    roots.sort(key=_sort_key)
+    for kids in children_map.values():
+        kids.sort(key=_sort_key)
+
+    visited: set[str] = set()
+
+    def _build(cp: CheckpointInfo) -> CheckpointNode:
+        visited.add(cp.id)
+        built_children = tuple(
+            _build(kid) for kid in children_map.get(cp.id, ()) if kid.id not in visited
+        )
+        return CheckpointNode(checkpoint=cp, children=built_children)
+
+    return [_build(root) for root in roots if root.id not in visited]
 
 
 @dataclass(frozen=True, slots=True)

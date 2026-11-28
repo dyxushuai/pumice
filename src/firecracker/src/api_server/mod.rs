@@ -168,11 +168,21 @@ impl ApiServer {
             _ => None,
         };
 
+        struct PendingApiGuard;
+        impl Drop for PendingApiGuard {
+            fn drop(&mut self) {
+                vmm::devices::virtio::console::clear_api_request_pending();
+            }
+        }
+        vmm::devices::virtio::console::notify_api_request_pending();
+        let _pending_guard = PendingApiGuard;
+
         self.api_request_sender
             .send(vmm_action)
             .expect("Failed to send VMM message");
         self.to_vmm_fd.write(1).expect("Cannot update send VMM fd");
         let vmm_outcome = *(self.vmm_response_receiver.recv().expect("VMM disconnected"));
+        drop(_pending_guard);
         let response = ParsedRequest::convert_to_response(&vmm_outcome);
 
         if vmm_outcome.is_ok()

@@ -16,7 +16,9 @@ pub mod device;
 pub mod ipc;
 pub mod persist;
 
-pub use self::device::{Console, ConsoleError, ConsoleStats};
+pub use self::device::{
+    Console, ConsoleError, ConsoleStats, clear_api_request_pending, notify_api_request_pending,
+};
 
 /// Default VirtIO device ID for the console device.
 pub const CONSOLE_DEV_ID: &str = "console";

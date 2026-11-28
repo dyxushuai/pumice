@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{Ordering, fence};
+use std::sync::atomic::{AtomicUsize, Ordering, fence};
 use std::time::{Duration, Instant};
 
 use event_manager::{EventOps, Events, MutEventSubscriber};
@@ -53,6 +53,28 @@ const MAX_PORT_RX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SPIN_BURST_US: u64 = 2_000;
 /// Stack chunk size used when copying guest TX descriptor bytes out of guest RAM.
 const GUEST_TX_CHUNK_SIZE: usize = 4096;
+
+/// Count of in-flight VMM API requests waiting for the VMM main event loop.
+///
+/// Checked inside [`Console::spin_then_park`] so incoming control-plane calls (such as
+/// `PUT /vm/rollback` arriving right after an exec exits) preempt the adaptive spin window in
+/// sub-microsecond time instead of waiting out `spin_window_us`.
+static API_REQUEST_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Notify the VMM event loop that an API request has been queued on `to_vmm_fd`.
+pub fn notify_api_request_pending() {
+    API_REQUEST_PENDING.fetch_add(1, Ordering::Release);
+}
+
+/// Clear one pending API request notification once the VMM response has been received.
+pub fn clear_api_request_pending() {
+    API_REQUEST_PENDING.fetch_sub(1, Ordering::Release);
+}
+
+#[inline]
+fn has_pending_api_request() -> bool {
+    API_REQUEST_PENDING.load(Ordering::Acquire) != 0
+}
 
 /// Errors returned by `Console` construction and in-place rollback.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -961,7 +983,7 @@ impl Console {
     /// - Re-enables notifications with a `SeqCst` barrier + `avail.idx` re-check before parking on
     ///   `epoll`.
     fn spin_then_park(&mut self) -> Result<(), InvalidAvailIdx> {
-        if self.spin_window_us == 0 || !self.is_activated() {
+        if self.spin_window_us == 0 || !self.is_activated() || has_pending_api_request() {
             return Ok(());
         }
         if !self.ipc.has_client() && !self.ports[0].guest_open && !self.ports[1].guest_open {
@@ -977,7 +999,10 @@ impl Console {
         self.suppress_guest_notifications();
 
         let mut ipc_tick: u32 = 0;
-        while last_activity.elapsed() < spin_window && burst_start.elapsed() < max_burst {
+        while !has_pending_api_request()
+            && last_activity.elapsed() < spin_window
+            && burst_start.elapsed() < max_burst
+        {
             let q_work = self.process_data_queues_hot()?;
             // Poll guest virtqueues tightly (pure memory reads) and check `ctrl.sock` every 8
             // iterations or immediately on queue progress so guest replies flush in <1 us without
@@ -998,6 +1023,12 @@ impl Console {
         // Park transition: clear suppression, SeqCst fence, re-check avail.idx.
         for _ in 0..4 {
             let pending = self.enable_guest_notifications_and_recheck()?;
+            if has_pending_api_request() {
+                if pending {
+                    let _ = self.queue_events[PORT0_TXQ].write(1);
+                }
+                return Ok(());
+            }
             let ipc_work = self.poll_ipc();
             if !pending && !ipc_work {
                 return Ok(());

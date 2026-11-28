@@ -1,12 +1,13 @@
-//! Checkpoint storage, refcount tracking, and cached warm baseline (`C0`) registry.
+//! Checkpoint storage, multi-level DAG/tree lineage (`C0 -> C1 -> C2 -> ...`),
+//! ancestor/descendant refcount tracking, and cached warm baseline (`C0`) registry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pumice_proto::v1::CheckpointInfo;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
@@ -21,12 +22,28 @@ pub struct BaselineKey {
     pub mem_size_mib: u32,
 }
 
+/// Options controlling [`CheckpointStore::remove_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemoveOptions {
+    /// Allow removing an active cached default baseline (`C0`) when it has zero live sandboxes.
+    pub force: bool,
+    /// Atomically remove the target checkpoint and all descendant checkpoints in its subtree,
+    /// provided zero checkpoints in the subtree are referenced by live sandboxes.
+    pub recursive: bool,
+}
+
 /// On-disk metadata persisted inside `<checkpoints_dir>/<checkpoint_id>/meta.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckpointRecord {
     pub id: String,
     pub name: String,
     pub source_sandbox_id: String,
+    /// Parent checkpoint ID in the checkpoint tree (`""` for root checkpoints such as `C0`).
+    #[serde(default)]
+    pub parent_checkpoint_id: String,
+    /// Tree depth (`0` for root checkpoints, `parent.depth + 1` for derived checkpoints).
+    #[serde(default)]
+    pub depth: u32,
     pub vcpu_count: u32,
     pub mem_size_mib: u32,
     pub memory_file_bytes: u64,
@@ -43,8 +60,15 @@ pub struct CheckpointRecord {
     pub is_default_baseline: bool,
     pub snapshot_path: PathBuf,
     pub mem_file_path: PathBuf,
+    /// Direct live sandboxes currently forked from this checkpoint.
     #[serde(skip)]
     pub ref_count: u32,
+    /// Direct child checkpoints whose `parent_checkpoint_id == self.id`.
+    #[serde(skip)]
+    pub child_count: u32,
+    /// Total live sandboxes referencing any strict descendant checkpoint in this subtree.
+    #[serde(skip)]
+    pub descendant_ref_count: u32,
 }
 
 impl CheckpointRecord {
@@ -62,6 +86,10 @@ impl CheckpointRecord {
             ref_count: self.ref_count,
             labels: self.labels.clone(),
             asset_version: self.asset_version.clone(),
+            parent_checkpoint_id: self.parent_checkpoint_id.clone(),
+            depth: self.depth,
+            child_count: self.child_count,
+            descendant_ref_count: self.descendant_ref_count,
         }
     }
 
@@ -79,6 +107,17 @@ pub enum CheckpointError {
     NotFound(String),
     #[error("checkpoint '{id}' is still referenced by {ref_count} live sandbox(es)")]
     InUse { id: String, ref_count: u32 },
+    #[error(
+        "checkpoint '{id}' has {child_count} child checkpoint(s) (remove children first or pass recursive=true)"
+    )]
+    HasChildren { id: String, child_count: u32 },
+    #[error(
+        "checkpoint '{id}' has {descendant_ref_count} live sandbox(es) referencing descendant checkpoint(s)"
+    )]
+    SubtreeInUse {
+        id: String,
+        descendant_ref_count: u32,
+    },
     #[error("checkpoint '{0}' is the active warm baseline C0 (pass force=true to remove)")]
     ActiveBaseline(String),
     #[error("internal checkpoint store error: {0}")]
@@ -91,7 +130,157 @@ struct StoreInner {
     active_baselines: HashMap<BaselineKey, String>,
 }
 
-/// Thread-safe checkpoint registry with disk persistence and sandbox refcount enforcement.
+impl StoreInner {
+    /// Recompute `child_count` and authoritative `depth` across all loaded records, defending
+    /// against orphaned parents or corrupted on-disk parent cycles.
+    fn rebuild_tree_metadata(&mut self) {
+        for rec in self.records.values_mut() {
+            rec.ref_count = 0;
+            rec.child_count = 0;
+            rec.descendant_ref_count = 0;
+        }
+
+        let parent_links: Vec<(String, String)> = self
+            .records
+            .values()
+            .filter(|r| !r.parent_checkpoint_id.is_empty())
+            .map(|r| (r.id.clone(), r.parent_checkpoint_id.clone()))
+            .collect();
+
+        for (child_id, parent_id) in &parent_links {
+            if child_id == parent_id {
+                warn!(
+                    checkpoint_id = %child_id,
+                    "clearing self-referential parent_checkpoint_id loaded from disk"
+                );
+                if let Some(rec) = self.records.get_mut(child_id) {
+                    rec.parent_checkpoint_id.clear();
+                }
+                continue;
+            }
+            if let Some(parent) = self.records.get_mut(parent_id) {
+                parent.child_count = parent.child_count.saturating_add(1);
+            } else {
+                warn!(
+                    checkpoint_id = %child_id,
+                    parent_checkpoint_id = %parent_id,
+                    "checkpoint references missing parent on disk; treating as root depth 0"
+                );
+            }
+        }
+
+        let ids: Vec<String> = self.records.keys().cloned().collect();
+        for id in ids {
+            let mut depth: u32 = 0;
+            let mut visited = HashSet::new();
+            visited.insert(id.clone());
+            let mut cursor = self
+                .records
+                .get(&id)
+                .map(|r| r.parent_checkpoint_id.clone())
+                .unwrap_or_default();
+
+            while !cursor.is_empty() {
+                if !visited.insert(cursor.clone()) {
+                    warn!(
+                        checkpoint_id = %id,
+                        cycle_at = %cursor,
+                        "detected parent cycle in persisted checkpoints; stopping depth traversal"
+                    );
+                    break;
+                }
+                if let Some(parent) = self.records.get(&cursor) {
+                    depth = depth.saturating_add(1);
+                    cursor = parent.parent_checkpoint_id.clone();
+                } else {
+                    break;
+                }
+            }
+
+            if let Some(rec) = self.records.get_mut(&id) {
+                rec.depth = depth;
+            }
+        }
+    }
+
+    /// Collect all checkpoint IDs in the subtree rooted at `root_id` in post-order
+    /// (deepest descendants first, `root_id` last). Returns an empty `Vec` if `root_id` does not
+    /// exist in the store.
+    fn collect_subtree_postorder(&self, root_id: &str) -> Vec<String> {
+        if !self.records.contains_key(root_id) {
+            return Vec::new();
+        }
+
+        let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+        for rec in self.records.values() {
+            if !rec.parent_checkpoint_id.is_empty() {
+                children_by_parent
+                    .entry(rec.parent_checkpoint_id.as_str())
+                    .or_default()
+                    .push(rec.id.as_str());
+            }
+        }
+        for kids in children_by_parent.values_mut() {
+            kids.sort_unstable();
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut order: Vec<String> = Vec::new();
+        // Iterative DFS emitting nodes in post-order (children before parent).
+        let mut stack: Vec<(String, bool)> = vec![(root_id.to_string(), false)];
+        while let Some((node, expanded)) = stack.pop() {
+            if expanded {
+                order.push(node);
+                continue;
+            }
+            if !visited.insert(node.clone()) {
+                continue;
+            }
+            stack.push((node.clone(), true));
+            if let Some(kids) = children_by_parent.get(node.as_str()) {
+                for &kid in kids.iter().rev() {
+                    if !visited.contains(kid) {
+                        stack.push((kid.to_string(), false));
+                    }
+                }
+            }
+        }
+        order
+    }
+
+    /// Collect the set of checkpoint IDs in the subtree rooted at (and including) `root_id`.
+    fn collect_subtree_set(&self, root_id: &str) -> HashSet<String> {
+        if !self.records.contains_key(root_id) {
+            return HashSet::new();
+        }
+        let mut children_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+        for rec in self.records.values() {
+            if !rec.parent_checkpoint_id.is_empty() {
+                children_by_parent
+                    .entry(rec.parent_checkpoint_id.as_str())
+                    .or_default()
+                    .push(rec.id.as_str());
+            }
+        }
+        let mut set = HashSet::new();
+        let mut queue = VecDeque::new();
+        set.insert(root_id.to_string());
+        queue.push_back(root_id.to_string());
+        while let Some(cur) = queue.pop_front() {
+            if let Some(kids) = children_by_parent.get(cur.as_str()) {
+                for &kid in kids {
+                    if set.insert(kid.to_string()) {
+                        queue.push_back(kid.to_string());
+                    }
+                }
+            }
+        }
+        set
+    }
+}
+
+/// Thread-safe checkpoint registry with disk persistence, DAG/tree lineage, and ancestor/descendant
+/// sandbox refcount enforcement.
 #[derive(Debug)]
 pub struct CheckpointStore {
     root_dir: PathBuf,
@@ -116,9 +305,8 @@ impl CheckpointStore {
                     continue;
                 };
                 match serde_json::from_slice::<CheckpointRecord>(&raw) {
-                    Ok(mut rec) => {
+                    Ok(rec) => {
                         if rec.snapshot_path.is_file() && rec.mem_file_path.is_file() {
-                            rec.ref_count = 0;
                             if rec.is_default_baseline && !rec.manifest_digest.is_empty() {
                                 let key = BaselineKey {
                                     manifest_digest: rec.manifest_digest.clone(),
@@ -146,6 +334,8 @@ impl CheckpointStore {
             }
         }
 
+        inner.rebuild_tree_metadata();
+
         Ok(Self {
             root_dir,
             inner: RwLock::new(inner),
@@ -159,20 +349,60 @@ impl CheckpointStore {
         Ok((dir.join("state.snap"), dir.join("mem.bin")))
     }
 
-    /// Persist `record` to disk (`meta.json`) and register it in memory.
-    pub fn insert(&self, record: CheckpointRecord) -> Result<CheckpointRecord> {
+    /// Persist `record` to disk (`meta.json`) and register it in memory, validating any
+    /// `parent_checkpoint_id` link atomically and computing authoritative tree `depth`.
+    pub fn insert(&self, mut record: CheckpointRecord) -> Result<CheckpointRecord> {
         let dir = self.root_dir.join(&record.id);
         ensure_private_dir(&dir)?;
-        let meta_path = dir.join("meta.json");
-        let serialized = serde_json::to_vec_pretty(&record)
-            .context("failed to serialize checkpoint metadata")?;
-        fs::write(&meta_path, serialized)
-            .with_context(|| format!("failed to write {}", meta_path.display()))?;
 
         let mut guard = self
             .inner
             .write()
             .map_err(|_| anyhow::anyhow!("checkpoint store lock poisoned"))?;
+
+        if guard.records.contains_key(&record.id) {
+            bail!("checkpoint '{}' already exists", record.id);
+        }
+        if !record.parent_checkpoint_id.is_empty() {
+            if record.parent_checkpoint_id == record.id {
+                bail!("checkpoint '{}' cannot be its own parent", record.id);
+            }
+            let parent = guard
+                .records
+                .get(&record.parent_checkpoint_id)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "parent checkpoint '{}' not found",
+                        record.parent_checkpoint_id
+                    )
+                })?;
+            record.depth = parent.depth.saturating_add(1);
+        } else {
+            record.depth = 0;
+        }
+        record.ref_count = 0;
+        record.child_count = 0;
+        record.descendant_ref_count = 0;
+
+        let meta_path = dir.join("meta.json");
+        let tmp_meta_path = dir.join("meta.json.tmp");
+        let serialized = serde_json::to_vec_pretty(&record)
+            .context("failed to serialize checkpoint metadata")?;
+        fs::write(&tmp_meta_path, serialized)
+            .with_context(|| format!("failed to write {}", tmp_meta_path.display()))?;
+        fs::rename(&tmp_meta_path, &meta_path).with_context(|| {
+            format!(
+                "failed to persist {} -> {}",
+                tmp_meta_path.display(),
+                meta_path.display()
+            )
+        })?;
+
+        if !record.parent_checkpoint_id.is_empty()
+            && let Some(parent) = guard.records.get_mut(&record.parent_checkpoint_id)
+        {
+            parent.child_count = parent.child_count.saturating_add(1);
+        }
         if record.is_default_baseline && !record.manifest_digest.is_empty() {
             let key = BaselineKey {
                 manifest_digest: record.manifest_digest.clone(),
@@ -205,83 +435,228 @@ impl CheckpointStore {
     /// List checkpoints optionally filtered by `label_selector`.
     #[must_use]
     pub fn list(&self, label_selector: &HashMap<String, String>) -> Vec<CheckpointRecord> {
+        self.list_filtered(label_selector, "", "")
+    }
+
+    /// List checkpoints filtered by `label_selector`, optional direct `parent_checkpoint_id`,
+    /// and optional `ancestor_checkpoint_id` (entire subtree rooted at and including that ID).
+    ///
+    /// Results are sorted deterministically by `(depth, created_at_unix_ms, id)` so parents
+    /// always precede their descendants.
+    #[must_use]
+    pub fn list_filtered(
+        &self,
+        label_selector: &HashMap<String, String>,
+        parent_checkpoint_id: &str,
+        ancestor_checkpoint_id: &str,
+    ) -> Vec<CheckpointRecord> {
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
+        let subtree = (!ancestor_checkpoint_id.is_empty())
+            .then(|| guard.collect_subtree_set(ancestor_checkpoint_id));
+
         let mut items: Vec<CheckpointRecord> = guard
             .records
             .values()
             .filter(|rec| {
-                label_selector
+                let labels_ok = label_selector
                     .iter()
-                    .all(|(k, v)| rec.labels.get(k).is_some_and(|rv| rv == v))
+                    .all(|(k, v)| rec.labels.get(k).is_some_and(|rv| rv == v));
+                let parent_ok = parent_checkpoint_id.is_empty()
+                    || rec.parent_checkpoint_id == parent_checkpoint_id;
+                let ancestor_ok = subtree.as_ref().is_none_or(|s| s.contains(&rec.id));
+                labels_ok && parent_ok && ancestor_ok
             })
             .cloned()
             .collect();
-        items.sort_by_key(|r| r.created_at_unix_ms);
+        items.sort_by(|a, b| {
+            a.depth
+                .cmp(&b.depth)
+                .then_with(|| a.created_at_unix_ms.cmp(&b.created_at_unix_ms))
+                .then_with(|| a.id.cmp(&b.id))
+        });
         items
     }
 
-    /// Atomically increment the live sandbox reference count for `checkpoint_id` and return a
-    /// snapshot of its metadata.
+    /// Atomically increment the live sandbox reference count for `checkpoint_id` (and
+    /// `descendant_ref_count` on every ancestor up to the tree root) and return a snapshot of its
+    /// metadata.
     pub fn acquire_ref(&self, checkpoint_id: &str) -> Result<CheckpointRecord, CheckpointError> {
         let mut guard = self
             .inner
             .write()
             .map_err(|_| CheckpointError::Internal("lock poisoned".to_string()))?;
-        let rec = guard
-            .records
-            .get_mut(checkpoint_id)
-            .ok_or_else(|| CheckpointError::NotFound(checkpoint_id.to_string()))?;
-        rec.ref_count = rec.ref_count.saturating_add(1);
-        Ok(rec.clone())
+        let (snapshot, mut ancestor_id) = {
+            let rec = guard
+                .records
+                .get_mut(checkpoint_id)
+                .ok_or_else(|| CheckpointError::NotFound(checkpoint_id.to_string()))?;
+            rec.ref_count = rec.ref_count.saturating_add(1);
+            (rec.clone(), rec.parent_checkpoint_id.clone())
+        };
+
+        let mut visited = HashSet::new();
+        visited.insert(checkpoint_id.to_string());
+        while !ancestor_id.is_empty() && visited.insert(ancestor_id.clone()) {
+            let Some(parent) = guard.records.get_mut(&ancestor_id) else {
+                break;
+            };
+            parent.descendant_ref_count = parent.descendant_ref_count.saturating_add(1);
+            ancestor_id = parent.parent_checkpoint_id.clone();
+        }
+
+        Ok(snapshot)
     }
 
-    /// Decrement the live sandbox reference count for `checkpoint_id`.
+    /// Decrement the live sandbox reference count for `checkpoint_id` and propagate the decrement
+    /// to `descendant_ref_count` on every ancestor up to the tree root.
     pub fn release_ref(&self, checkpoint_id: &str) {
-        if let Ok(mut guard) = self.inner.write()
-            && let Some(rec) = guard.records.get_mut(checkpoint_id)
-        {
-            rec.ref_count = rec.ref_count.saturating_sub(1);
+        let Ok(mut guard) = self.inner.write() else {
+            return;
+        };
+        let mut ancestor_id = {
+            let Some(rec) = guard.records.get_mut(checkpoint_id) else {
+                return;
+            };
+            if rec.ref_count == 0 {
+                return;
+            }
+            rec.ref_count -= 1;
+            rec.parent_checkpoint_id.clone()
+        };
+
+        let mut visited = HashSet::new();
+        visited.insert(checkpoint_id.to_string());
+        while !ancestor_id.is_empty() && visited.insert(ancestor_id.clone()) {
+            let Some(parent) = guard.records.get_mut(&ancestor_id) else {
+                break;
+            };
+            parent.descendant_ref_count = parent.descendant_ref_count.saturating_sub(1);
+            ancestor_id = parent.parent_checkpoint_id.clone();
         }
     }
 
-    /// Remove a checkpoint if it has zero live sandbox references (and is not an active `C0`
-    /// baseline unless `force == true`).
+    /// Remove a single leaf checkpoint if it has zero live sandbox references, zero child
+    /// checkpoints, and is not an active `C0` baseline unless `force == true`.
     pub fn remove(&self, checkpoint_id: &str, force: bool) -> Result<(), CheckpointError> {
-        let removed = {
+        let _ = self.remove_with_options(
+            checkpoint_id,
+            RemoveOptions {
+                force,
+                recursive: false,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Remove `checkpoint_id` (and optionally its entire descendant subtree when
+    /// `opts.recursive == true`), returning all removed checkpoint IDs in post-order
+    /// (descendants first, target last).
+    ///
+    /// Safety invariants enforced atomically under the store write lock:
+    /// - Removal ALWAYS fails if the target or any node in a recursive subtree has live sandboxes
+    ///   (`ref_count > 0`), even when `opts.force == true`.
+    /// - Non-recursive removal ALWAYS fails if `child_count > 0`, even when `opts.force == true`.
+    /// - Removing an active default baseline `C0` (directly or inside a recursive subtree)
+    ///   requires `opts.force == true`.
+    pub fn remove_with_options(
+        &self,
+        checkpoint_id: &str,
+        opts: RemoveOptions,
+    ) -> Result<Vec<String>, CheckpointError> {
+        let removed_records: Vec<CheckpointRecord> = {
             let mut guard = self
                 .inner
                 .write()
                 .map_err(|_| CheckpointError::Internal("lock poisoned".to_string()))?;
-            let rec = guard
+            let target = guard
                 .records
                 .get(checkpoint_id)
                 .ok_or_else(|| CheckpointError::NotFound(checkpoint_id.to_string()))?;
 
-            if rec.ref_count > 0 {
+            if target.ref_count > 0 {
                 return Err(CheckpointError::InUse {
                     id: checkpoint_id.to_string(),
-                    ref_count: rec.ref_count,
+                    ref_count: target.ref_count,
                 });
             }
 
-            let is_active_baseline = guard.active_baselines.values().any(|v| v == checkpoint_id);
-            if is_active_baseline && !force {
-                return Err(CheckpointError::ActiveBaseline(checkpoint_id.to_string()));
+            let target_parent_id = target.parent_checkpoint_id.clone();
+
+            let ids_to_remove: Vec<String> = if opts.recursive {
+                let postorder = guard.collect_subtree_postorder(checkpoint_id);
+                let mut descendant_busy: u32 = 0;
+                for id in &postorder {
+                    if let Some(rec) = guard.records.get(id)
+                        && id != checkpoint_id
+                    {
+                        descendant_busy = descendant_busy.saturating_add(rec.ref_count);
+                    }
+                }
+                if descendant_busy > 0 {
+                    return Err(CheckpointError::SubtreeInUse {
+                        id: checkpoint_id.to_string(),
+                        descendant_ref_count: descendant_busy,
+                    });
+                }
+                if !opts.force {
+                    for id in &postorder {
+                        if guard.active_baselines.values().any(|v| v == id) {
+                            return Err(CheckpointError::ActiveBaseline(id.clone()));
+                        }
+                    }
+                }
+                postorder
+            } else {
+                if target.child_count > 0 {
+                    return Err(CheckpointError::HasChildren {
+                        id: checkpoint_id.to_string(),
+                        child_count: target.child_count,
+                    });
+                }
+                if target.descendant_ref_count > 0 {
+                    return Err(CheckpointError::SubtreeInUse {
+                        id: checkpoint_id.to_string(),
+                        descendant_ref_count: target.descendant_ref_count,
+                    });
+                }
+                let is_active_baseline =
+                    guard.active_baselines.values().any(|v| v == checkpoint_id);
+                if is_active_baseline && !opts.force {
+                    return Err(CheckpointError::ActiveBaseline(checkpoint_id.to_string()));
+                }
+                vec![checkpoint_id.to_string()]
+            };
+
+            if !target_parent_id.is_empty()
+                && let Some(parent) = guard.records.get_mut(&target_parent_id)
+            {
+                parent.child_count = parent.child_count.saturating_sub(1);
             }
 
-            guard.active_baselines.retain(|_, v| v != checkpoint_id);
+            let remove_set: HashSet<&str> = ids_to_remove.iter().map(String::as_str).collect();
             guard
-                .records
-                .remove(checkpoint_id)
-                .ok_or_else(|| CheckpointError::NotFound(checkpoint_id.to_string()))?
+                .active_baselines
+                .retain(|_, v| !remove_set.contains(v.as_str()));
+
+            let mut removed = Vec::with_capacity(ids_to_remove.len());
+            for id in ids_to_remove {
+                if let Some(rec) = guard.records.remove(&id) {
+                    removed.push(rec);
+                }
+            }
+            removed
         };
 
-        if let Some(dir) = removed.dir() {
-            let _ = fs::remove_dir_all(dir);
+        let mut removed_ids = Vec::with_capacity(removed_records.len());
+        for rec in removed_records {
+            if let Some(dir) = rec.dir() {
+                let _ = fs::remove_dir_all(dir);
+            }
+            removed_ids.push(rec.id);
         }
-        Ok(())
+        Ok(removed_ids)
     }
 }
 
@@ -298,9 +673,10 @@ pub fn now_unix_ms() -> u64 {
 mod tests {
     use super::*;
 
-    fn write_dummy_checkpoint(
+    fn write_dummy_checkpoint_with_parent(
         store: &CheckpointStore,
         id: &str,
+        parent_id: &str,
         is_baseline: bool,
     ) -> CheckpointRecord {
         let (snap, mem) = store.prepare_checkpoint_paths(id).unwrap();
@@ -310,6 +686,8 @@ mod tests {
             id: id.to_string(),
             name: id.to_string(),
             source_sandbox_id: "sb-src".to_string(),
+            parent_checkpoint_id: parent_id.to_string(),
+            depth: 0,
             vcpu_count: 2,
             mem_size_mib: 512,
             memory_file_bytes: 12,
@@ -324,8 +702,18 @@ mod tests {
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
         };
         store.insert(rec).unwrap()
+    }
+
+    fn write_dummy_checkpoint(
+        store: &CheckpointStore,
+        id: &str,
+        is_baseline: bool,
+    ) -> CheckpointRecord {
+        write_dummy_checkpoint_with_parent(store, id, "", is_baseline)
     }
 
     #[test]
@@ -379,5 +767,172 @@ mod tests {
         // Forced removal succeeds when ref_count == 0.
         reopened.remove("cp-c0", true).unwrap();
         assert!(reopened.get_baseline(&key).is_none());
+    }
+
+    #[test]
+    fn tree_lineage_refcounts_gc_guards_and_recursive_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("checkpoints");
+        let store = CheckpointStore::open(dir.clone()).unwrap();
+
+        // Build C0 -> C1 -> C2 and sibling C0 -> C1b.
+        let c0 = write_dummy_checkpoint_with_parent(&store, "cp-c0", "", true);
+        let c1 = write_dummy_checkpoint_with_parent(&store, "cp-c1", "cp-c0", false);
+        let c1b = write_dummy_checkpoint_with_parent(&store, "cp-c1b", "cp-c0", false);
+        let c2 = write_dummy_checkpoint_with_parent(&store, "cp-c2", "cp-c1", false);
+
+        assert_eq!(c0.depth, 0);
+        assert_eq!(c1.depth, 1);
+        assert_eq!(c1b.depth, 1);
+        assert_eq!(c2.depth, 2);
+
+        // Verify child_count propagation.
+        assert_eq!(store.get("cp-c0").unwrap().child_count, 2);
+        assert_eq!(store.get("cp-c1").unwrap().child_count, 1);
+        assert_eq!(store.get("cp-c2").unwrap().child_count, 0);
+
+        // Acquire a live sandbox ref on C2 -> propagates descendant_ref_count up to C1 and C0.
+        let c2_ref = store.acquire_ref("cp-c2").unwrap();
+        assert_eq!(c2_ref.ref_count, 1);
+        assert_eq!(store.get("cp-c1").unwrap().ref_count, 0);
+        assert_eq!(store.get("cp-c1").unwrap().descendant_ref_count, 1);
+        assert_eq!(store.get("cp-c0").unwrap().ref_count, 0);
+        assert_eq!(store.get("cp-c0").unwrap().descendant_ref_count, 1);
+
+        // Non-recursive removal of parent C1 fails with HasChildren even with force=true.
+        assert!(matches!(
+            store.remove("cp-c1", true),
+            Err(CheckpointError::HasChildren { child_count: 1, .. })
+        ));
+
+        // Recursive removal of C1 or C0 MUST fail atomically while C2 has a live sandbox!
+        assert!(matches!(
+            store.remove_with_options(
+                "cp-c1",
+                RemoveOptions {
+                    force: true,
+                    recursive: true,
+                }
+            ),
+            Err(CheckpointError::SubtreeInUse {
+                descendant_ref_count: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.remove_with_options(
+                "cp-c0",
+                RemoveOptions {
+                    force: true,
+                    recursive: true,
+                }
+            ),
+            Err(CheckpointError::SubtreeInUse {
+                descendant_ref_count: 1,
+                ..
+            })
+        ));
+        // Nothing was deleted on failed recursive removal.
+        assert!(store.get("cp-c0").is_some());
+        assert!(store.get("cp-c1").is_some());
+        assert!(store.get("cp-c1b").is_some());
+        assert!(store.get("cp-c2").is_some());
+
+        // Filtering by parent_checkpoint_id and ancestor_checkpoint_id.
+        let direct_c0_children = store.list_filtered(&HashMap::new(), "cp-c0", "");
+        let direct_ids: Vec<&str> = direct_c0_children.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(direct_ids, vec!["cp-c1", "cp-c1b"]);
+
+        let c1_subtree = store.list_filtered(&HashMap::new(), "", "cp-c1");
+        let c1_sub_ids: Vec<&str> = c1_subtree.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(c1_sub_ids, vec!["cp-c1", "cp-c2"]);
+
+        // Release C2 ref (and double-release should be a safe no-op without underflowing).
+        store.release_ref("cp-c2");
+        store.release_ref("cp-c2");
+        assert_eq!(store.get("cp-c2").unwrap().ref_count, 0);
+        assert_eq!(store.get("cp-c1").unwrap().descendant_ref_count, 0);
+        assert_eq!(store.get("cp-c0").unwrap().descendant_ref_count, 0);
+
+        // Reopen from disk preserves parent_checkpoint_id, depth, and child_count.
+        let reopened = CheckpointStore::open(dir).unwrap();
+        assert_eq!(reopened.get("cp-c0").unwrap().child_count, 2);
+        assert_eq!(reopened.get("cp-c1").unwrap().parent_checkpoint_id, "cp-c0");
+        assert_eq!(reopened.get("cp-c1").unwrap().depth, 1);
+        assert_eq!(reopened.get("cp-c2").unwrap().parent_checkpoint_id, "cp-c1");
+        assert_eq!(reopened.get("cp-c2").unwrap().depth, 2);
+
+        // Recursive remove of C1 removes [cp-c2, cp-c1] and decrements C0.child_count to 1.
+        let removed_c1 = reopened
+            .remove_with_options(
+                "cp-c1",
+                RemoveOptions {
+                    force: false,
+                    recursive: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(removed_c1, vec!["cp-c2", "cp-c1"]);
+        assert_eq!(reopened.get("cp-c0").unwrap().child_count, 1);
+
+        // Recursive remove of active baseline C0 without force fails with ActiveBaseline,
+        // leaving C1b intact.
+        assert!(matches!(
+            reopened.remove_with_options(
+                "cp-c0",
+                RemoveOptions {
+                    force: false,
+                    recursive: true,
+                }
+            ),
+            Err(CheckpointError::ActiveBaseline(ref id)) if id == "cp-c0"
+        ));
+        assert!(reopened.get("cp-c1b").is_some());
+
+        // Recursive remove of C0 with force=true removes [cp-c1b, cp-c0].
+        let removed_c0 = reopened
+            .remove_with_options(
+                "cp-c0",
+                RemoveOptions {
+                    force: true,
+                    recursive: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(removed_c0, vec!["cp-c1b", "cp-c0"]);
+        assert!(reopened.list(&HashMap::new()).is_empty());
+    }
+
+    #[test]
+    fn insert_rejects_missing_parent_checkpoint() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::open(tmp.path().join("checkpoints")).unwrap();
+        let (snap, mem) = store.prepare_checkpoint_paths("cp-orphan").unwrap();
+        fs::write(&snap, b"s").unwrap();
+        fs::write(&mem, b"m").unwrap();
+        let rec = CheckpointRecord {
+            id: "cp-orphan".to_string(),
+            name: "orphan".to_string(),
+            source_sandbox_id: "sb-1".to_string(),
+            parent_checkpoint_id: "cp-does-not-exist".to_string(),
+            depth: 1,
+            vcpu_count: 1,
+            mem_size_mib: 256,
+            memory_file_bytes: 1,
+            created_at_unix_ms: now_unix_ms(),
+            labels: HashMap::new(),
+            asset_version: "v1".to_string(),
+            manifest_digest: "d".to_string(),
+            epoch_id: 0,
+            default_env: HashMap::new(),
+            default_cwd: String::new(),
+            is_default_baseline: false,
+            snapshot_path: snap,
+            mem_file_path: mem,
+            ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
+        };
+        let _ = store.insert(rec).unwrap_err();
     }
 }

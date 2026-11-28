@@ -102,3 +102,89 @@ async def test_live_kvm_async_rollout_pool():
 
             results = await pool.map(rollout, range(9), rollback_between=True)
             assert results == [(i, f"a-{i}") for i in range(9)]
+
+
+def test_live_kvm_multilevel_checkpoint_tree_c0_c1_c2():
+    """Verify live KVM C0 -> C1 -> C2 tree checkpoints, rollback invariance, and safe GC."""
+    from pumice import PreconditionError
+
+    with PumiceClient(LIVE_SOCKET) as client:
+        # C0 -> sb1 (mutate step1) -> C1 -> sb2 (mutate step2) -> C2 -> sb3 (mutate step3)
+        with client.fork(LIVE_CHECKPOINT, name="tree-sb1") as sb1:
+            r1 = sb1.run(["/bin/sh", "-c", "echo layer1 > /tmp/layer1.txt && cat /tmp/layer1.txt"])
+            assert r1.ok and r1.stdout.strip() == "layer1"
+            c1 = sb1.checkpoint(name="live-c1")
+            assert c1.parent_checkpoint_id == LIVE_CHECKPOINT
+            assert c1.depth >= 1
+
+            # Mutate sb1 again and verify rolling sb1 back to C0 reverts BOTH layer1 and post-C1!
+            r1b = sb1.run(["/bin/sh", "-c", "echo post-c1 > /tmp/post_c1.txt"])
+            assert r1b.ok
+            sb1.rollback()
+            check_sb1 = sb1.run(
+                ["/bin/sh", "-c", "test ! -e /tmp/layer1.txt && test ! -e /tmp/post_c1.txt && echo c0-clean"]
+            )
+            assert check_sb1.ok and check_sb1.stdout.strip() == "c0-clean"
+
+        with client.fork(c1.id, name="tree-sb2") as sb2:
+            r2 = sb2.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "cat /tmp/layer1.txt && echo layer2 > /tmp/layer2.txt && cat /tmp/layer2.txt",
+                ]
+            )
+            assert r2.ok and r2.stdout.splitlines() == ["layer1", "layer2"]
+            c2 = sb2.checkpoint(name="live-c2")
+            assert c2.parent_checkpoint_id == c1.id
+            assert c2.depth == c1.depth + 1
+
+            # Verify parent C1 cannot be removed while C2 + sb2 depend on it.
+            with pytest.raises(PreconditionError):
+                client.remove_checkpoint(c1.id)
+            with pytest.raises(PreconditionError):
+                client.remove_checkpoint(c1.id, recursive=True)
+
+            # Verify rolling sb2 back to C1 keeps layer1 and removes layer2!
+            sb2.rollback()
+            check_sb2 = sb2.run(
+                ["/bin/sh", "-c", "cat /tmp/layer1.txt && test ! -e /tmp/layer2.txt && echo c1-clean"]
+            )
+            assert check_sb2.ok and check_sb2.stdout.splitlines() == ["layer1", "c1-clean"]
+
+        with client.fork(c2.id, name="tree-sb3") as sb3:
+            r3 = sb3.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "cat /tmp/layer1.txt && cat /tmp/layer2.txt && echo layer3 > /tmp/layer3.txt",
+                ]
+            )
+            assert r3.ok and r3.stdout.splitlines() == ["layer1", "layer2"]
+
+            # Inspect tree structure and descendant_ref_count while sb3 is live on C2.
+            subtree = client.checkpoint_tree(ancestor_checkpoint_id=c1.id)
+            assert len(subtree) == 1
+            assert subtree[0].id == c1.id
+            assert subtree[0].checkpoint.child_count == 1
+            assert subtree[0].checkpoint.descendant_ref_count == 1
+            assert len(subtree[0].children) == 1
+            assert subtree[0].children[0].id == c2.id
+            assert subtree[0].children[0].checkpoint.ref_count == 1
+
+            # Rolling sb3 back to C2 preserves layer1 + layer2 and discards layer3!
+            sb3.rollback()
+            check_sb3 = sb3.run(
+                [
+                    "/bin/sh",
+                    "-c",
+                    "cat /tmp/layer1.txt && cat /tmp/layer2.txt && test ! -e /tmp/layer3.txt && echo c2-clean",
+                ]
+            )
+            assert check_sb3.ok and check_sb3.stdout.splitlines() == ["layer1", "layer2", "c2-clean"]
+
+        # After all sandboxes exit, non-recursive rm on C1 fails, recursive rm cleans [C2, C1].
+        with pytest.raises(PreconditionError):
+            client.remove_checkpoint(c1.id)
+        removed = client.remove_checkpoint(c1.id, recursive=True)
+        assert removed == [c2.id, c1.id]

@@ -25,12 +25,14 @@ from pumice.paths import resolve_image_assets_dir, resolve_socket_path, socket_t
 from pumice.types import (
     Capabilities,
     CheckpointInfo,
+    CheckpointNode,
     CopyResult,
     RollbackResult,
     RunEvent,
     RunResult,
     SandboxInfo,
     SandboxState,
+    build_checkpoint_tree,
 )
 
 T = TypeVar("T")
@@ -552,11 +554,15 @@ class AsyncPumiceClient:
         self,
         *,
         labels: Mapping[str, str] | None = None,
+        parent_checkpoint_id: str = "",
+        ancestor_checkpoint_id: str = "",
     ) -> list[CheckpointInfo]:
         try:
             resp = await self._stub.ListCheckpoints(
                 pb.ListCheckpointsRequest(
                     label_selector=dict(labels) if labels else {},
+                    parent_checkpoint_id=parent_checkpoint_id,
+                    ancestor_checkpoint_id=ancestor_checkpoint_id,
                 ),
                 timeout=self.timeout,
             )
@@ -564,12 +570,38 @@ class AsyncPumiceClient:
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 
-    async def remove_checkpoint(self, checkpoint_id: str, *, force: bool = False) -> None:
+    async def checkpoint_tree(
+        self,
+        *,
+        labels: Mapping[str, str] | None = None,
+        ancestor_checkpoint_id: str = "",
+    ) -> list[CheckpointNode]:
+        """Fetch checkpoints and assemble them into a hierarchical forest (`C0 -> C1 -> C2`)."""
+        return build_checkpoint_tree(
+            await self.list_checkpoints(
+                labels=labels,
+                ancestor_checkpoint_id=ancestor_checkpoint_id,
+            )
+        )
+
+    async def remove_checkpoint(
+        self,
+        checkpoint_id: str,
+        *,
+        force: bool = False,
+        recursive: bool = False,
+    ) -> list[str]:
         try:
-            await self._stub.RemoveCheckpoint(
-                pb.RemoveCheckpointRequest(checkpoint_id=checkpoint_id, force=force),
+            resp = await self._stub.RemoveCheckpoint(
+                pb.RemoveCheckpointRequest(
+                    checkpoint_id=checkpoint_id,
+                    force=force,
+                    recursive=recursive,
+                ),
                 timeout=self.timeout,
             )
+            removed = list(resp.removed_checkpoint_ids)
+            return removed if removed else [resp.checkpoint_id]
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 

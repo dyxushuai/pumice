@@ -73,7 +73,17 @@ impl SandboxEntry {
         } else {
             String::new()
         };
+        self.to_proto_with_serial_tail(serial_tail)
+    }
 
+    /// Lightweight `SandboxInfo` conversion for the rollback hot path: avoids locking the live
+    /// VMM's 64 KiB `SerialTailBuffer`, UTF-8 scanning it, and serializing it over gRPC on every
+    /// rollback. Crashed/failed sandboxes still return their captured `self.serial_log_tail`.
+    pub(crate) fn to_proto_light(&self) -> SandboxInfo {
+        self.to_proto_with_serial_tail(self.serial_log_tail.clone())
+    }
+
+    fn to_proto_with_serial_tail(&self, serial_log_tail: String) -> SandboxInfo {
         SandboxInfo {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -86,7 +96,7 @@ impl SandboxEntry {
             labels: self.labels.clone(),
             vmm_pid: self.vmm_pid,
             exit_reason: self.exit_reason.clone(),
-            serial_log_tail: serial_tail,
+            serial_log_tail,
             rollback_count: self.rollback_count,
             last_rollback_us: self.last_rollback_us,
             network: self.network_info.clone(),
@@ -413,7 +423,7 @@ impl SandboxManager {
                 entry.last_rollback_us = rollback_us;
                 entry.workspace_info = None;
                 Ok(RollbackOutcome {
-                    sandbox: entry.to_proto(),
+                    sandbox: entry.to_proto_light(),
                     epoch_id,
                     dirty_pages_discarded: dirty_pages,
                     rollback_us,
@@ -812,6 +822,8 @@ mod tests {
                 id: "cp-base".into(),
                 name: "base".into(),
                 source_sandbox_id: "sb-0".into(),
+                parent_checkpoint_id: String::new(),
+                depth: 0,
                 vcpu_count: 2,
                 mem_size_mib: 512,
                 memory_file_bytes: 1,
@@ -826,6 +838,8 @@ mod tests {
                 snapshot_path: snap,
                 mem_file_path: mem,
                 ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
             })
             .unwrap();
 

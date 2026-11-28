@@ -382,3 +382,156 @@ async fn cli_sandbox_cp_single_file_and_directory_roundtrip() {
         b"\x01\x02\x03\x04"
     );
 }
+
+#[tokio::test]
+async fn cli_checkpoint_tree_ls_and_recursive_rm() {
+    let server = MockServer::start().await;
+
+    let sb0: Value = serde_json::from_slice(
+        &run_pumice(&server.socket_path, &["sandbox", "create", "--json"])
+            .await
+            .stdout,
+    )
+    .unwrap();
+    let sb0_id = sb0["sandbox"]["id"].as_str().unwrap().to_string();
+
+    // C0 (depth 0)
+    let c0: Value = serde_json::from_slice(
+        &run_pumice(
+            &server.socket_path,
+            &["checkpoint", "create", &sb0_id, "--name", "c0", "--json"],
+        )
+        .await
+        .stdout,
+    )
+    .unwrap();
+    let c0_id = c0["checkpoint"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c0["checkpoint"]["depth"], 0);
+    assert_eq!(c0["checkpoint"]["parent_checkpoint_id"], "");
+
+    // Fork sb1 from C0 -> create C1 (depth 1)
+    let sb1: Value = serde_json::from_slice(
+        &run_pumice(&server.socket_path, &["sandbox", "fork", &c0_id, "--json"])
+            .await
+            .stdout,
+    )
+    .unwrap();
+    let sb1_id = sb1["sandbox"]["id"].as_str().unwrap().to_string();
+    let c1: Value = serde_json::from_slice(
+        &run_pumice(
+            &server.socket_path,
+            &["checkpoint", "create", &sb1_id, "--name", "c1", "--json"],
+        )
+        .await
+        .stdout,
+    )
+    .unwrap();
+    let c1_id = c1["checkpoint"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c1["checkpoint"]["depth"], 1);
+    assert_eq!(c1["checkpoint"]["parent_checkpoint_id"], c0_id);
+
+    // Fork sb2 from C1 -> create C2 (depth 2)
+    let sb2: Value = serde_json::from_slice(
+        &run_pumice(&server.socket_path, &["sandbox", "fork", &c1_id, "--json"])
+            .await
+            .stdout,
+    )
+    .unwrap();
+    let sb2_id = sb2["sandbox"]["id"].as_str().unwrap().to_string();
+    let c2: Value = serde_json::from_slice(
+        &run_pumice(
+            &server.socket_path,
+            &["checkpoint", "create", &sb2_id, "--name", "c2", "--json"],
+        )
+        .await
+        .stdout,
+    )
+    .unwrap();
+    let c2_id = c2["checkpoint"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c2["checkpoint"]["depth"], 2);
+    assert_eq!(c2["checkpoint"]["parent_checkpoint_id"], c1_id);
+
+    // Tree rendering shows C0 -> C1 -> C2 with Unicode tree connectors and descendant refs.
+    let tree_out = run_pumice(&server.socket_path, &["checkpoint", "ls", "--tree"]).await;
+    assert!(tree_out.status.success());
+    let tree_str = String::from_utf8_lossy(&tree_out.stdout);
+    assert!(tree_str.contains(&c0_id), "tree:\n{tree_str}");
+    assert!(
+        tree_str.contains(&format!("└── {c1_id} (c1)")),
+        "tree:\n{tree_str}"
+    );
+    assert!(
+        tree_str.contains(&format!("└── {c2_id} (c2)")),
+        "tree:\n{tree_str}"
+    );
+    assert!(tree_str.contains("desc_refs=1"), "tree:\n{tree_str}");
+
+    // Filter by --parent and --ancestor
+    let parent_ls: Value = serde_json::from_slice(
+        &run_pumice(
+            &server.socket_path,
+            &["checkpoint", "ls", "--parent", &c0_id, "--json"],
+        )
+        .await
+        .stdout,
+    )
+    .unwrap();
+    let parent_ids: Vec<&str> = parent_ls["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(parent_ids, vec![c1_id.as_str()]);
+
+    let anc_ls: Value = serde_json::from_slice(
+        &run_pumice(
+            &server.socket_path,
+            &["checkpoint", "ls", "--ancestor", &c1_id, "--json"],
+        )
+        .await
+        .stdout,
+    )
+    .unwrap();
+    let anc_ids: Vec<&str> = anc_ls["checkpoints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(anc_ids, vec![c1_id.as_str(), c2_id.as_str()]);
+
+    // Remove sandboxes so tree can be GC'd, then verify non-recursive rm fails on C0 and
+    // recursive rm removes [C2, C1, C0].
+    assert!(
+        run_pumice(&server.socket_path, &["sandbox", "rm", &sb2_id])
+            .await
+            .status
+            .success()
+    );
+    assert!(
+        run_pumice(&server.socket_path, &["sandbox", "rm", &sb1_id])
+            .await
+            .status
+            .success()
+    );
+
+    let non_rec = run_pumice(&server.socket_path, &["checkpoint", "rm", &c0_id]).await;
+    assert!(!non_rec.status.success());
+
+    let rec = run_pumice(
+        &server.socket_path,
+        &["checkpoint", "rm", &c0_id, "--recursive", "--json"],
+    )
+    .await;
+    assert!(
+        rec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let rec_json: Value = serde_json::from_slice(&rec.stdout).unwrap();
+    assert_eq!(
+        rec_json["removed_checkpoint_ids"],
+        serde_json::json!([c2_id, c1_id, c0_id])
+    );
+}

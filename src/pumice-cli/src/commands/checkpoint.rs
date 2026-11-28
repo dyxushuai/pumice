@@ -9,7 +9,9 @@ use serde::Serialize;
 
 use crate::client::connect_uds;
 use crate::commands::{CommandContext, parse_key_val};
-use crate::output::{CheckpointView, CreateCheckpointView, print_checkpoint_table, print_json};
+use crate::output::{
+    CheckpointView, CreateCheckpointView, print_checkpoint_table, print_checkpoint_tree, print_json,
+};
 
 #[derive(Debug, Args)]
 pub struct CheckpointArgs {
@@ -47,6 +49,18 @@ pub struct ListCheckpointsArgs {
     #[arg(long)]
     pub sandbox: Option<String>,
 
+    /// Filter checkpoints by direct parent checkpoint ID.
+    #[arg(long)]
+    pub parent: Option<String>,
+
+    /// Filter checkpoints to the subtree rooted at (and including) this ancestor checkpoint ID.
+    #[arg(long)]
+    pub ancestor: Option<String>,
+
+    /// Render checkpoints as a parent-child tree (`C0 -> C1 -> C2`).
+    #[arg(long)]
+    pub tree: bool,
+
     /// Filter checkpoints by label (`KEY=VAL`).
     #[arg(long = "label", value_parser = parse_key_val)]
     pub labels: Vec<(String, String)>,
@@ -57,15 +71,20 @@ pub struct RemoveCheckpointArgs {
     /// Checkpoint ID to remove.
     pub checkpoint_id: String,
 
-    /// Force removal (if supported by daemon).
+    /// Force removal of an active cached default baseline C0 (still blocked if live sandboxes reference it).
     #[arg(long)]
     pub force: bool,
+
+    /// Recursively remove the checkpoint and all descendant checkpoints in its subtree.
+    #[arg(short = 'r', long)]
+    pub recursive: bool,
 }
 
 #[derive(Debug, Serialize)]
 struct RemoveCheckpointView {
     checkpoint_id: String,
     removed: bool,
+    removed_checkpoint_ids: Vec<String>,
 }
 
 pub async fn execute(ctx: &CommandContext, args: CheckpointArgs) -> Result<ExitCode> {
@@ -104,6 +123,8 @@ pub async fn run_ls(ctx: &CommandContext, args: ListCheckpointsArgs) -> Result<E
     let mut resp = client
         .list_checkpoints(ListCheckpointsRequest {
             label_selector: args.labels.into_iter().collect(),
+            parent_checkpoint_id: args.parent.unwrap_or_default(),
+            ancestor_checkpoint_id: args.ancestor.unwrap_or_default(),
         })
         .await
         .context("ListCheckpoints RPC failed")?
@@ -118,6 +139,8 @@ pub async fn run_ls(ctx: &CommandContext, args: ListCheckpointsArgs) -> Result<E
         let views: Vec<CheckpointView> =
             resp.checkpoints.iter().map(CheckpointView::from).collect();
         print_json(&serde_json::json!({ "checkpoints": views }))?;
+    } else if args.tree {
+        print_checkpoint_tree(&resp.checkpoints);
     } else {
         print_checkpoint_table(&resp.checkpoints);
     }
@@ -130,16 +153,30 @@ pub async fn run_rm(ctx: &CommandContext, args: RemoveCheckpointArgs) -> Result<
         .remove_checkpoint(RemoveCheckpointRequest {
             checkpoint_id: args.checkpoint_id,
             force: args.force,
+            recursive: args.recursive,
         })
         .await
         .context("RemoveCheckpoint RPC failed")?
         .into_inner();
 
+    let removed_ids = if resp.removed_checkpoint_ids.is_empty() {
+        vec![resp.checkpoint_id.clone()]
+    } else {
+        resp.removed_checkpoint_ids
+    };
+
     if ctx.json {
         print_json(&RemoveCheckpointView {
             checkpoint_id: resp.checkpoint_id,
             removed: true,
+            removed_checkpoint_ids: removed_ids,
         })?;
+    } else if removed_ids.len() > 1 {
+        println!(
+            "Removed {} checkpoints: {}",
+            removed_ids.len(),
+            removed_ids.join(", ")
+        );
     } else {
         println!("Removed checkpoint {}", resp.checkpoint_id);
     }

@@ -194,6 +194,11 @@ message CheckpointInfo {
   uint32 ref_count = 8;
   map<string, string> labels = 9;
   string asset_version = 10;
+  // Multi-level checkpoint DAG/tree metadata (C0 -> C1 -> C2 -> ...).
+  string parent_checkpoint_id = 11;
+  uint32 depth = 12;
+  uint32 child_count = 13;
+  uint32 descendant_ref_count = 14;
   reserved 20 to 39;
 }
 
@@ -374,6 +379,10 @@ message CreateCheckpointResponse {
 
 message ListCheckpointsRequest {
   map<string, string> label_selector = 1;
+  // Optional filter: return only direct children of this checkpoint ID.
+  string parent_checkpoint_id = 2;
+  // Optional filter: return only checkpoints in the subtree rooted at (and including) this ID.
+  string ancestor_checkpoint_id = 3;
   reserved 10 to 19;
 }
 
@@ -384,10 +393,15 @@ message ListCheckpointsResponse {
 message RemoveCheckpointRequest {
   string checkpoint_id = 1;
   bool force = 2;
+  // When true, atomically remove `checkpoint_id` and all descendant checkpoints in its subtree,
+  // provided zero checkpoints in the subtree are referenced by live sandboxes.
+  bool recursive = 3;
 }
 
 message RemoveCheckpointResponse {
   string checkpoint_id = 1;
+  // All checkpoint IDs removed by this call (children first, target last).
+  repeated string removed_checkpoint_ids = 2;
 }
 
 message ForkSandboxRequest {

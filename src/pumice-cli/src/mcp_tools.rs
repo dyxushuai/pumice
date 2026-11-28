@@ -269,11 +269,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "checkpoint_list",
-            "description": "List stored warm baseline checkpoints.",
+            "description": "List stored checkpoints, optionally filtered by sandbox, labels, direct parent, or ancestor subtree.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "sandbox_id": { "type": "string" },
+                    "parent_checkpoint_id": { "type": "string" },
+                    "ancestor_checkpoint_id": { "type": "string" },
                     "labels": { "type": "object", "additionalProperties": { "type": "string" } }
                 },
                 "additionalProperties": false
@@ -281,12 +283,13 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "checkpoint_remove",
-            "description": "Remove a stored warm baseline checkpoint.",
+            "description": "Remove a stored checkpoint (or recursively remove an entire unreferenced subtree).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "checkpoint_id": { "type": "string" },
-                    "force": { "type": "boolean" }
+                    "force": { "type": "boolean" },
+                    "recursive": { "type": "boolean" }
                 },
                 "required": ["checkpoint_id"],
                 "additionalProperties": false
@@ -444,6 +447,10 @@ pub async fn dispatch_tool_call(
             let mut resp = client
                 .list_checkpoints(ListCheckpointsRequest {
                     label_selector: opt_string_map(&args, "labels")?,
+                    parent_checkpoint_id: opt_string(&args, "parent_checkpoint_id")
+                        .unwrap_or_default(),
+                    ancestor_checkpoint_id: opt_string(&args, "ancestor_checkpoint_id")
+                        .unwrap_or_default(),
                 })
                 .await
                 .context("ListCheckpoints RPC failed")?
@@ -458,15 +465,29 @@ pub async fn dispatch_tool_call(
         "checkpoint_remove" => {
             let checkpoint_id = req_string(&args, "checkpoint_id")?;
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+            let recursive = args
+                .get("recursive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let resp = client
                 .remove_checkpoint(RemoveCheckpointRequest {
                     checkpoint_id,
                     force,
+                    recursive,
                 })
                 .await
                 .context("RemoveCheckpoint RPC failed")?
                 .into_inner();
-            Ok(json!({ "checkpoint_id": resp.checkpoint_id, "removed": true }))
+            let removed_ids = if resp.removed_checkpoint_ids.is_empty() {
+                vec![resp.checkpoint_id.clone()]
+            } else {
+                resp.removed_checkpoint_ids
+            };
+            Ok(json!({
+                "checkpoint_id": resp.checkpoint_id,
+                "removed": true,
+                "removed_checkpoint_ids": removed_ids,
+            }))
         }
         "sandbox_fork" => {
             let checkpoint_id = req_string(&args, "checkpoint_id")?;

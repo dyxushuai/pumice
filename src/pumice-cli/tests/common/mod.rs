@@ -349,6 +349,15 @@ impl SandboxService for MockSandboxService {
             && let Some(cp) = db.checkpoints.get_mut(&rec.info.parent_checkpoint_id)
         {
             cp.info.ref_count = cp.info.ref_count.saturating_sub(1);
+            let mut ancestor = cp.info.parent_checkpoint_id.clone();
+            while !ancestor.is_empty() {
+                if let Some(p) = db.checkpoints.get_mut(&ancestor) {
+                    p.info.descendant_ref_count = p.info.descendant_ref_count.saturating_sub(1);
+                    ancestor = p.info.parent_checkpoint_id.clone();
+                } else {
+                    break;
+                }
+            }
         }
         Ok(Response::new(RemoveSandboxResponse {
             sandbox_id: req.sandbox_id,
@@ -763,6 +772,17 @@ impl SandboxService for MockSandboxService {
             })?;
         db.next_checkpoint_id += 1;
         let id = format!("ckpt-{}", db.next_checkpoint_id);
+        let parent_checkpoint_id = sb.info.parent_checkpoint_id.clone();
+        let depth = if !parent_checkpoint_id.is_empty() {
+            if let Some(parent) = db.checkpoints.get_mut(&parent_checkpoint_id) {
+                parent.info.child_count += 1;
+                parent.info.depth + 1
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         let info = CheckpointInfo {
             id: id.clone(),
             name: req.name,
@@ -770,10 +790,14 @@ impl SandboxService for MockSandboxService {
             vcpu_count: sb.info.vcpu_count,
             mem_size_mib: sb.info.mem_size_mib,
             memory_file_bytes: u64::from(sb.info.mem_size_mib) * 1024 * 1024,
-            created_at_unix_ms: 1_700_000_001_000,
+            created_at_unix_ms: 1_700_000_001_000 + db.next_checkpoint_id,
             ref_count: 0,
             labels: req.labels,
             asset_version: "test-assets-v1".to_string(),
+            parent_checkpoint_id,
+            depth,
+            child_count: 0,
+            descendant_ref_count: 0,
         };
         db.checkpoints.insert(
             id,
@@ -795,17 +819,45 @@ impl SandboxService for MockSandboxService {
         self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
         let req = request.into_inner();
         let db = self.state.db.lock().unwrap();
+
+        let subtree: Option<std::collections::HashSet<String>> =
+            if !req.ancestor_checkpoint_id.is_empty() {
+                let mut set = std::collections::HashSet::new();
+                if db.checkpoints.contains_key(&req.ancestor_checkpoint_id) {
+                    set.insert(req.ancestor_checkpoint_id.clone());
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for r in db.checkpoints.values() {
+                            if set.contains(&r.info.parent_checkpoint_id)
+                                && set.insert(r.info.id.clone())
+                            {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Some(set)
+            } else {
+                None
+            };
+
         let mut checkpoints: Vec<CheckpointInfo> = db
             .checkpoints
             .values()
             .map(|r| r.info.clone())
             .filter(|cp| {
-                req.label_selector
+                let labels_ok = req
+                    .label_selector
                     .iter()
-                    .all(|(k, v)| cp.labels.get(k) == Some(v))
+                    .all(|(k, v)| cp.labels.get(k) == Some(v));
+                let parent_ok = req.parent_checkpoint_id.is_empty()
+                    || cp.parent_checkpoint_id == req.parent_checkpoint_id;
+                let ancestor_ok = subtree.as_ref().is_none_or(|s| s.contains(&cp.id));
+                labels_ok && parent_ok && ancestor_ok
             })
             .collect();
-        checkpoints.sort_by(|a, b| a.id.cmp(&b.id));
+        checkpoints.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
         Ok(Response::new(ListCheckpointsResponse { checkpoints }))
     }
 
@@ -819,15 +871,68 @@ impl SandboxService for MockSandboxService {
         let cp = db.checkpoints.get(&req.checkpoint_id).ok_or_else(|| {
             Status::not_found(format!("checkpoint {} not found", req.checkpoint_id))
         })?;
-        if cp.info.ref_count > 0 && !req.force {
+        if cp.info.ref_count > 0 {
             return Err(Status::failed_precondition(format!(
                 "checkpoint {} still referenced by {} active fork(s)",
                 req.checkpoint_id, cp.info.ref_count
             )));
         }
-        db.checkpoints.remove(&req.checkpoint_id);
+        let parent_id = cp.info.parent_checkpoint_id.clone();
+
+        let removed_ids = if req.recursive {
+            let mut order = Vec::new();
+            let mut queue = std::collections::VecDeque::from([req.checkpoint_id.clone()]);
+            let mut seen = std::collections::HashSet::from([req.checkpoint_id.clone()]);
+            while let Some(cur) = queue.pop_front() {
+                order.push(cur.clone());
+                let mut kids: Vec<String> = db
+                    .checkpoints
+                    .values()
+                    .filter(|r| r.info.parent_checkpoint_id == cur)
+                    .map(|r| r.info.id.clone())
+                    .collect();
+                kids.sort();
+                for kid in kids {
+                    if seen.insert(kid.clone()) {
+                        queue.push_back(kid);
+                    }
+                }
+            }
+            order.reverse();
+            for id in &order {
+                if let Some(rec) = db.checkpoints.get(id)
+                    && rec.info.ref_count > 0
+                {
+                    return Err(Status::failed_precondition(format!(
+                        "checkpoint {} subtree still referenced by active fork(s)",
+                        req.checkpoint_id
+                    )));
+                }
+            }
+            for id in &order {
+                db.checkpoints.remove(id);
+            }
+            order
+        } else {
+            if cp.info.child_count > 0 {
+                return Err(Status::failed_precondition(format!(
+                    "checkpoint {} has {} child checkpoint(s)",
+                    req.checkpoint_id, cp.info.child_count
+                )));
+            }
+            db.checkpoints.remove(&req.checkpoint_id);
+            vec![req.checkpoint_id.clone()]
+        };
+
+        if !parent_id.is_empty()
+            && let Some(parent) = db.checkpoints.get_mut(&parent_id)
+        {
+            parent.info.child_count = parent.info.child_count.saturating_sub(1);
+        }
+
         Ok(Response::new(RemoveCheckpointResponse {
             checkpoint_id: req.checkpoint_id,
+            removed_checkpoint_ids: removed_ids,
         }))
     }
 
@@ -838,13 +943,26 @@ impl SandboxService for MockSandboxService {
         self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
         let req = request.into_inner();
         let mut db = self.state.db.lock().unwrap();
-        let (vcpu_count, mem_size_mib, files) = {
+        let (vcpu_count, mem_size_mib, files, mut ancestor) = {
             let cp = db.checkpoints.get_mut(&req.checkpoint_id).ok_or_else(|| {
                 Status::not_found(format!("checkpoint {} not found", req.checkpoint_id))
             })?;
             cp.info.ref_count += 1;
-            (cp.info.vcpu_count, cp.info.mem_size_mib, cp.files.clone())
+            (
+                cp.info.vcpu_count,
+                cp.info.mem_size_mib,
+                cp.files.clone(),
+                cp.info.parent_checkpoint_id.clone(),
+            )
         };
+        while !ancestor.is_empty() {
+            if let Some(p) = db.checkpoints.get_mut(&ancestor) {
+                p.info.descendant_ref_count += 1;
+                ancestor = p.info.parent_checkpoint_id.clone();
+            } else {
+                break;
+            }
+        }
         db.next_sandbox_id += 1;
         let id = format!("sb-{}", db.next_sandbox_id);
         let info = SandboxInfo {

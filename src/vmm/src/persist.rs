@@ -266,10 +266,16 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
+    // When capturing a Full snapshot from a rollback-eligible VM (e.g. creating child checkpoint
+    // C1 from a sandbox forked from C0), retain accumulated dirty bits so a later in-place
+    // rollback on this VM still reverts pages dirtied before the snapshot.
+    let preserve_dirty_bitmap = vmm.c0_baseline.is_some()
+        && params.snapshot_type == crate::vmm_config::snapshot::SnapshotType::Full;
     kvm_vm.snapshot_memory_to_path(
         &params.mem_file_path,
         params.snapshot_type,
         params.sync_snapshot_files,
+        preserve_dirty_bitmap,
     )?;
     // The memory file now holds all of the guest memory, so Diff snapshots can build on it
     vmm.can_create_diff_snapshots = true;

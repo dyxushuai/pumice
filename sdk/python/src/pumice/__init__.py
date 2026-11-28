@@ -20,6 +20,7 @@ from pumice.types import (
     Capabilities,
     CapabilityFlags,
     CheckpointInfo,
+    CheckpointNode,
     CommandExit,
     CommandExitStatus,
     CopyResult,
@@ -28,6 +29,7 @@ from pumice.types import (
     RunResult,
     SandboxInfo,
     SandboxState,
+    build_checkpoint_tree,
 )
 
 __all__ = [
@@ -37,6 +39,7 @@ __all__ = [
     "Capabilities",
     "CapabilityFlags",
     "CheckpointInfo",
+    "CheckpointNode",
     "CommandExit",
     "CommandExitStatus",
     "CopyResult",
@@ -54,6 +57,7 @@ __all__ = [
     "SandboxNotFoundError",
     "SandboxState",
     "UnavailableError",
+    "build_checkpoint_tree",
     "resolve_assets_dir",
     "resolve_image_assets_dir",
     "resolve_images_dir",

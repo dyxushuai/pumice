@@ -541,6 +541,7 @@ async fn run_suite(
         .remove_checkpoint(RemoveCheckpointRequest {
             checkpoint_id: c0.id,
             force: false,
+            recursive: false,
         })
         .await?;
 

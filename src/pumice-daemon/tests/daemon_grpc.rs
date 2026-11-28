@@ -32,8 +32,8 @@ use pumice_daemon::vmm_proc::VmmProcess;
 use pumice_proto::v1::sandbox_service_client::SandboxServiceClient;
 use pumice_proto::v1::{
     CopyFormat, CopyFromSandboxRequest, CopyToSandboxHeader, CopyToSandboxRequest,
-    CreateSandboxRequest, GetCapabilitiesRequest, GetSandboxRequest, ListSandboxesRequest,
-    NetworkConfig, PtyConfig, RemoveCheckpointRequest, RemoveSandboxRequest,
+    CreateSandboxRequest, GetCapabilitiesRequest, GetSandboxRequest, ListCheckpointsRequest,
+    ListSandboxesRequest, NetworkConfig, PtyConfig, RemoveCheckpointRequest, RemoveSandboxRequest,
     RollbackSandboxRequest, RunCommandRequest, SandboxState, WorkspaceConfig,
     copy_from_sandbox_response, copy_to_sandbox_request, run_command_event,
 };
@@ -253,6 +253,8 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
             id: "cp-1".into(),
             name: "baseline".into(),
             source_sandbox_id: "sb-0".into(),
+            parent_checkpoint_id: String::new(),
+            depth: 0,
             vcpu_count: 2,
             mem_size_mib: 512,
             memory_file_bytes: 3,
@@ -267,6 +269,8 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
+            child_count: 0,
+            descendant_ref_count: 0,
         })
         .unwrap();
 
@@ -467,6 +471,7 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
         .remove_checkpoint(RemoveCheckpointRequest {
             checkpoint_id: "cp-1".into(),
             force: true,
+            recursive: false,
         })
         .await
         .unwrap_err();
@@ -607,6 +612,7 @@ async fn grpc_copy_validation_rollback_abort_refcount_and_vmm_crash() {
         .remove_checkpoint(RemoveCheckpointRequest {
             checkpoint_id: "cp-1".into(),
             force: false,
+            recursive: false,
         })
         .await
         .unwrap();
@@ -672,6 +678,169 @@ async fn create_sandbox_fails_fast_when_kvm_missing_and_leaves_zero_sandboxes() 
     drop(client);
     let _ = spawned.shutdown_tx.send(());
     tokio::time::timeout(Duration::from_secs(5), spawned.task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn grpc_multilevel_checkpoint_tree_filters_refcounts_and_recursive_gc() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = make_config(&tmp);
+    let sock_path = cfg.socket_path.clone();
+
+    let spawned = DaemonServer::spawn_with_shutdown(cfg).unwrap();
+    let mgr = spawned.manager;
+    let shutdown_tx = spawned.shutdown_tx;
+    let server_task = spawned.task;
+
+    let seed_cp = |id: &str, parent: &str| {
+        let (snap, mem) = mgr.checkpoints().prepare_checkpoint_paths(id).unwrap();
+        fs::write(&snap, b"snap").unwrap();
+        fs::write(&mem, b"mem").unwrap();
+        mgr.checkpoints()
+            .insert(CheckpointRecord {
+                id: id.into(),
+                name: id.into(),
+                source_sandbox_id: "sb-seed".into(),
+                parent_checkpoint_id: parent.into(),
+                depth: 0,
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                memory_file_bytes: 3,
+                created_at_unix_ms: now_unix_ms(),
+                labels: HashMap::new(),
+                asset_version: "v1".into(),
+                manifest_digest: "digest".into(),
+                epoch_id: 0,
+                default_env: HashMap::new(),
+                default_cwd: String::new(),
+                is_default_baseline: false,
+                snapshot_path: snap,
+                mem_file_path: mem,
+                ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
+            })
+            .unwrap()
+    };
+
+    seed_cp("cp-c0", "");
+    seed_cp("cp-c1", "cp-c0");
+    seed_cp("cp-c2", "cp-c1");
+
+    // Register a live sandbox referencing C2.
+    mgr.register_managed_sandbox("sb-leaf".into(), "cp-c2".into(), None, None)
+        .unwrap();
+
+    let channel = connect_channel(&sock_path).await;
+    let mut client = SandboxServiceClient::new(channel);
+
+    // List all checkpoints and inspect ancestor/descendant refcount propagation.
+    let all = client
+        .list_checkpoints(ListCheckpointsRequest::default())
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoints;
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].id, "cp-c0");
+    assert_eq!(all[0].depth, 0);
+    assert_eq!(all[0].child_count, 1);
+    assert_eq!(all[0].ref_count, 0);
+    assert_eq!(all[0].descendant_ref_count, 1);
+    assert_eq!(all[1].id, "cp-c1");
+    assert_eq!(all[1].parent_checkpoint_id, "cp-c0");
+    assert_eq!(all[1].depth, 1);
+    assert_eq!(all[1].child_count, 1);
+    assert_eq!(all[1].descendant_ref_count, 1);
+    assert_eq!(all[2].id, "cp-c2");
+    assert_eq!(all[2].parent_checkpoint_id, "cp-c1");
+    assert_eq!(all[2].depth, 2);
+    assert_eq!(all[2].ref_count, 1);
+
+    // Filter by parent and by ancestor subtree.
+    let c0_children = client
+        .list_checkpoints(ListCheckpointsRequest {
+            label_selector: HashMap::new(),
+            parent_checkpoint_id: "cp-c0".into(),
+            ancestor_checkpoint_id: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoints;
+    assert_eq!(
+        c0_children
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["cp-c1"]
+    );
+
+    let c1_subtree = client
+        .list_checkpoints(ListCheckpointsRequest {
+            label_selector: HashMap::new(),
+            parent_checkpoint_id: String::new(),
+            ancestor_checkpoint_id: "cp-c1".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .checkpoints;
+    assert_eq!(
+        c1_subtree.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        vec!["cp-c1", "cp-c2"]
+    );
+
+    // Non-recursive removal of C0 fails with FAILED_PRECONDITION (has children).
+    let err_non_rec = client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: "cp-c0".into(),
+            force: true,
+            recursive: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_non_rec.code(), Code::FailedPrecondition);
+
+    // Recursive removal of C0 fails with FAILED_PRECONDITION while sb-leaf references C2.
+    let err_rec_busy = client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: "cp-c0".into(),
+            force: true,
+            recursive: true,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err_rec_busy.code(), Code::FailedPrecondition);
+
+    // Remove sb-leaf -> recursive removal of C0 now removes [cp-c2, cp-c1, cp-c0].
+    client
+        .remove_sandbox(RemoveSandboxRequest {
+            sandbox_id: "sb-leaf".into(),
+            force: false,
+        })
+        .await
+        .unwrap();
+    let rm_resp = client
+        .remove_checkpoint(RemoveCheckpointRequest {
+            checkpoint_id: "cp-c0".into(),
+            force: false,
+            recursive: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        rm_resp.removed_checkpoint_ids,
+        vec!["cp-c2", "cp-c1", "cp-c0"]
+    );
+
+    drop(client);
+    let _ = shutdown_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), server_task)
         .await
         .unwrap()
         .unwrap()
