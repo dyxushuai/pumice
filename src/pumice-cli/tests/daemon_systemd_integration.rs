@@ -192,9 +192,11 @@ mod tests {
 
         let unit_text =
             fs::read_to_string(unit_dir.join("pumiced.service")).expect("read installed unit");
-        let expected_bin = format!("\"{}\"", pumiced_s.replace('%', "%%").replace('$', "$$"));
+        // Executable path (first token of ExecStart=) must double `%` but NOT `$`
+        // (systemd does not expand env vars in the executable path itself).
+        let expected_bin = format!("\"{}\"", pumiced_s.replace('%', "%%"));
         assert!(
-            unit_text.contains(&expected_bin),
+            unit_text.contains(&format!("ExecStart={expected_bin} ")),
             "expected escaped pumiced path {expected_bin} in:\n{unit_text}"
         );
         assert!(
@@ -202,6 +204,23 @@ mod tests {
             "expected escaped quotes/backslash in:\n{unit_text}"
         );
         assert!(unit_text.contains("--metrics-addr \"[::1]:9090\""));
+
+        // If `systemd-analyze` is installed on the host, verify the rendered unit with special
+        // characters in both executable path and arguments passes `systemd-analyze --user verify`.
+        if let Ok(verify) = Command::new("systemd-analyze")
+            .args(["--user", "verify"])
+            .arg(unit_dir.join("pumiced.service"))
+            .output()
+            .await
+        {
+            assert!(
+                verify.status.success(),
+                "systemd-analyze --user verify failed: stdout={} stderr={}\nunit:\n{}",
+                String::from_utf8_lossy(&verify.stdout),
+                String::from_utf8_lossy(&verify.stderr),
+                unit_text
+            );
+        }
     }
 
     #[tokio::test]
@@ -270,6 +289,58 @@ mod tests {
             "stderr: {}",
             String::from_utf8_lossy(&bin_out.stderr)
         );
+
+        // Non-executable --pumiced-bin must fail on real install (non-dry-run).
+        let non_exec = tmp.path().join("non_exec_pumiced");
+        fs::write(&non_exec, "#!/bin/sh\nexit 0\n").expect("write non-exec file");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644))
+            .expect("chmod 0644 non-exec");
+        let non_exec_s = non_exec.to_string_lossy().into_owned();
+        let non_exec_out = run_pumice_with_env(
+            &socket,
+            &[
+                "daemon",
+                "install",
+                "--no-enable",
+                "--unit-dir",
+                &unit_dir_s,
+                "--pumiced-bin",
+                &non_exec_s,
+            ],
+            &[],
+        )
+        .await;
+        assert!(
+            !non_exec_out.status.success(),
+            "non-executable --pumiced-bin must fail"
+        );
+        assert!(
+            String::from_utf8_lossy(&non_exec_out.stderr).contains("not executable"),
+            "stderr: {}",
+            String::from_utf8_lossy(&non_exec_out.stderr)
+        );
+
+        // Quotes or backslashes in --pumiced-bin must be rejected for systemd ExecStart=.
+        for bad_exec_bin in ["/tmp/a'b/pumiced", "/tmp/a\"b/pumiced", "/tmp/a\\b/pumiced"] {
+            let out = run_pumice_with_env(
+                &socket,
+                &[
+                    "daemon",
+                    "install",
+                    "--dry-run",
+                    "--unit-dir",
+                    &unit_dir_s,
+                    "--pumiced-bin",
+                    bad_exec_bin,
+                ],
+                &[],
+            )
+            .await;
+            assert!(
+                !out.status.success(),
+                "expected rejection for bad exec bin {bad_exec_bin:?}"
+            );
+        }
 
         // Non-loopback --metrics-addr rejection.
         for bad_addr in ["0.0.0.0:9090", "192.168.1.50:9090", "[::]:9090"] {

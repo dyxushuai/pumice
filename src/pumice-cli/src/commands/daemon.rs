@@ -605,20 +605,24 @@ async fn run_install(ctx: &CommandContext, args: InstallArgs) -> Result<ExitCode
         validate_metrics_addr(addr)?;
     }
 
-    if let Some(ref explicit_bin) = args.pumiced_bin {
-        let _ = resolve_absolute_path(explicit_bin, "--pumiced-bin")?;
-    }
-
     let resolved_bin = if args.dry_run {
-        if let Some(ref explicit_bin) = args.pumiced_bin {
-            resolve_absolute_path(explicit_bin, "--pumiced-bin")?
-        } else {
-            let bin = resolve_pumiced_bin(None)?;
-            resolve_absolute_path(&bin, "--pumiced-bin")?
+        match args.pumiced_bin.as_deref() {
+            Some(explicit_bin) => resolve_absolute_path(explicit_bin, "--pumiced-bin")?,
+            None => {
+                let bin = resolve_pumiced_bin(None)?;
+                resolve_absolute_path(&bin, "--pumiced-bin")?
+            }
         }
     } else {
         let bin = resolve_pumiced_bin(args.pumiced_bin.as_deref())?;
-        resolve_absolute_path(&bin, "--pumiced-bin")?
+        let abs = resolve_absolute_path(&bin, "--pumiced-bin")?;
+        if !is_executable_file(&abs) {
+            bail!(
+                "pumiced binary at {} is not executable (chmod +x required)",
+                abs.display()
+            );
+        }
+        abs
     };
 
     let socket_path = resolve_absolute_path(&ctx.socket_path, "--socket")?;
@@ -966,6 +970,38 @@ const fn is_safe_systemd_bare_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | ':' | '=' | ',')
 }
 
+/// Escape the executable path (first token) for a systemd `ExecStart=` command line.
+///
+/// Per `systemd.service(5)`, the executable path is not subject to `$VAR` / `$$` expansion
+/// (unlike arguments), must be an absolute path (preventing systemd prefix chars `@`, `-`, `:`,
+/// `+`, `!`, `|`), and cannot contain `'`, `"`, `\`, or control characters. `%` specifiers are
+/// still expanded so `%` is doubled to `%%`, and paths with spaces or special characters are
+/// double-quoted.
+fn escape_systemd_exec_path(path: &str, label: &str) -> Result<String> {
+    validate_systemd_str(path, label)?;
+    if !path.starts_with('/') {
+        bail!("{label} must be an absolute path for systemd ExecStart=: {path}");
+    }
+    if let Some(bad) = path.chars().find(|c| matches!(c, '\\' | '"' | '\'')) {
+        bail!(
+            "{label} contains character {bad:?} forbidden in systemd ExecStart= executable paths"
+        );
+    }
+    if path.chars().all(is_safe_systemd_bare_char) {
+        return Ok(path.to_string());
+    }
+    let mut quoted = String::with_capacity(path.len() + 4);
+    quoted.push('"');
+    for ch in path.chars() {
+        match ch {
+            '%' => quoted.push_str("%%"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
 /// Escape an argument for a systemd `ExecStart=` command line.
 ///
 /// Rejects all control characters (including `\n`, `\r`, `\0`, `\t`), doubles `%` (specifier
@@ -1031,7 +1067,7 @@ fn render_systemd_unit(config: &SystemdUnitConfig) -> Result<String> {
     }
 
     let mut exec_parts = Vec::with_capacity(14);
-    exec_parts.push(escape_systemd_exec_arg(
+    exec_parts.push(escape_systemd_exec_path(
         path_to_validated_str(&config.pumiced_bin, "--pumiced-bin")?,
         "--pumiced-bin",
     )?);
@@ -1273,6 +1309,29 @@ mod tests {
             cfg.metrics_addr = Some(raw.parse().expect("valid SocketAddr"));
             let unit = render_systemd_unit(&cfg).expect("loopback metrics_addr must succeed");
             assert!(unit.contains("--metrics-addr"));
+        }
+    }
+
+    #[test]
+    fn escape_systemd_exec_path_keeps_literal_dollar_and_rejects_bad_chars() {
+        assert_eq!(
+            escape_systemd_exec_path("/usr/bin/pumiced", "--pumiced-bin").expect("bare path"),
+            "/usr/bin/pumiced"
+        );
+        assert_eq!(
+            escape_systemd_exec_path("/opt/my dir 100%/$VAR/pumiced", "--pumiced-bin")
+                .expect("space/percent/dollar path"),
+            "\"/opt/my dir 100%%/$VAR/pumiced\""
+        );
+        for bad in [
+            "relative/pumiced",
+            "-/usr/bin/pumiced",
+            "/opt/a'b/pumiced",
+            "/opt/a\"b/pumiced",
+            "/opt/a\\b/pumiced",
+        ] {
+            escape_systemd_exec_path(bad, "--pumiced-bin")
+                .expect_err("invalid ExecStart executable path must fail");
         }
     }
 
