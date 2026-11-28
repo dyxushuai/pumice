@@ -6,6 +6,7 @@
 mod assets;
 mod gates;
 mod mcp_dogfood;
+mod soak;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ use crate::gates::{
     run_gate5_concurrent_siblings,
 };
 use crate::mcp_dogfood::{Gate6Result, run_gate6_mcp_dogfood};
+use crate::soak::{
+    SoakConfig, SoakReport, find_zombie_descendants, print_soak_report, run_soak_suite,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,9 +54,9 @@ struct Args {
     #[arg(long, env = "PUMICE_DAEMON_BIN")]
     pumiced_bin: PathBuf,
 
-    /// Path to release `pumice` CLI binary.
+    /// Path to release `pumice` CLI binary (required for 6-gate mode; optional in `--soak` mode).
     #[arg(long, env = "PUMICE_CLI_BIN")]
-    pumice_bin: PathBuf,
+    pumice_bin: Option<PathBuf>,
 
     /// Directory containing verified offline assets (`vmlinux`, `rootfs.ext4`/`rootfs.erofs`,
     /// `manifest.json`).
@@ -92,6 +96,31 @@ struct Args {
     /// Idle measurement duration in seconds (Gate 4, must be >= 5).
     #[arg(long, default_value_t = 5)]
     idle_secs: u64,
+
+    /// Run concurrent soak/stress mode (`fork -> exec -> rollback -> PTY attach/detach ->
+    /// workspace sync -> destroy`) instead of the 6-gate acceptance suite.
+    #[arg(long, env = "PUMICE_BENCH_SOAK")]
+    soak: bool,
+
+    /// Number of concurrent worker loops in `--soak` mode.
+    #[arg(long, default_value_t = 4, env = "PUMICE_BENCH_SOAK_CONCURRENCY")]
+    soak_concurrency: usize,
+
+    /// Soak duration in seconds (defaults to 30s if `--soak-iterations` is not set).
+    #[arg(long, env = "PUMICE_BENCH_SOAK_DURATION_SECS")]
+    soak_duration_secs: Option<u64>,
+
+    /// Maximum iterations per worker in `--soak` mode.
+    #[arg(long, env = "PUMICE_BENCH_SOAK_ITERATIONS")]
+    soak_iterations: Option<usize>,
+
+    /// Optional maximum allowed RSS drift (KiB) between post-warmup baseline and post-soak.
+    #[arg(long, env = "PUMICE_BENCH_SOAK_MAX_RSS_DRIFT_KIB")]
+    soak_max_rss_drift_kib: Option<i64>,
+
+    /// Optional maximum allowed PSS drift (KiB) between post-warmup baseline and post-soak.
+    #[arg(long, env = "PUMICE_BENCH_SOAK_MAX_PSS_DRIFT_KIB")]
+    soak_max_pss_drift_kib: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]
@@ -122,12 +151,23 @@ struct ComparisonReport {
     all_passed: bool,
 }
 
+#[derive(Debug, Serialize)]
+struct SoakComparisonReport {
+    ext4: SoakReport,
+    erofs: SoakReport,
+    passed: bool,
+}
+
 /// RAII guard for the spawned `pumiced` process (terminates only this exact child PID).
 struct DaemonGuard {
     child: Child,
 }
 
 impl DaemonGuard {
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     fn spawn(
         pumiced_bin: &Path,
         firecracker_bin: &Path,
@@ -135,10 +175,12 @@ impl DaemonGuard {
         sock_path: &Path,
         state_dir: &Path,
         log_path: &Path,
+        spare_pool_size: usize,
     ) -> Result<Self> {
         let log_file = std::fs::File::create(log_path)
             .with_context(|| format!("failed to create daemon log {}", log_path.display()))?;
         let log_err = log_file.try_clone()?;
+        let pool_str = spare_pool_size.to_string();
 
         let child = std::process::Command::new(pumiced_bin)
             .args([
@@ -153,7 +195,7 @@ impl DaemonGuard {
                     .to_str()
                     .context("non-UTF8 firecracker path")?,
                 "--spare-pool-size",
-                "4",
+                &pool_str,
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))
@@ -262,7 +304,6 @@ async fn run() -> Result<bool> {
     for (label, path) in [
         ("firecracker-bin", &mut args.firecracker_bin),
         ("pumiced-bin", &mut args.pumiced_bin),
-        ("pumice-bin", &mut args.pumice_bin),
         ("assets-dir", &mut args.assets_dir),
     ] {
         if !path.exists() {
@@ -270,6 +311,17 @@ async fn run() -> Result<bool> {
         }
         *path = std::fs::canonicalize(&*path)
             .with_context(|| format!("failed to canonicalize {label} {}", path.display()))?;
+    }
+
+    if let Some(pumice_bin) = &mut args.pumice_bin {
+        if !pumice_bin.exists() {
+            bail!("pumice-bin does not exist: {}", pumice_bin.display());
+        }
+        *pumice_bin = std::fs::canonicalize(&*pumice_bin).with_context(|| {
+            format!("failed to canonicalize pumice-bin {}", pumice_bin.display())
+        })?;
+    } else if !args.soak {
+        bail!("--pumice-bin (or PUMICE_CLI_BIN) is required in 6-gate mode");
     }
 
     if args.rootfs_fs == RootfsFsArg::Both && args.rootfs_path.is_some() {
@@ -285,6 +337,11 @@ async fn run() -> Result<bool> {
                 rootfs_path.display()
             )
         })?;
+    }
+
+    if args.soak {
+        let soak_cfg = build_soak_config(&args)?;
+        return run_soak_mode(&args, soak_cfg).await;
     }
 
     match args.rootfs_fs {
@@ -343,6 +400,187 @@ async fn run() -> Result<bool> {
     }
 }
 
+fn build_soak_config(args: &Args) -> Result<SoakConfig> {
+    if args.soak_concurrency == 0 {
+        bail!("--soak-concurrency must be >= 1");
+    }
+    if args.soak_iterations == Some(0) {
+        bail!("--soak-iterations must be >= 1");
+    }
+    if args.soak_duration_secs == Some(0) {
+        bail!("--soak-duration-secs must be >= 1");
+    }
+    let duration = match (args.soak_duration_secs, args.soak_iterations) {
+        (Some(secs), _) => Some(Duration::from_secs(secs)),
+        (None, None) => Some(Duration::from_secs(30)),
+        (None, Some(_)) => None,
+    };
+    Ok(SoakConfig {
+        concurrency: args.soak_concurrency,
+        duration,
+        iterations_per_worker: args.soak_iterations,
+        max_rss_drift_kib: args.soak_max_rss_drift_kib,
+        max_pss_drift_kib: args.soak_max_pss_drift_kib,
+    })
+}
+
+async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
+    match args.rootfs_fs {
+        RootfsFsArg::Both => {
+            validate_assets_selection(
+                &args.assets_dir,
+                SingleRootfsSelection::Specific(RootfsFs::Ext4),
+                None,
+            )
+            .context("ext4 asset pre-validation failed")?;
+            validate_assets_selection(
+                &args.assets_dir,
+                SingleRootfsSelection::Specific(RootfsFs::Erofs),
+                None,
+            )
+            .context("erofs asset pre-validation failed")?;
+
+            let ext4 = run_soak_single_fs(
+                args,
+                SingleRootfsSelection::Specific(RootfsFs::Ext4),
+                soak_cfg,
+            )
+            .await
+            .context("ext4 soak run failed")?;
+            let erofs = run_soak_single_fs(
+                args,
+                SingleRootfsSelection::Specific(RootfsFs::Erofs),
+                soak_cfg,
+            )
+            .await
+            .context("erofs soak run failed")?;
+            let passed = ext4.passed && erofs.passed;
+            let cmp = SoakComparisonReport {
+                ext4,
+                erofs,
+                passed,
+            };
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&cmp)?);
+            } else {
+                print_soak_report(&cmp.ext4);
+                print_soak_report(&cmp.erofs);
+            }
+            Ok(cmp.passed)
+        }
+        other => {
+            let selection = match other {
+                RootfsFsArg::Auto => SingleRootfsSelection::Auto,
+                RootfsFsArg::Ext4 => SingleRootfsSelection::Specific(RootfsFs::Ext4),
+                RootfsFsArg::Erofs => SingleRootfsSelection::Specific(RootfsFs::Erofs),
+                RootfsFsArg::Both => unreachable!("handled above"),
+            };
+            let report = run_soak_single_fs(args, selection, soak_cfg).await?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                print_soak_report(&report);
+            }
+            Ok(report.passed)
+        }
+    }
+}
+
+async fn run_soak_single_fs(
+    args: &Args,
+    selection: SingleRootfsSelection,
+    soak_cfg: SoakConfig,
+) -> Result<SoakReport> {
+    let tmp = tempfile::tempdir().context("failed to create soak bench tempdir")?;
+    let view_dir = tmp.path().join("assets-view");
+    let resolved = prepare_assets_view(
+        &args.assets_dir,
+        selection,
+        args.rootfs_path.as_deref(),
+        &view_dir,
+    )?;
+
+    let sock_path = tmp.path().join("run").join("pumiced.sock");
+    let state_dir = tmp.path().join("state");
+    let log_path = tmp.path().join("pumiced.log");
+    std::fs::create_dir_all(sock_path.parent().context("sock parent")?)?;
+
+    let spare_pool_size = soak_cfg.concurrency.clamp(4, 16);
+    let daemon = DaemonGuard::spawn(
+        &args.pumiced_bin,
+        &args.firecracker_bin,
+        &resolved.daemon_assets_dir,
+        &sock_path,
+        &state_dir,
+        &log_path,
+        spare_pool_size,
+    )?;
+    let pumiced_pid = daemon.pid();
+
+    let soak_res = async {
+        let host_loadavg_start = read_host_loadavg();
+        let mut client = wait_for_daemon(&sock_path, Duration::from_secs(10)).await?;
+        let caps = client
+            .get_capabilities(GetCapabilitiesRequest {})
+            .await?
+            .into_inner();
+        if !caps.kvm_available || !caps.assets_ready {
+            bail!(
+                "host prerequisites not met: kvm_available={} assets_ready={} caps={caps:?}",
+                caps.kvm_available,
+                caps.assets_ready
+            );
+        }
+
+        let (c0_id, guest_rootfs_verified) =
+            prepare_c0_baseline(&mut client, resolved.rootfs_fs).await?;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(client);
+
+        run_soak_suite(
+            &args.firecracker_bin,
+            &args.pumiced_bin,
+            &args.assets_dir,
+            &resolved,
+            guest_rootfs_verified,
+            host_loadavg_start,
+            &sock_path,
+            tmp.path(),
+            pumiced_pid,
+            &c0_id,
+            soak_cfg,
+        )
+        .await
+    }
+    .await;
+
+    daemon.shutdown();
+    let bench_zombies = find_zombie_descendants(&[std::process::id()]).unwrap_or_default();
+    if !bench_zombies.is_empty() {
+        bail!("leftover zombie child processes after daemon shutdown: {bench_zombies:?}");
+    }
+
+    match soak_res {
+        Ok(report) => Ok(report),
+        Err(err) => {
+            dump_daemon_log_tail(&log_path, resolved.rootfs_fs);
+            Err(err)
+        }
+    }
+}
+
+fn dump_daemon_log_tail(log_path: &Path, rootfs_fs: RootfsFs) {
+    if let Ok(log) = std::fs::read_to_string(log_path)
+        && !log.trim().is_empty()
+    {
+        let tail: Vec<&str> = log.lines().rev().take(40).collect();
+        eprintln!("=== pumiced.log tail ({rootfs_fs}) ===");
+        for line in tail.into_iter().rev() {
+            eprintln!("{line}");
+        }
+    }
+}
+
 async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<SuiteReport> {
     let tmp = tempfile::tempdir().context("failed to create bench tempdir")?;
     let view_dir = tmp.path().join("assets-view");
@@ -365,6 +603,7 @@ async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<
         &sock_path,
         &state_dir,
         &log_path,
+        4,
     )?;
 
     let suite_res = run_suite(args, &resolved, &sock_path, &state_dir, tmp.path()).await;
@@ -373,41 +612,16 @@ async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<
     match suite_res {
         Ok(report) => Ok(report),
         Err(err) => {
-            if let Ok(log) = std::fs::read_to_string(&log_path)
-                && !log.trim().is_empty()
-            {
-                let tail: Vec<&str> = log.lines().rev().take(40).collect();
-                eprintln!("=== pumiced.log tail ({}) ===", resolved.rootfs_fs);
-                for line in tail.into_iter().rev() {
-                    eprintln!("{line}");
-                }
-            }
+            dump_daemon_log_tail(&log_path, resolved.rootfs_fs);
             Err(err)
         }
     }
 }
 
-async fn run_suite(
-    args: &Args,
-    resolved: &ResolvedAssets,
-    sock_path: &Path,
-    state_dir: &Path,
-    work_root: &Path,
-) -> Result<SuiteReport> {
-    let host_loadavg_start = read_host_loadavg();
-    let mut client = wait_for_daemon(sock_path, Duration::from_secs(10)).await?;
-    let caps = client
-        .get_capabilities(GetCapabilitiesRequest {})
-        .await?
-        .into_inner();
-    if !caps.kvm_available || !caps.assets_ready {
-        bail!(
-            "host prerequisites not met: kvm_available={} assets_ready={} caps={caps:?}",
-            caps.kvm_available,
-            caps.assets_ready
-        );
-    }
-
+async fn prepare_c0_baseline(
+    client: &mut SandboxServiceClient<Channel>,
+    expected_fs: RootfsFs,
+) -> Result<(String, String)> {
     // Boot a single warm baseline sandbox (256 MiB RAM, 1 vCPU), seed C0 state + pre-warmed
     // background daemon, and capture warm baseline checkpoint C0.
     let created = client
@@ -432,7 +646,7 @@ async fn run_suite(
 
     // Confirm inside the live guest kernel that the requested rootfs filesystem actually mounted.
     let guest_rootfs_verified = run_command_ok(
-        &mut client,
+        client,
         &base_sb.id,
         vec![
             "/bin/sh".into(),
@@ -448,10 +662,10 @@ async fn run_suite(
     .await?
     .trim()
     .to_owned();
-    if guest_rootfs_verified != resolved.rootfs_fs.as_str() {
+    if guest_rootfs_verified != expected_fs.as_str() {
         bail!(
             "guest rootfs mismatch: expected '{}' but live guest reported {:?}",
-            resolved.rootfs_fs,
+            expected_fs,
             guest_rootfs_verified
         );
     }
@@ -459,7 +673,7 @@ async fn run_suite(
     // Prepare C0 fixture: baseline file, detached long-lived background daemon process, and
     // warm `/bin/echo` binary in guest page cache.
     let setup_out = run_command_ok(
-        &mut client,
+        client,
         &base_sb.id,
         vec![
             "/bin/sh".into(),
@@ -494,8 +708,39 @@ async fn run_suite(
         })
         .await?;
 
+    Ok((c0.id, guest_rootfs_verified))
+}
+
+async fn run_suite(
+    args: &Args,
+    resolved: &ResolvedAssets,
+    sock_path: &Path,
+    state_dir: &Path,
+    work_root: &Path,
+) -> Result<SuiteReport> {
+    let pumice_bin = args
+        .pumice_bin
+        .as_deref()
+        .context("--pumice-bin is required in 6-gate mode")?;
+    let host_loadavg_start = read_host_loadavg();
+    let mut client = wait_for_daemon(sock_path, Duration::from_secs(10)).await?;
+    let caps = client
+        .get_capabilities(GetCapabilitiesRequest {})
+        .await?
+        .into_inner();
+    if !caps.kvm_available || !caps.assets_ready {
+        bail!(
+            "host prerequisites not met: kvm_available={} assets_ready={} caps={caps:?}",
+            caps.kvm_available,
+            caps.assets_ready
+        );
+    }
+
+    let (c0_id, guest_rootfs_verified) =
+        prepare_c0_baseline(&mut client, resolved.rootfs_fs).await?;
+
     // Locate C0 snapshot + memory files on disk for direct VMM <-> agent Gate 1a ping RTT.
-    let c0_dir = state_dir.join("checkpoints").join(&c0.id);
+    let c0_dir = state_dir.join("checkpoints").join(&c0_id);
     let c0_snap = c0_dir.join("state.snap");
     let c0_mem = c0_dir.join("mem.bin");
 
@@ -513,7 +758,7 @@ async fn run_suite(
     let gate1 = run_gate1_control_plane(
         &mut client,
         &args.firecracker_bin,
-        &c0.id,
+        &c0_id,
         &c0_snap,
         &c0_mem,
         &params,
@@ -521,32 +766,32 @@ async fn run_suite(
     .await
     .context("Gate 1 failed")?;
 
-    let gate2 = run_gate2_warm_fork(&mut client, &c0.id, &params)
+    let gate2 = run_gate2_warm_fork(&mut client, &c0_id, &params)
         .await
         .context("Gate 2 failed")?;
 
-    let gate3 = run_gate3_rollback(&mut client, &c0.id, &params)
+    let gate3 = run_gate3_rollback(&mut client, &c0_id, &params)
         .await
         .context("Gate 3 failed")?;
 
-    let gate4 = run_gate4_idle_cpu(&mut client, &c0.id, &params)
+    let gate4 = run_gate4_idle_cpu(&mut client, &c0_id, &params)
         .await
         .context("Gate 4 failed")?;
 
-    let gate5 = run_gate5_concurrent_siblings(sock_path, &c0.id)
+    let gate5 = run_gate5_concurrent_siblings(sock_path, &c0_id)
         .await
         .context("Gate 5 failed")?;
 
     // Remove C0 before Gate 6 dogfooding so Gate 6 starts with a clean daemon.
     client
         .remove_checkpoint(RemoveCheckpointRequest {
-            checkpoint_id: c0.id,
+            checkpoint_id: c0_id,
             force: false,
             recursive: false,
         })
         .await?;
 
-    let gate6 = run_gate6_mcp_dogfood(&args.pumice_bin, sock_path, work_root)
+    let gate6 = run_gate6_mcp_dogfood(pumice_bin, sock_path, work_root)
         .await
         .context("Gate 6 failed")?;
 
@@ -562,7 +807,7 @@ async fn run_suite(
     Ok(SuiteReport {
         firecracker_bin: args.firecracker_bin.display().to_string(),
         pumiced_bin: args.pumiced_bin.display().to_string(),
-        pumice_bin: args.pumice_bin.display().to_string(),
+        pumice_bin: pumice_bin.display().to_string(),
         assets_dir: args.assets_dir.display().to_string(),
         rootfs_fs: resolved.rootfs_fs.as_str().to_owned(),
         rootfs_path: resolved.rootfs_path.display().to_string(),
@@ -765,4 +1010,44 @@ fn print_comparison_table(cmp: &ComparisonReport) {
             "ONE OR MORE GATES FAILED"
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_soak_flags_and_preserves_six_gate_defaults() {
+        let six_gate = Args::parse_from([
+            "pumice-bench",
+            "--firecracker-bin",
+            "/tmp/fc",
+            "--pumiced-bin",
+            "/tmp/pumiced",
+            "--pumice-bin",
+            "/tmp/pumice",
+        ]);
+        assert!(!six_gate.soak);
+        assert_eq!(six_gate.soak_concurrency, 4);
+        assert_eq!(six_gate.ping_runs, 200);
+
+        let soak = Args::parse_from([
+            "pumice-bench",
+            "--firecracker-bin",
+            "/tmp/fc",
+            "--pumiced-bin",
+            "/tmp/pumiced",
+            "--soak",
+            "--soak-concurrency",
+            "6",
+            "--soak-iterations",
+            "10",
+        ]);
+        assert!(soak.soak);
+        assert!(soak.pumice_bin.is_none());
+        let cfg = build_soak_config(&soak).unwrap();
+        assert_eq!(cfg.concurrency, 6);
+        assert_eq!(cfg.iterations_per_worker, Some(10));
+        assert!(cfg.duration.is_none());
+    }
 }
