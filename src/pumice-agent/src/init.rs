@@ -100,7 +100,9 @@ pub fn bootstrap_rootfs() -> io::Result<()> {
     ensure_default_env();
     apply_image_workdir(Path::new("/etc/pumice/workdir"));
     let _ = set_hostname("pumice");
-    let _ = bring_up_loopback();
+    if let Err(e) = bring_up_loopback() {
+        eprintln!("pumice-agent: loopback setup failed: {e}");
+    }
 
     Ok(())
 }

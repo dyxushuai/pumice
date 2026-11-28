@@ -12,7 +12,7 @@ use tracing::info;
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
 use crate::doctor::{VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets};
-use crate::proxy_manager::ValidatedNetworkSpec;
+use crate::proxy_manager::{GUEST_LOOPBACK_PROXY_URL, ValidatedNetworkSpec};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
 use crate::sandbox_state::{
     CreateSandboxParams, ForkSandboxParams, SandboxError, SandboxPhase, short_uuid,
@@ -247,9 +247,15 @@ impl SandboxManager {
         let mut default_env = verified.default_env.clone();
         default_env.extend(params.env);
         let proxy_reg = match network_spec {
-            Some(spec) => Some(self.proxies.register(&sandbox_id, spec).await?),
+            Some(spec) => Some(
+                self.proxies
+                    .register(&sandbox_id, spec)
+                    .await?
+                    .with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL),
+            ),
             None => None,
         };
+        let has_network = proxy_reg.is_some();
 
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
@@ -315,6 +321,9 @@ impl SandboxManager {
 
         match boot_res {
             Ok(console) => {
+                if has_network {
+                    console.set_net_open_handler(Some(self.proxies.net_open_handler(&sandbox_id)));
+                }
                 let mut info = self.mark_ready(&sandbox_id, console)?;
                 if let Some(ws_spec) = workspace_spec {
                     let ws_res: Result<SandboxInfo, SandboxError> = async {
@@ -400,7 +409,7 @@ impl SandboxManager {
 
         let proxy_reg = match network_spec {
             Some(spec) => match self.proxies.register(&sandbox_id, spec).await {
-                Ok(reg) => Some(reg),
+                Ok(reg) => Some(reg.with_guest_proxy_url(GUEST_LOOPBACK_PROXY_URL)),
                 Err(err) => {
                     self.checkpoints.release_ref(&cp.id);
                     return Err(err);
@@ -408,6 +417,7 @@ impl SandboxManager {
             },
             None => None,
         };
+        let has_network = proxy_reg.is_some();
 
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
@@ -478,6 +488,9 @@ impl SandboxManager {
 
         match fork_res {
             Ok(console) => {
+                if has_network {
+                    console.set_net_open_handler(Some(self.proxies.net_open_handler(&sandbox_id)));
+                }
                 let mut info = self.mark_ready(&sandbox_id, console)?;
                 if let Some(ws_spec) = workspace_spec {
                     let ws_res: Result<SandboxInfo, SandboxError> = async {

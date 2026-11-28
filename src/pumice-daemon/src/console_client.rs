@@ -4,6 +4,7 @@
 //! (`ExecCancel`, `Ping`, `ExecStart`, `CopyStart`) are queued on a high-priority channel so
 //! Port 0 control preempts active Port 1 bulk transfers.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,7 +23,7 @@ use tokio::task::JoinHandle;
 use crate::console_transport::{
     CREDIT_REPLENISH_THRESHOLD, CopyWireEvent, PendingTables, SharedState, run_reader, run_writer,
 };
-pub use crate::console_transport::{ConsoleClientError, ExecWireEvent};
+pub use crate::console_transport::{ConsoleClientError, ExecWireEvent, NetOpenHandler};
 
 /// Maximum single `CopyChunk` payload size sent by the daemon (64 KiB, well under 256 KiB cap).
 pub const COPY_CHUNK_SIZE: usize = 64 * 1024;
@@ -77,13 +78,17 @@ impl ConsoleClient {
         let (read_half, write_half) = stream.into_split();
         let (ctrl_tx, ctrl_rx) = mpsc::channel::<Vec<u8>>(128);
         let (data_tx, data_rx) = mpsc::channel::<Vec<u8>>(256);
+        let (closed_tx, _) = watch::channel(false);
         let (ready_tx, ready_rx) = watch::channel(None);
 
         let shared = Arc::new(SharedState {
             epoch_id: AtomicU64::new(initial_epoch),
             next_req_id: AtomicU64::new(1),
             pending: Mutex::new(PendingTables::default()),
+            tunnels: std::sync::Mutex::new(HashMap::new()),
+            net_open_handler: std::sync::RwLock::new(None),
             closed_reason: Mutex::new(None),
+            closed_tx,
             ready_tx,
         });
 
@@ -111,10 +116,30 @@ impl ConsoleClient {
         self.shared.epoch_id.load(Ordering::Acquire)
     }
 
+    /// Configure or clear the `NetOpen` host-proxy resolver for this console client.
+    ///
+    /// Passing `None` revokes tunnel opening (fail-closed) and aborts any active tunnel tasks.
+    pub fn set_net_open_handler(&self, handler: Option<NetOpenHandler>) {
+        let is_none = handler.is_none();
+        if let Ok(mut guard) = self.shared.net_open_handler.write() {
+            *guard = handler;
+        }
+        if is_none {
+            self.shared.abort_all_tunnels();
+        }
+    }
+
+    /// Return the current number of active multiplexed Port 1 proxy tunnel tasks.
+    #[must_use]
+    pub fn active_tunnel_count(&self) -> usize {
+        self.shared.tunnels.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
     /// Advance the active epoch ID (e.g., after `PUT /vm/rollback`) and fail any in-flight
     /// waiters from prior epochs.
     pub async fn advance_epoch(&self, new_epoch: u64) {
         self.shared.epoch_id.store(new_epoch, Ordering::Release);
+        self.shared.abort_all_tunnels();
         let mut pending = self.shared.pending.lock().await;
         for (_, tx) in pending.pings.drain() {
             let _ = tx.send(Err(ConsoleClientError::Other(
@@ -489,6 +514,8 @@ impl ConsoleClient {
 
 impl Drop for ConsoleClient {
     fn drop(&mut self) {
+        let _ = self.shared.closed_tx.send(true);
+        self.shared.abort_all_tunnels();
         self.reader_task.abort();
         self.writer_task.abort();
     }
@@ -512,9 +539,11 @@ async fn recv_copy_event(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pumice_proto::wire::{ExecExit, ExecExitStatus, Pong};
+    use pumice_proto::wire::{
+        ExecExit, ExecExitStatus, NetClose, NetCloseReason, NetData, NetOpen, NetOpenAck, Pong,
+    };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::UnixListener;
+    use tokio::net::{TcpListener, UnixListener};
 
     async fn read_one_frame(stream: &mut UnixStream, buf: &mut Vec<u8>) -> Frame {
         let mut tmp = [0u8; 8192];
@@ -938,5 +967,194 @@ mod tests {
         assert_eq!(data, b"chunk-before-ack");
         assert_eq!(done.bytes_transferred, 16);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tunnel_relays_traffic_enforces_fail_closed_and_aborts_on_rollback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock_path = tmp.path().join("ctrl.sock");
+        let console_listener = UnixListener::bind(&sock_path).unwrap();
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let (hold_tx, mut hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            // Connection 1: echo back everything received.
+            let (mut s1, _) = upstream_listener.accept().await.unwrap();
+            let mut body = Vec::new();
+            s1.read_to_end(&mut body).await.unwrap();
+            s1.write_all(&body).await.unwrap();
+            s1.shutdown().await.unwrap();
+
+            // Connection 2: stay open until rollback drops it.
+            let (mut s2, _) = upstream_listener.accept().await.unwrap();
+            let mut buf = [0u8; 32];
+            let n = s2.read(&mut buf).await.unwrap();
+            assert_eq!(n, 0, "expected host socket to close on rollback");
+            let _ = hold_tx.send(());
+        });
+
+        let accept_task = tokio::spawn(async move {
+            let (conn, _) = console_listener.accept().await.unwrap();
+            conn
+        });
+
+        let client = ConsoleClient::connect_with_retry(&sock_path, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let mut guest_conn = accept_task.await.unwrap();
+        let mut rx_buf = Vec::new();
+
+        // 1. Fail closed when NetOpenHandler is None.
+        write_frame(
+            &mut guest_conn,
+            Frame::new(
+                MsgType::NetOpen,
+                FLAG_NONE,
+                0,
+                1,
+                NetOpen {
+                    conn_id: 1,
+                    dst_port: 3128,
+                    initial_credit: 65_536,
+                }
+                .encode(),
+            )
+            .unwrap(),
+        )
+        .await;
+        let denied = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+        assert_eq!(denied.header.msg_type, MsgType::NetClose);
+        let denied_msg = NetClose::decode(&denied.payload).unwrap();
+        assert_eq!(denied_msg.conn_id, 1);
+        assert_eq!(denied_msg.reason, NetCloseReason::PolicyDenied);
+
+        // 2. Wire NetOpenHandler -> relay >256 KiB payload roundtrip with credit replenishment.
+        client.set_net_open_handler(Some(Arc::new(move || Some(upstream_addr))));
+        write_frame(
+            &mut guest_conn,
+            Frame::new(
+                MsgType::NetOpen,
+                FLAG_NONE,
+                0,
+                2,
+                NetOpen {
+                    conn_id: 2,
+                    dst_port: 3128,
+                    initial_credit: 64 * 1024,
+                }
+                .encode(),
+            )
+            .unwrap(),
+        )
+        .await;
+
+        let ack_frame = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+        assert_eq!(ack_frame.header.msg_type, MsgType::NetOpenAck);
+        let ack = NetOpenAck::decode(&ack_frame.payload).unwrap();
+        assert_eq!(ack.conn_id, 2);
+        assert!(ack.initial_credit > 0);
+
+        let payload: Vec<u8> = (0usize..(200 * 1024))
+            .map(|i| u8::try_from(i % 251).unwrap())
+            .collect();
+        let mut off = 0usize;
+        while off < payload.len() {
+            let chunk = (payload.len() - off).min(32 * 1024);
+            let is_last = off + chunk == payload.len();
+            let flags = if is_last { FLAG_EOF } else { FLAG_NONE };
+            write_frame(
+                &mut guest_conn,
+                Frame::new(
+                    MsgType::NetData,
+                    flags,
+                    0,
+                    2,
+                    NetData {
+                        conn_id: 2,
+                        credit_bytes: 0,
+                        data: payload[off..off + chunk].to_vec(),
+                    }
+                    .encode()
+                    .unwrap(),
+                )
+                .unwrap(),
+            )
+            .await;
+            off += chunk;
+        }
+
+        let mut echoed = Vec::new();
+        loop {
+            let f = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+            match f.header.msg_type {
+                MsgType::NetData => {
+                    let nd = NetData::decode(&f.payload).unwrap();
+                    assert_eq!(nd.conn_id, 2);
+                    echoed.extend_from_slice(&nd.data);
+                    if !nd.data.is_empty() {
+                        write_frame(
+                            &mut guest_conn,
+                            Frame::new(
+                                MsgType::NetData,
+                                FLAG_NONE,
+                                0,
+                                2,
+                                NetData {
+                                    conn_id: 2,
+                                    credit_bytes: u32::try_from(nd.data.len()).unwrap(),
+                                    data: Vec::new(),
+                                }
+                                .encode()
+                                .unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                    }
+                    if f.header.is_eof() {
+                        break;
+                    }
+                }
+                MsgType::NetClose => break,
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert_eq!(echoed, payload);
+        let close2 = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+        assert_eq!(close2.header.msg_type, MsgType::NetClose);
+        let close2_msg = NetClose::decode(&close2.payload).unwrap();
+        assert_eq!(close2_msg.conn_id, 2);
+        assert_eq!(close2_msg.reason, NetCloseReason::Normal);
+
+        // 3. Rollback (advance_epoch) aborts active tunnel tasks cleanly.
+        write_frame(
+            &mut guest_conn,
+            Frame::new(
+                MsgType::NetOpen,
+                FLAG_NONE,
+                0,
+                3,
+                NetOpen {
+                    conn_id: 3,
+                    dst_port: 3128,
+                    initial_credit: 64 * 1024,
+                }
+                .encode(),
+            )
+            .unwrap(),
+        )
+        .await;
+        let ack3 = read_one_frame(&mut guest_conn, &mut rx_buf).await;
+        assert_eq!(ack3.header.msg_type, MsgType::NetOpenAck);
+        assert_eq!(client.active_tunnel_count(), 1);
+
+        client.advance_epoch(1).await;
+        assert_eq!(client.active_tunnel_count(), 0);
+        tokio::time::timeout(Duration::from_secs(2), &mut hold_rx)
+            .await
+            .unwrap()
+            .unwrap();
+        server_task.await.unwrap();
     }
 }

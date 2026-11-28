@@ -8,21 +8,25 @@ mod copy;
 mod exec;
 mod init;
 mod transport;
+mod tunnel;
 
 use std::io;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::ptr;
 use std::time::Duration;
 
 use pumice_proto::wire::{
-    AgentReady, CopyStart, ErrorCode, ErrorPayload, ExecCancel, ExecStart, FLAG_NONE, FlowCredit,
-    Frame, MsgType, PROTOCOL_VERSION, Ping, Pong,
+    AgentReady, CopyStart, DEFAULT_PROXY_LISTEN_PORT, ErrorCode, ErrorPayload, ExecCancel,
+    ExecStart, FLAG_NONE, FlowCredit, Frame, MsgType, NetClose, NetData, NetOpenAck,
+    PROTOCOL_VERSION, Ping, Pong,
 };
 
 use crate::copy::CopyManager;
 use crate::exec::{ExecManager, epoll_add};
 use crate::transport::PortChannel;
+use crate::tunnel::{TunnelManager, parse_ipv4_socket_addr};
 
 const DEFAULT_CTRL_PATH: &str = "/dev/vport0p0";
 const DEFAULT_DATA_PATH: &str = "/dev/vport0p1";
@@ -37,6 +41,8 @@ struct Config {
     data_path: Option<PathBuf>,
     ctrl_fd: Option<RawFd>,
     data_fd: Option<RawFd>,
+    proxy_listen: Option<SocketAddrV4>,
+    proxy_fd: Option<RawFd>,
 }
 
 fn parse_args() -> Result<Config, String> {
@@ -63,6 +69,17 @@ fn parse_args() -> Result<Config, String> {
                 let v = args.next().ok_or("--data-fd requires an integer fd")?;
                 let fd: RawFd = v.parse().map_err(|_| "invalid --data-fd")?;
                 cfg.data_fd = Some(fd);
+            }
+            "--proxy-listen" => {
+                let v = args
+                    .next()
+                    .ok_or("--proxy-listen requires an IPv4 socket address")?;
+                cfg.proxy_listen = Some(parse_ipv4_socket_addr(&v)?);
+            }
+            "--proxy-fd" => {
+                let v = args.next().ok_or("--proxy-fd requires an integer fd")?;
+                let fd: RawFd = v.parse().map_err(|_| "invalid --proxy-fd")?;
+                cfg.proxy_fd = Some(fd);
             }
             other => return Err(format!("unknown argument: {other}")),
         }
@@ -165,6 +182,20 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
 
     let mut exec_mgr = ExecManager::new();
     let mut copy_mgr = CopyManager::new();
+    let mut tunnel_mgr = match cfg.proxy_fd {
+        Some(fd) => {
+            // SAFETY: caller passed an open listening IPv4 TCP socket FD via --proxy-fd.
+            unsafe { TunnelManager::from_listener_fd(ep_raw, fd)? }
+        }
+        None => match cfg.proxy_listen {
+            Some(addr) => TunnelManager::bind_ipv4(ep_raw, addr)?,
+            None if !cfg.no_init => TunnelManager::bind_ipv4(
+                ep_raw,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, DEFAULT_PROXY_LISTEN_PORT),
+            )?,
+            None => TunnelManager::disabled(),
+        },
+    };
     let mut current_epoch: u64 = 0;
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     // Adaptive guest-side spin-then-park window (Plan R8): stay hot for 150 us after
@@ -256,6 +287,9 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
                         );
                     }
                     for frame in frames {
+                        if frame.header.epoch_id > current_epoch {
+                            tunnel_mgr.close_stale_epoch(ep_raw, frame.header.epoch_id);
+                        }
                         current_epoch = frame.header.epoch_id;
                         dispatch_control_frame(
                             ep_raw,
@@ -270,7 +304,7 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
             }
         }
 
-        // Phase 2: Service SIGCHLD (reap all children), Port 1 (data), and child pipes.
+        // Phase 2: Service SIGCHLD (reap all children), Port 1 (data), child pipes, and tunnels.
         for ev in &events[..count] {
             let fd = RawFd::try_from(ev.u64).unwrap_or(-1);
             if fd == ctrl_raw {
@@ -283,6 +317,7 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
                 if (ev.events & (libc::EPOLLOUT as u32)) != 0 {
                     let _ = data.flush_tx();
                     exec_mgr.maybe_resume_pipes(ep_raw, &data);
+                    tunnel_mgr.maybe_resume_tunnels(ep_raw, &data);
                 }
                 if (ev.events & ((libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32)) != 0 {
                     let (frames, errors) = data.read_frames();
@@ -302,12 +337,18 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
                             &mut data,
                             &mut exec_mgr,
                             &mut copy_mgr,
+                            &mut tunnel_mgr,
+                            current_epoch,
                             frame,
                         );
                     }
                 }
+            } else if tunnel_mgr.listener_fd() == Some(fd) {
+                tunnel_mgr.handle_accept(ep_raw, &mut data, current_epoch);
             } else if let Some((req_id, kind)) = exec_mgr.lookup_pipe_fd(fd) {
                 exec_mgr.handle_pipe_event(ep_raw, &mut ctrl, &mut data, req_id, kind);
+            } else if let Some(conn_id) = tunnel_mgr.lookup_conn_fd(fd) {
+                tunnel_mgr.handle_conn_event(ep_raw, &mut data, conn_id, ev.events);
             }
         }
 
@@ -316,6 +357,7 @@ fn run_agent(cfg: &Config, is_pid1: bool) -> io::Result<()> {
         let _ = ctrl.flush_tx();
         let _ = data.flush_tx();
         exec_mgr.maybe_resume_pipes(ep_raw, &data);
+        tunnel_mgr.maybe_resume_tunnels(ep_raw, &data);
 
         // In host-test mode (--no-init / non-PID-1), exit cleanly when the control peer closes.
         if !is_pid1 && ctrl.peer_eof() {
@@ -411,16 +453,20 @@ fn dispatch_control_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dispatch_data_frame(
     epoll_fd: RawFd,
     ctrl: &mut PortChannel,
     data: &mut PortChannel,
     exec_mgr: &mut ExecManager,
     copy_mgr: &mut CopyManager,
+    tunnel_mgr: &mut TunnelManager,
+    current_epoch: u64,
     frame: Frame,
 ) {
     let epoch_id = frame.header.epoch_id;
     let req_id = frame.header.req_id;
+    let is_eof = frame.header.is_eof();
 
     match frame.header.msg_type {
         MsgType::CopyChunk => copy_mgr.handle_chunk(ctrl, data, frame),
@@ -428,6 +474,42 @@ fn dispatch_data_frame(
             Ok(fc) => {
                 exec_mgr.add_flow_credit(epoll_fd, data, req_id, fc.credit_bytes);
                 copy_mgr.add_flow_credit(req_id, fc.credit_bytes);
+            }
+            Err(e) => send_wire_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidFrame,
+                &e.to_string(),
+            ),
+        },
+        MsgType::NetOpenAck => match NetOpenAck::decode(&frame.payload) {
+            Ok(ack) => {
+                tunnel_mgr.handle_net_open_ack(epoll_fd, data, current_epoch, epoch_id, ack);
+            }
+            Err(e) => send_wire_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidFrame,
+                &e.to_string(),
+            ),
+        },
+        MsgType::NetData => match NetData::decode(&frame.payload) {
+            Ok(msg) => {
+                tunnel_mgr.handle_net_data(epoll_fd, data, current_epoch, epoch_id, is_eof, msg);
+            }
+            Err(e) => send_wire_error(
+                ctrl,
+                epoch_id,
+                req_id,
+                ErrorCode::InvalidFrame,
+                &e.to_string(),
+            ),
+        },
+        MsgType::NetClose => match NetClose::decode(&frame.payload) {
+            Ok(msg) => {
+                tunnel_mgr.handle_net_close(epoll_fd, current_epoch, epoch_id, msg);
             }
             Err(e) => send_wire_error(
                 ctrl,

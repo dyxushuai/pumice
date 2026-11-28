@@ -8,6 +8,8 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -20,7 +22,8 @@ use flate2::write::GzEncoder;
 use pumice_proto::wire::{
     AgentReady, CancelReason, CopyAck, CopyDirection, CopyDone, CopyFormat, CopyStart, ErrorCode,
     ErrorPayload, ExecCancel, ExecExit, ExecExitStatus, ExecStart, FLAG_EOF, FLAG_NONE, FlowCredit,
-    Frame, MsgType, PROTOCOL_VERSION, Ping, Pong,
+    Frame, MsgType, NetClose, NetCloseReason, NetData, NetOpen, NetOpenAck, PROTOCOL_VERSION, Ping,
+    Pong,
 };
 
 struct TestHarness {
@@ -109,6 +112,66 @@ impl TestHarness {
         assert_eq!(ready.pid, harness.child.id());
 
         harness
+    }
+
+    fn spawn_with_proxy(tag: &str) -> (Self, u16) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = listener.local_addr().unwrap().port();
+        let proxy_raw_fd = listener.as_raw_fd();
+        // Clear FD_CLOEXEC so the child agent inherits the pre-bound listener socket.
+        // SAFETY: `proxy_raw_fd` is a valid open socket owned by `listener`.
+        unsafe {
+            let flags = libc::fcntl(proxy_raw_fd, libc::F_GETFD);
+            assert!(flags >= 0);
+            assert_eq!(
+                libc::fcntl(proxy_raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC),
+                0
+            );
+        }
+
+        let dir = TempDir::new(tag);
+        let ctrl_path = dir.path().join("vport0p0.sock");
+        let data_path = dir.path().join("vport0p1.sock");
+
+        let ctrl_listener = UnixListener::bind(&ctrl_path).unwrap();
+        let data_listener = UnixListener::bind(&data_path).unwrap();
+
+        let bin = env!("CARGO_BIN_EXE_pumice-agent");
+        let child = Command::new(bin)
+            .arg("--no-init")
+            .arg("--subreaper")
+            .arg("--ctrl-path")
+            .arg(&ctrl_path)
+            .arg("--data-path")
+            .arg(&data_path)
+            .arg("--proxy-fd")
+            .arg(proxy_raw_fd.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn pumice-agent");
+        drop(listener);
+
+        let (ctrl, _) = ctrl_listener.accept().expect("accept ctrl");
+        let (data, _) = data_listener.accept().expect("accept data");
+        ctrl.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        data.set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+
+        let mut harness = Self {
+            _dir: dir,
+            child,
+            ctrl,
+            data,
+            ctrl_rx: Vec::new(),
+            data_rx: Vec::new(),
+        };
+
+        let ready_frame = harness.recv_ctrl(Duration::from_secs(2));
+        assert_eq!(ready_frame.header.msg_type, MsgType::AgentReady);
+        (harness, proxy_port)
     }
 
     fn send_ctrl(&mut self, frame: &Frame) {
@@ -805,4 +868,168 @@ fn malformed_wire_frames_resync_without_crashing_agent() {
         }
     }
     assert!(saw_error && saw_pong);
+}
+
+#[test]
+fn proxy_tunnel_multiplexes_tcp_enforces_credit_and_fail_closed() {
+    let (mut h, proxy_port) = TestHarness::spawn_with_proxy("tunnel");
+
+    // Advance epoch to 3 via Ping.
+    h.send_ctrl(&Frame::new(MsgType::Ping, FLAG_NONE, 3, 1, Ping { nonce: 11 }.encode()).unwrap());
+    let pong = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(pong.header.epoch_id, 3);
+
+    // Connect two concurrent TCP clients to the agent's loopback proxy listener.
+    let mut c1 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    c1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut c2 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    c2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+    let mut opens = Vec::new();
+    for _ in 0..2 {
+        let f = h
+            .try_recv_data(Duration::from_secs(2))
+            .expect("expected NetOpen");
+        assert_eq!(f.header.msg_type, MsgType::NetOpen);
+        assert_eq!(f.header.epoch_id, 3);
+        let open = NetOpen::decode(&f.payload).unwrap();
+        assert_eq!(open.dst_port, proxy_port);
+        assert!(open.initial_credit > 0);
+        opens.push(open);
+    }
+    let conn1 = opens[0].conn_id;
+    let conn2 = opens[1].conn_id;
+    assert_ne!(conn1, conn2);
+
+    // Fail-closed: deny conn2 with NetClose(PolicyDenied).
+    h.send_data(
+        &Frame::new(
+            MsgType::NetClose,
+            FLAG_NONE,
+            3,
+            u64::from(conn2),
+            NetClose {
+                conn_id: conn2,
+                reason: NetCloseReason::PolicyDenied,
+                message: "denied".into(),
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    let mut tmp = [0u8; 64];
+    let c2_read = c2.read(&mut tmp);
+    assert!(matches!(c2_read, Ok(0) | Err(_)));
+
+    // Allow conn1 with NetOpenAck and send HTTP request + EOF.
+    h.send_data(
+        &Frame::new(
+            MsgType::NetOpenAck,
+            FLAG_NONE,
+            3,
+            u64::from(conn1),
+            NetOpenAck {
+                conn_id: conn1,
+                initial_credit: 64 * 1024,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let req = b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n";
+    c1.write_all(req).unwrap();
+    c1.shutdown(std::net::Shutdown::Write).unwrap();
+
+    let mut req_seen = Vec::new();
+    let mut saw_req_eof = false;
+    while !saw_req_eof {
+        let f = h
+            .try_recv_data(Duration::from_secs(2))
+            .expect("expected NetData from guest");
+        assert_eq!(f.header.msg_type, MsgType::NetData);
+        assert_eq!(f.header.epoch_id, 3);
+        let nd = NetData::decode(&f.payload).unwrap();
+        assert_eq!(nd.conn_id, conn1);
+        req_seen.extend_from_slice(&nd.data);
+        if f.header.is_eof() {
+            saw_req_eof = true;
+        }
+    }
+    assert_eq!(req_seen, req);
+
+    // Stream a >300 KiB response back to guest, respecting guest's initial_credit via credit
+    // replenishments sent by the agent.
+    let resp_payload: Vec<u8> = (0usize..(320 * 1024))
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let reader_thread = std::thread::spawn(move || {
+        let mut got = Vec::new();
+        c1.read_to_end(&mut got).unwrap();
+        got
+    });
+
+    let mut peer_credit = opens[0].initial_credit as usize;
+    let mut offset = 0usize;
+    let mut saw_credit_replenish = false;
+    while offset < resp_payload.len() {
+        while peer_credit == 0 {
+            let cf = h
+                .try_recv_data(Duration::from_secs(2))
+                .expect("expected credit replenishment NetData from agent");
+            assert_eq!(cf.header.msg_type, MsgType::NetData);
+            let nd = NetData::decode(&cf.payload).unwrap();
+            assert_eq!(nd.conn_id, conn1);
+            assert!(nd.credit_bytes > 0);
+            peer_credit += nd.credit_bytes as usize;
+            saw_credit_replenish = true;
+        }
+        let chunk = (resp_payload.len() - offset)
+            .min(32 * 1024)
+            .min(peer_credit);
+        let is_last = offset + chunk == resp_payload.len();
+        let flags = if is_last { FLAG_EOF } else { FLAG_NONE };
+        h.send_data(
+            &Frame::new(
+                MsgType::NetData,
+                flags,
+                3,
+                u64::from(conn1),
+                NetData {
+                    conn_id: conn1,
+                    credit_bytes: 0,
+                    data: resp_payload[offset..offset + chunk].to_vec(),
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+        offset += chunk;
+        peer_credit -= chunk;
+    }
+
+    let got = reader_thread.join().unwrap();
+    assert_eq!(got, resp_payload);
+    assert!(saw_credit_replenish);
+
+    // Stale epoch close check: open a third client at epoch 3, then send Ping at epoch 4.
+    let mut c3 = TcpStream::connect(("127.0.0.1", proxy_port)).unwrap();
+    c3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut open3 = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while open3.is_none() && Instant::now() < deadline {
+        if let Some(f) = h.try_recv_data(Duration::from_millis(100))
+            && f.header.msg_type == MsgType::NetOpen
+        {
+            open3 = Some(NetOpen::decode(&f.payload).unwrap());
+        }
+    }
+    assert!(open3.is_some());
+
+    h.send_ctrl(&Frame::new(MsgType::Ping, FLAG_NONE, 4, 2, Ping { nonce: 22 }.encode()).unwrap());
+    let pong4 = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(pong4.header.epoch_id, 4);
+    let c3_res = c3.read(&mut tmp);
+    assert!(matches!(c3_res, Ok(0) | Err(_)));
 }

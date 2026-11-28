@@ -49,6 +49,15 @@ pub const PORT_DATA: u8 = 1;
 /// Default initial Port 1 byte credit when a sender passes `0`.
 pub const DEFAULT_FLOW_CREDIT: u32 = 512 * 1024;
 
+/// Default per-connection credit for Port 1 proxy tunnel streams (256 KiB).
+pub const DEFAULT_NET_CREDIT: u32 = 256 * 1024;
+
+/// Maximum `NetData` payload data slice per frame (64 KiB, well under 256 KiB frame cap).
+pub const MAX_NET_DATA_CHUNK: usize = 64 * 1024;
+
+/// Default guest loopback HTTP proxy port (`127.0.0.1:3128`).
+pub const DEFAULT_PROXY_LISTEN_PORT: u16 = 3128;
+
 /// Defensive cap on collection counts inside decoded control payloads.
 const MAX_COLLECTION_LEN: usize = 4096;
 
@@ -123,6 +132,10 @@ pub enum MsgType {
     ExecStderr = 0x21,
     CopyChunk = 0x22,
     FlowCredit = 0x23,
+    NetOpen = 0x24,
+    NetOpenAck = 0x25,
+    NetData = 0x26,
+    NetClose = 0x27,
 }
 
 impl MsgType {
@@ -168,6 +181,10 @@ impl TryFrom<u8> for MsgType {
             0x21 => Ok(Self::ExecStderr),
             0x22 => Ok(Self::CopyChunk),
             0x23 => Ok(Self::FlowCredit),
+            0x24 => Ok(Self::NetOpen),
+            0x25 => Ok(Self::NetOpenAck),
+            0x26 => Ok(Self::NetData),
+            0x27 => Ok(Self::NetClose),
             other => Err(WireError::UnknownMsgType(other)),
         }
     }
@@ -388,6 +405,11 @@ impl<'a> Reader<'a> {
 
     fn read_u8(&mut self) -> Result<u8, WireError> {
         Ok(self.take(1)?[0])
+    }
+
+    fn read_u16(&mut self) -> Result<u16, WireError> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
     fn read_u32(&mut self) -> Result<u32, WireError> {
@@ -928,6 +950,171 @@ impl FlowCredit {
     }
 }
 
+/// `MsgType::NetOpen` (guest -> host on Port 1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetOpen {
+    pub conn_id: u32,
+    pub dst_port: u16,
+    pub initial_credit: u32,
+}
+
+impl NetOpen {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(10);
+        out.extend_from_slice(&self.conn_id.to_le_bytes());
+        out.extend_from_slice(&self.dst_port.to_le_bytes());
+        out.extend_from_slice(&self.initial_credit.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let conn_id = r.read_u32()?;
+        let dst_port = r.read_u16()?;
+        let initial_credit = r.read_u32()?;
+        r.finish()?;
+        Ok(Self {
+            conn_id,
+            dst_port,
+            initial_credit,
+        })
+    }
+}
+
+/// `MsgType::NetOpenAck` (host -> guest on Port 1)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetOpenAck {
+    pub conn_id: u32,
+    pub initial_credit: u32,
+}
+
+impl NetOpenAck {
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8);
+        out.extend_from_slice(&self.conn_id.to_le_bytes());
+        out.extend_from_slice(&self.initial_credit.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let conn_id = r.read_u32()?;
+        let initial_credit = r.read_u32()?;
+        r.finish()?;
+        Ok(Self {
+            conn_id,
+            initial_credit,
+        })
+    }
+}
+
+/// `MsgType::NetData` (bidirectional on Port 1)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetData {
+    pub conn_id: u32,
+    pub credit_bytes: u32,
+    pub data: Vec<u8>,
+}
+
+impl NetData {
+    /// Fixed header prefix size inside a `NetData` payload (`conn_id` + `credit_bytes`).
+    pub const PREFIX_LEN: usize = 8;
+
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let total = Self::PREFIX_LEN.saturating_add(self.data.len());
+        let total_u32 = u32::try_from(total).map_err(|_| WireError::PayloadTooLarge(u32::MAX))?;
+        if total_u32 > MAX_FRAME_PAYLOAD {
+            return Err(WireError::PayloadTooLarge(total_u32));
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.conn_id.to_le_bytes());
+        out.extend_from_slice(&self.credit_bytes.to_le_bytes());
+        out.extend_from_slice(&self.data);
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let conn_id = r.read_u32()?;
+        let credit_bytes = r.read_u32()?;
+        let data = bytes[Self::PREFIX_LEN..].to_vec();
+        Ok(Self {
+            conn_id,
+            credit_bytes,
+            data,
+        })
+    }
+}
+
+/// Reason attached to a [`NetClose`] tunnel teardown frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NetCloseReason {
+    Normal = 0,
+    Reset = 1,
+    PolicyDenied = 2,
+    ConnectFailed = 3,
+    ResourceExhausted = 4,
+    EpochMismatch = 5,
+}
+
+impl TryFrom<u8> for NetCloseReason {
+    type Error = WireError;
+
+    fn try_from(value: u8) -> Result<Self, WireError> {
+        match value {
+            0 => Ok(Self::Normal),
+            1 => Ok(Self::Reset),
+            2 => Ok(Self::PolicyDenied),
+            3 => Ok(Self::ConnectFailed),
+            4 => Ok(Self::ResourceExhausted),
+            5 => Ok(Self::EpochMismatch),
+            other => Err(WireError::InvalidEnumValue(
+                "NetCloseReason",
+                u32::from(other),
+            )),
+        }
+    }
+}
+
+/// `MsgType::NetClose` (bidirectional on Port 1)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetClose {
+    pub conn_id: u32,
+    pub reason: NetCloseReason,
+    pub message: String,
+}
+
+impl NetClose {
+    pub fn encode(&self) -> Result<Vec<u8>, WireError> {
+        let total = 9usize.saturating_add(self.message.len());
+        let total_u32 = u32::try_from(total).map_err(|_| WireError::PayloadTooLarge(u32::MAX))?;
+        if total_u32 > MAX_FRAME_PAYLOAD {
+            return Err(WireError::PayloadTooLarge(total_u32));
+        }
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&self.conn_id.to_le_bytes());
+        out.push(self.reason as u8);
+        write_string(&mut out, &self.message)?;
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, WireError> {
+        let mut r = Reader::new(bytes);
+        let conn_id = r.read_u32()?;
+        let reason = NetCloseReason::try_from(r.read_u8()?)?;
+        let message = r.read_string()?;
+        r.finish()?;
+        Ok(Self {
+            conn_id,
+            reason,
+            message,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -984,6 +1171,10 @@ mod tests {
             MsgType::ExecStderr,
             MsgType::CopyChunk,
             MsgType::FlowCredit,
+            MsgType::NetOpen,
+            MsgType::NetOpenAck,
+            MsgType::NetData,
+            MsgType::NetClose,
         ];
         for mt in data {
             assert!(mt.is_data());
@@ -1073,6 +1264,58 @@ mod tests {
             credit_bytes: 65_536,
         };
         assert_eq!(FlowCredit::decode(&credit.encode()).unwrap(), credit);
+
+        let net_open = NetOpen {
+            conn_id: 7,
+            dst_port: DEFAULT_PROXY_LISTEN_PORT,
+            initial_credit: DEFAULT_NET_CREDIT,
+        };
+        assert_eq!(NetOpen::decode(&net_open.encode()).unwrap(), net_open);
+
+        let net_ack = NetOpenAck {
+            conn_id: 7,
+            initial_credit: DEFAULT_NET_CREDIT,
+        };
+        assert_eq!(NetOpenAck::decode(&net_ack.encode()).unwrap(), net_ack);
+
+        let net_data = NetData {
+            conn_id: 7,
+            credit_bytes: 65_536,
+            data: b"GET http://example.com/ HTTP/1.1\r\n\r\n".to_vec(),
+        };
+        assert_eq!(
+            NetData::decode(&net_data.encode().unwrap()).unwrap(),
+            net_data
+        );
+
+        let net_data_empty = NetData {
+            conn_id: 7,
+            credit_bytes: 0,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            NetData::decode(&net_data_empty.encode().unwrap()).unwrap(),
+            net_data_empty
+        );
+
+        for reason in [
+            NetCloseReason::Normal,
+            NetCloseReason::Reset,
+            NetCloseReason::PolicyDenied,
+            NetCloseReason::ConnectFailed,
+            NetCloseReason::ResourceExhausted,
+            NetCloseReason::EpochMismatch,
+        ] {
+            let net_close = NetClose {
+                conn_id: 7,
+                reason,
+                message: "closed".to_string(),
+            };
+            assert_eq!(
+                NetClose::decode(&net_close.encode().unwrap()).unwrap(),
+                net_close
+            );
+        }
     }
 
     #[test]
@@ -1171,7 +1414,22 @@ mod tests {
             let _ = CopyDone::decode(&buf);
             let _ = ErrorPayload::decode(&buf);
             let _ = FlowCredit::decode(&buf);
+            let _ = NetOpen::decode(&buf);
+            let _ = NetOpenAck::decode(&buf);
+            let _ = NetData::decode(&buf);
+            let _ = NetClose::decode(&buf);
         }
+
+        // Oversized NetData rejected
+        let oversized = NetData {
+            conn_id: 1,
+            credit_bytes: 0,
+            data: vec![0u8; MAX_FRAME_PAYLOAD as usize],
+        };
+        assert!(matches!(
+            oversized.encode(),
+            Err(WireError::PayloadTooLarge(_))
+        ));
 
         // Trailing bytes rejected
         let mut ping_bytes = Ping { nonce: 1 }.encode();

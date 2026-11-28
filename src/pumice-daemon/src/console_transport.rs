@@ -1,19 +1,32 @@
 //! Background frame reader/writer tasks and shared demux tables for [`crate::console_client::ConsoleClient`].
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use pumice_proto::wire::{
-    AgentReady, CopyAck, CopyDone, ErrorCode, ErrorPayload, ExecExit, FLAG_NONE, FlowCredit, Frame,
-    MsgType, Pong,
+    AgentReady, CopyAck, CopyDone, DEFAULT_NET_CREDIT, ErrorCode, ErrorPayload, ExecExit, FLAG_EOF,
+    FLAG_NONE, FlowCredit, Frame, MAX_NET_DATA_CHUNK, MsgType, NetClose, NetCloseReason, NetData,
+    NetOpen, NetOpenAck, Pong,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::AbortHandle;
 use tracing::{debug, trace, warn};
 
 /// Replenish `FlowCredit` to the guest after accumulating this many inbound Port 1 bytes.
 pub(crate) const CREDIT_REPLENISH_THRESHOLD: u32 = 64 * 1024;
+const MAX_CONCURRENT_TUNNELS: usize = 256;
+const HOST_NET_INITIAL_CREDIT: u32 = DEFAULT_NET_CREDIT;
+const TUNNEL_EVENT_QUEUE_CAP: usize = 1024;
+const NET_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Callback resolving the host `pumice-proxy` listener address for `NetOpen` (fail-closed `None`
+/// when networking is disabled or revoked).
+pub type NetOpenHandler = Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync>;
 
 /// Structured error returned by the guest agent or transport layer.
 #[derive(Debug, thiserror::Error)]
@@ -51,6 +64,22 @@ pub(crate) enum CopyWireEvent {
     Error(ErrorCode, String),
 }
 
+#[derive(Debug)]
+pub(crate) enum TunnelWireEvent {
+    Data {
+        credit_bytes: u32,
+        data: Vec<u8>,
+        eof: bool,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct ActiveTunnel {
+    pub(crate) epoch_id: u64,
+    pub(crate) tx: mpsc::Sender<TunnelWireEvent>,
+    pub(crate) abort_handle: AbortHandle,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct PendingTables {
     pub(crate) pings: HashMap<u64, oneshot::Sender<Result<u64, ConsoleClientError>>>,
@@ -58,13 +87,36 @@ pub(crate) struct PendingTables {
     pub(crate) copies: HashMap<u64, mpsc::Sender<CopyWireEvent>>,
 }
 
-#[derive(Debug)]
 pub(crate) struct SharedState {
     pub(crate) epoch_id: AtomicU64,
     pub(crate) next_req_id: AtomicU64,
     pub(crate) pending: Mutex<PendingTables>,
+    pub(crate) tunnels: std::sync::Mutex<HashMap<u32, ActiveTunnel>>,
+    pub(crate) net_open_handler: std::sync::RwLock<Option<NetOpenHandler>>,
     pub(crate) closed_reason: Mutex<Option<String>>,
+    pub(crate) closed_tx: watch::Sender<bool>,
     pub(crate) ready_tx: watch::Sender<Option<AgentReady>>,
+}
+
+impl std::fmt::Debug for SharedState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let tunnel_count = self.tunnels.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("SharedState")
+            .field("epoch_id", &self.epoch_id)
+            .field("next_req_id", &self.next_req_id)
+            .field("active_tunnels", &tunnel_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SharedState {
+    pub(crate) fn abort_all_tunnels(&self) {
+        if let Ok(mut guard) = self.tunnels.lock() {
+            for (_, entry) in guard.drain() {
+                entry.abort_handle.abort();
+            }
+        }
+    }
 }
 
 pub(crate) async fn run_writer(
@@ -140,7 +192,7 @@ pub(crate) async fn run_reader(
 }
 
 async fn dispatch_frame(
-    shared: &SharedState,
+    shared: &Arc<SharedState>,
     data_tx: &mpsc::Sender<Vec<u8>>,
     exec_uncredited: &mut HashMap<u64, u32>,
     frame: Frame,
@@ -287,11 +339,421 @@ async fn dispatch_frame(
             }
             Err(err) => warn!(error = %err, "failed to decode ErrorPayload"),
         },
+        MsgType::NetOpen => match NetOpen::decode(&frame.payload) {
+            Ok(open) => {
+                let frame_epoch = frame.header.epoch_id;
+                let conn_id = open.conn_id;
+                let handler = shared.net_open_handler.read().ok().and_then(|g| g.clone());
+                let Some(proxy_addr) = handler.and_then(|f| f()) else {
+                    send_net_close_try(
+                        data_tx,
+                        frame_epoch,
+                        conn_id,
+                        NetCloseReason::PolicyDenied,
+                        "egress networking disabled or revoked",
+                    );
+                    return;
+                };
+
+                let (tx, rx) = mpsc::channel(TUNNEL_EVENT_QUEUE_CAP);
+                let mut tunnels = shared.tunnels.lock().expect("tunnels lock poisoned");
+                if conn_id == 0 || tunnels.contains_key(&conn_id) {
+                    drop(tunnels);
+                    send_net_close_try(
+                        data_tx,
+                        frame_epoch,
+                        conn_id,
+                        NetCloseReason::Reset,
+                        "invalid or duplicate conn_id",
+                    );
+                    return;
+                }
+                if tunnels.len() >= MAX_CONCURRENT_TUNNELS {
+                    drop(tunnels);
+                    send_net_close_try(
+                        data_tx,
+                        frame_epoch,
+                        conn_id,
+                        NetCloseReason::ResourceExhausted,
+                        "concurrent tunnel limit reached",
+                    );
+                    return;
+                }
+
+                let join_handle = tokio::spawn(run_host_tunnel(
+                    Arc::clone(shared),
+                    data_tx.clone(),
+                    conn_id,
+                    frame_epoch,
+                    open.initial_credit,
+                    proxy_addr,
+                    rx,
+                ));
+                tunnels.insert(
+                    conn_id,
+                    ActiveTunnel {
+                        epoch_id: frame_epoch,
+                        tx,
+                        abort_handle: join_handle.abort_handle(),
+                    },
+                );
+            }
+            Err(err) => warn!(error = %err, "failed to decode NetOpen"),
+        },
+        MsgType::NetData => match NetData::decode(&frame.payload) {
+            Ok(msg) => {
+                let frame_epoch = frame.header.epoch_id;
+                let is_eof = frame.header.is_eof();
+                let conn_id = msg.conn_id;
+                let tx_opt = {
+                    let tunnels = shared.tunnels.lock().expect("tunnels lock poisoned");
+                    tunnels
+                        .get(&conn_id)
+                        .and_then(|entry| (frame_epoch >= entry.epoch_id).then(|| entry.tx.clone()))
+                };
+                if let Some(tx) = tx_opt
+                    && let Err(mpsc::error::TrySendError::Full(_)) =
+                        tx.try_send(TunnelWireEvent::Data {
+                            credit_bytes: msg.credit_bytes,
+                            data: msg.data,
+                            eof: is_eof,
+                        })
+                {
+                    let removed = shared
+                        .tunnels
+                        .lock()
+                        .expect("tunnels lock poisoned")
+                        .remove(&conn_id);
+                    if let Some(entry) = removed {
+                        entry.abort_handle.abort();
+                    }
+                    send_net_close_try(
+                        data_tx,
+                        frame_epoch,
+                        conn_id,
+                        NetCloseReason::ResourceExhausted,
+                        "host tunnel inbound queue overflow",
+                    );
+                }
+            }
+            Err(err) => warn!(error = %err, "failed to decode NetData"),
+        },
+        MsgType::NetClose => match NetClose::decode(&frame.payload) {
+            Ok(msg) => {
+                let frame_epoch = frame.header.epoch_id;
+                let removed = {
+                    let mut tunnels = shared.tunnels.lock().expect("tunnels lock poisoned");
+                    if tunnels
+                        .get(&msg.conn_id)
+                        .is_some_and(|e| frame_epoch >= e.epoch_id)
+                    {
+                        tunnels.remove(&msg.conn_id)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = removed
+                    && msg.reason != NetCloseReason::Normal
+                {
+                    entry.abort_handle.abort();
+                }
+            }
+            Err(err) => warn!(error = %err, "failed to decode NetClose"),
+        },
         other => trace!(?other, req_id, "ignoring host-originated frame type on RX"),
     }
 }
 
+async fn run_host_tunnel(
+    shared: Arc<SharedState>,
+    data_tx: mpsc::Sender<Vec<u8>>,
+    conn_id: u32,
+    epoch_id: u64,
+    guest_initial_credit: u32,
+    proxy_addr: SocketAddr,
+    mut rx: mpsc::Receiver<TunnelWireEvent>,
+) {
+    let mut closed_rx = shared.closed_tx.subscribe();
+    let stream =
+        match tokio::time::timeout(NET_CONNECT_TIMEOUT, TcpStream::connect(proxy_addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                cleanup_tunnel_entry(&shared, conn_id, epoch_id);
+                let _ = send_net_close_async(
+                    &data_tx,
+                    epoch_id,
+                    conn_id,
+                    NetCloseReason::ConnectFailed,
+                    &err.to_string(),
+                )
+                .await;
+                return;
+            }
+            Err(_) => {
+                cleanup_tunnel_entry(&shared, conn_id, epoch_id);
+                let _ = send_net_close_async(
+                    &data_tx,
+                    epoch_id,
+                    conn_id,
+                    NetCloseReason::ConnectFailed,
+                    "host proxy connect timed out",
+                )
+                .await;
+                return;
+            }
+        };
+    let _ = stream.set_nodelay(true);
+
+    if *closed_rx.borrow() || shared.epoch_id.load(Ordering::Acquire) > epoch_id {
+        cleanup_tunnel_entry(&shared, conn_id, epoch_id);
+        return;
+    }
+
+    let ack = NetOpenAck {
+        conn_id,
+        initial_credit: HOST_NET_INITIAL_CREDIT,
+    };
+    if !send_frame_async(
+        &data_tx,
+        MsgType::NetOpenAck,
+        FLAG_NONE,
+        epoch_id,
+        u64::from(conn_id),
+        ack.encode(),
+    )
+    .await
+    {
+        cleanup_tunnel_entry(&shared, conn_id, epoch_id);
+        return;
+    }
+
+    let (mut tcp_read, mut tcp_write) = stream.into_split();
+    let mut peer_credit: u32 = if guest_initial_credit == 0 {
+        DEFAULT_NET_CREDIT
+    } else {
+        guest_initial_credit.min(1024 * 1024)
+    };
+    let mut host_uncredited: u32 = 0;
+    let mut tcp_read_eof = false;
+    let mut guest_write_eof = false;
+    let mut read_buf = vec![0u8; MAX_NET_DATA_CHUNK];
+
+    loop {
+        if tcp_read_eof && guest_write_eof {
+            let _ =
+                send_net_close_async(&data_tx, epoch_id, conn_id, NetCloseReason::Normal, "").await;
+            break;
+        }
+        if shared.epoch_id.load(Ordering::Acquire) > epoch_id {
+            break;
+        }
+
+        tokio::select! {
+            biased;
+            changed = closed_rx.changed() => {
+                if changed.is_err() || *closed_rx.borrow() {
+                    break;
+                }
+            }
+            ev = rx.recv() => {
+                match ev {
+                    Some(TunnelWireEvent::Data { credit_bytes, data, eof }) => {
+                        peer_credit = peer_credit.saturating_add(credit_bytes);
+                        if !guest_write_eof && !data.is_empty() {
+                            let len_u32 = u32::try_from(data.len()).unwrap_or(u32::MAX);
+                            if let Err(err) = tcp_write.write_all(&data).await {
+                                let _ = send_net_close_async(
+                                    &data_tx,
+                                    epoch_id,
+                                    conn_id,
+                                    NetCloseReason::Reset,
+                                    &err.to_string(),
+                                )
+                                .await;
+                                break;
+                            }
+                            host_uncredited = host_uncredited.saturating_add(len_u32);
+                            if !eof && host_uncredited >= CREDIT_REPLENISH_THRESHOLD {
+                                let grant = std::mem::take(&mut host_uncredited);
+                                let payload = NetData {
+                                    conn_id,
+                                    credit_bytes: grant,
+                                    data: Vec::new(),
+                                };
+                                if let Ok(encoded) = payload.encode()
+                                    && !send_frame_async(
+                                        &data_tx,
+                                        MsgType::NetData,
+                                        FLAG_NONE,
+                                        epoch_id,
+                                        u64::from(conn_id),
+                                        encoded,
+                                    )
+                                    .await
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        if eof && !guest_write_eof {
+                            guest_write_eof = true;
+                            let _ = tcp_write.shutdown().await;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            read_res = async {
+                let max_read = usize::try_from(peer_credit)
+                    .unwrap_or(MAX_NET_DATA_CHUNK)
+                    .min(MAX_NET_DATA_CHUNK);
+                tcp_read.read(&mut read_buf[..max_read]).await
+            }, if !tcp_read_eof && peer_credit > 0 => {
+                match read_res {
+                    Ok(0) => {
+                        tcp_read_eof = true;
+                        let credit_bytes = std::mem::take(&mut host_uncredited);
+                        let payload = NetData {
+                            conn_id,
+                            credit_bytes,
+                            data: Vec::new(),
+                        };
+                        if let Ok(encoded) = payload.encode()
+                            && !send_frame_async(
+                                &data_tx,
+                                MsgType::NetData,
+                                FLAG_EOF,
+                                epoch_id,
+                                u64::from(conn_id),
+                                encoded,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(n) => {
+                        let n_u32 = u32::try_from(n).unwrap_or(u32::MAX);
+                        peer_credit = peer_credit.saturating_sub(n_u32);
+                        let credit_bytes = std::mem::take(&mut host_uncredited);
+                        let payload = NetData {
+                            conn_id,
+                            credit_bytes,
+                            data: read_buf[..n].to_vec(),
+                        };
+                        if let Ok(encoded) = payload.encode()
+                            && !send_frame_async(
+                                &data_tx,
+                                MsgType::NetData,
+                                FLAG_NONE,
+                                epoch_id,
+                                u64::from(conn_id),
+                                encoded,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = send_net_close_async(
+                            &data_tx,
+                            epoch_id,
+                            conn_id,
+                            NetCloseReason::Reset,
+                            &err.to_string(),
+                        )
+                        .await;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    cleanup_tunnel_entry(&shared, conn_id, epoch_id);
+}
+
+fn cleanup_tunnel_entry(shared: &SharedState, conn_id: u32, epoch_id: u64) {
+    if let Ok(mut guard) = shared.tunnels.lock()
+        && guard.get(&conn_id).is_some_and(|e| e.epoch_id == epoch_id)
+    {
+        guard.remove(&conn_id);
+    }
+}
+
+async fn send_frame_async(
+    data_tx: &mpsc::Sender<Vec<u8>>,
+    msg_type: MsgType,
+    flags: u16,
+    epoch_id: u64,
+    req_id: u64,
+    payload: Vec<u8>,
+) -> bool {
+    let Ok(frame) = Frame::new(msg_type, flags, epoch_id, req_id, payload) else {
+        return false;
+    };
+    let Ok(encoded) = frame.encode() else {
+        return false;
+    };
+    data_tx.send(encoded).await.is_ok()
+}
+
+async fn send_net_close_async(
+    data_tx: &mpsc::Sender<Vec<u8>>,
+    epoch_id: u64,
+    conn_id: u32,
+    reason: NetCloseReason,
+    message: &str,
+) -> bool {
+    let payload = NetClose {
+        conn_id,
+        reason,
+        message: message.to_owned(),
+    };
+    let Ok(encoded) = payload.encode() else {
+        return false;
+    };
+    send_frame_async(
+        data_tx,
+        MsgType::NetClose,
+        FLAG_NONE,
+        epoch_id,
+        u64::from(conn_id),
+        encoded,
+    )
+    .await
+}
+
+fn send_net_close_try(
+    data_tx: &mpsc::Sender<Vec<u8>>,
+    epoch_id: u64,
+    conn_id: u32,
+    reason: NetCloseReason,
+    message: &str,
+) {
+    let payload = NetClose {
+        conn_id,
+        reason,
+        message: message.to_owned(),
+    };
+    if let Ok(encoded) = payload.encode()
+        && let Ok(frame) = Frame::new(
+            MsgType::NetClose,
+            FLAG_NONE,
+            epoch_id,
+            u64::from(conn_id),
+            encoded,
+        )
+        && let Ok(raw) = frame.encode()
+    {
+        let _ = data_tx.try_send(raw);
+    }
+}
+
 async fn record_transport_close(shared: &SharedState, reason: String) {
+    let _ = shared.closed_tx.send(true);
+    shared.abort_all_tunnels();
     {
         let mut slot = shared.closed_reason.lock().await;
         if slot.is_none() {

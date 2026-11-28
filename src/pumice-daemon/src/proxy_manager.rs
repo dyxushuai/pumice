@@ -25,6 +25,9 @@ use crate::sandbox_state::SandboxError;
 /// Default loopback address with ephemeral port for per-sandbox host egress proxies.
 pub const DEFAULT_PROXY_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 
+/// Guest-side loopback proxy URL multiplexed over `VirtioConsole` Port 1 (ADR-0004).
+pub const GUEST_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:3128";
+
 /// Default `NO_PROXY` list injected alongside proxy URLs.
 const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 
@@ -232,6 +235,20 @@ pub struct ProxyRegistration {
     pub env_keys: Vec<String>,
     /// Protobuf summary attached to `SandboxInfo.network`.
     pub info: SandboxNetworkInfo,
+}
+
+impl ProxyRegistration {
+    /// Rewrite guest-facing proxy URLs (`HTTP_PROXY`/`HTTPS_PROXY` and `info.proxy_url`) to
+    /// `url` (e.g. [`GUEST_LOOPBACK_PROXY_URL`]) while keeping the host listener on its
+    /// ephemeral loopback address.
+    #[must_use]
+    pub fn with_guest_proxy_url(mut self, url: &str) -> Self {
+        for key in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
+            self.guest_env.insert(key.to_string(), url.to_string());
+        }
+        self.info.proxy_url = url.to_string();
+        self
+    }
 }
 
 #[derive(Debug)]
@@ -488,6 +505,31 @@ impl ProxyManager {
         SandboxId::try_new(sandbox_id)
             .ok()
             .is_some_and(|id| self.registry.get(&id).is_some())
+    }
+
+    /// Return the host-side `pumice-proxy` listener socket address for `sandbox_id` iff its
+    /// profile is currently registered in [`SandboxRegistry`] and active (fail-closed).
+    #[must_use]
+    pub fn proxy_addr(&self, sandbox_id: &str) -> Option<SocketAddr> {
+        if !self.is_registered(sandbox_id) {
+            return None;
+        }
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(sandbox_id).map(|p| p.handle.local_addr()))
+    }
+
+    /// Build a dynamic `NetOpen` target resolver for `sandbox_id` that fails closed (`None`)
+    /// as soon as the sandbox profile is revoked or unregistered.
+    #[must_use]
+    pub fn net_open_handler(
+        self: &Arc<Self>,
+        sandbox_id: &str,
+    ) -> Arc<dyn Fn() -> Option<SocketAddr> + Send + Sync> {
+        let proxies = Arc::clone(self);
+        let id = sandbox_id.to_string();
+        Arc::new(move || proxies.proxy_addr(&id))
     }
 }
 
