@@ -27,7 +27,7 @@ use tower::service_fn;
 
 use crate::assets::{
     ResolvedAssets, RootfsFs, RootfsFsArg, SingleRootfsSelection, prepare_assets_view,
-    read_host_loadavg,
+    read_host_loadavg, validate_assets_selection,
 };
 use crate::gates::{
     BenchParams, Gate1Result, Gate2Result, Gate3Result, Gate4Result, Gate5Result, run_command_ok,
@@ -289,6 +289,21 @@ async fn run() -> Result<bool> {
 
     match args.rootfs_fs {
         RootfsFsArg::Both => {
+            // Fail fast on missing images, bad superblocks, missing digests, or pre-EROFS kernels
+            // before spending time running the first live KVM suite.
+            validate_assets_selection(
+                &args.assets_dir,
+                SingleRootfsSelection::Specific(RootfsFs::Ext4),
+                None,
+            )
+            .context("ext4 asset pre-validation failed")?;
+            validate_assets_selection(
+                &args.assets_dir,
+                SingleRootfsSelection::Specific(RootfsFs::Erofs),
+                None,
+            )
+            .context("erofs asset pre-validation failed")?;
+
             let ext4 = run_single_fs(&args, SingleRootfsSelection::Specific(RootfsFs::Ext4))
                 .await
                 .context("ext4 benchmark run failed")?;
@@ -422,8 +437,10 @@ async fn run_suite(
             "/bin/sh".into(),
             "-c".into(),
             "if [ -d /sys/fs/erofs/pmem0 ]; then printf 'erofs'; elif [ -d /sys/fs/ext4/pmem0 ]; \
-             then printf 'ext4'; else dmesg 2>/dev/null | sed -n 's/.*Mounted root \
-             (\\([a-z0-9]*\\) filesystem).*/\\1/p' | head -n 1; fi"
+             then printf 'ext4'; else found=''; for fs in erofs ext4; do for d in \
+             /sys/fs/\"$fs\"/pmem*; do [ -d \"$d\" ] && found=\"$fs\" && break 2; done; done; if \
+             [ -n \"$found\" ]; then printf '%s' \"$found\"; else dmesg 2>/dev/null | sed -n \
+             's/.*Mounted root (\\([a-z0-9]*\\) filesystem).*/\\1/p' | head -n 1; fi; fi"
                 .into(),
         ],
     )
@@ -645,8 +662,9 @@ fn print_summary_table(r: &SuiteReport) {
     );
     println!(
         "| 6 | Real `pumice mcp` stdio dogfood workflow | zero non-JSON stdout, full loop | {} \
-         JSON-RPC stdout lines, 0 non-JSON, all {} steps ok | {} |",
+         JSON-RPC stdout lines, {} non-JSON, {} steps | {} |",
         r.gate6.jsonrpc_stdout_lines,
+        r.gate6.non_json_stdout_lines,
         r.gate6.steps_completed,
         status(r.gate6.passed),
     );
@@ -718,9 +736,23 @@ fn print_comparison_table(cmp: &ComparisonReport) {
         (cmp.erofs.gate5.mean_rss_kib - cmp.ext4.gate5.mean_rss_kib) / 1024.0,
         (cmp.erofs.gate5.mean_pss_kib - cmp.ext4.gate5.mean_pss_kib) / 1024.0,
     );
+    let gate6_delta = if cmp.ext4.gate6.passed
+        && cmp.erofs.gate6.passed
+        && cmp.ext4.gate6.steps_completed == cmp.erofs.gate6.steps_completed
+        && cmp.ext4.gate6.non_json_stdout_lines == cmp.erofs.gate6.non_json_stdout_lines
+    {
+        "parity"
+    } else if cmp.ext4.gate6.passed && cmp.erofs.gate6.passed {
+        "pass (diff)"
+    } else {
+        "FAIL"
+    };
     println!(
-        "| Gate 6 MCP dogfood | {} steps (0 non-JSON) | {} steps (0 non-JSON) | parity |",
-        cmp.ext4.gate6.steps_completed, cmp.erofs.gate6.steps_completed,
+        "| Gate 6 MCP dogfood | {} steps ({} non-JSON) | {} steps ({} non-JSON) | {gate6_delta} |",
+        cmp.ext4.gate6.steps_completed,
+        cmp.ext4.gate6.non_json_stdout_lines,
+        cmp.erofs.gate6.steps_completed,
+        cmp.erofs.gate6.non_json_stdout_lines,
     );
     println!();
     println!(

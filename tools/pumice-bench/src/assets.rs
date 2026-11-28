@@ -187,12 +187,16 @@ pub(crate) fn inspect_rootfs_image(path: &Path) -> Result<(RootfsFs, u64)> {
     );
 }
 
-/// Fail fast if `vmlinux.config` is present in `assets_dir` and lacks required EROFS DAX symbols.
-pub(crate) fn verify_kernel_config_for_fs(assets_dir: &Path, fs: RootfsFs) -> Result<()> {
+/// Fail fast if the kernel config is present in `assets_dir` and lacks required EROFS DAX symbols.
+pub(crate) fn verify_kernel_config_for_fs(
+    assets_dir: &Path,
+    config_name: &str,
+    fs: RootfsFs,
+) -> Result<()> {
     if fs != RootfsFs::Erofs {
         return Ok(());
     }
-    let cfg_path = assets_dir.join("vmlinux.config");
+    let cfg_path = assets_dir.join(config_name);
     if !cfg_path.exists() {
         return Ok(());
     }
@@ -210,6 +214,35 @@ pub(crate) fn verify_kernel_config_for_fs(assets_dir: &Path, fs: RootfsFs) -> Re
     Ok(())
 }
 
+struct SynthesizedViewPlan {
+    manifest: Value,
+    vmlinux_name: String,
+    vmlinux_src: PathBuf,
+    config_name: String,
+    config_src: Option<PathBuf>,
+    target_rootfs_name: String,
+    expected_sha256: String,
+    expected_size: u64,
+    preserved_chunk_size: Option<u64>,
+}
+
+struct PlannedAssets {
+    rootfs_fs: RootfsFs,
+    rootfs_path: PathBuf,
+    rootfs_size_bytes: u64,
+    view: Option<SynthesizedViewPlan>,
+}
+
+/// Validate that `assets_dir` + `selection` + `explicit_rootfs` can be resolved cleanly without
+/// creating any temporary files (used to fail fast before multi-suite `--rootfs-fs both` runs).
+pub(crate) fn validate_assets_selection(
+    assets_dir: &Path,
+    selection: SingleRootfsSelection,
+    explicit_rootfs: Option<&Path>,
+) -> Result<()> {
+    plan_assets_view(assets_dir, selection, explicit_rootfs).map(|_| ())
+}
+
 /// Resolve the requested rootfs against `assets_dir`, synthesizing a read-only symlink view
 /// in `view_dir` whenever the selected rootfs differs from `manifest.json`'s primary entry.
 pub(crate) fn prepare_assets_view(
@@ -218,10 +251,107 @@ pub(crate) fn prepare_assets_view(
     explicit_rootfs: Option<&Path>,
     view_dir: &Path,
 ) -> Result<ResolvedAssets> {
+    let planned = plan_assets_view(assets_dir, selection, explicit_rootfs)?;
+    let Some(mut view) = planned.view else {
+        return Ok(ResolvedAssets {
+            daemon_assets_dir: assets_dir.to_path_buf(),
+            rootfs_fs: planned.rootfs_fs,
+            rootfs_path: planned.rootfs_path,
+            rootfs_size_bytes: planned.rootfs_size_bytes,
+        });
+    };
+
+    // Synthesize a zero-copy symlink view so `pumiced` validates and boots the chosen rootfs
+    // without mutating the source assets directory.
+    fs::create_dir_all(view_dir)
+        .with_context(|| format!("failed to create assets view {}", view_dir.display()))?;
+
+    symlink(&view.vmlinux_src, view_dir.join(&view.vmlinux_name)).with_context(|| {
+        format!(
+            "failed to symlink {} into {}",
+            view.vmlinux_src.display(),
+            view_dir.display()
+        )
+    })?;
+
+    if let Some(config_src) = &view.config_src {
+        symlink(config_src, view_dir.join(&view.config_name)).with_context(|| {
+            format!(
+                "failed to symlink {} into {}",
+                config_src.display(),
+                view_dir.display()
+            )
+        })?;
+    }
+
+    symlink(
+        &planned.rootfs_path,
+        view_dir.join(&view.target_rootfs_name),
+    )
+    .with_context(|| {
+        format!(
+            "failed to symlink {} into {}",
+            planned.rootfs_path.display(),
+            view_dir.display()
+        )
+    })?;
+
+    let mut rootfs_obj = Map::new();
+    rootfs_obj.insert("filename".to_owned(), json!(view.target_rootfs_name));
+    rootfs_obj.insert("fs_type".to_owned(), json!(planned.rootfs_fs.as_str()));
+    rootfs_obj.insert("size_bytes".to_owned(), json!(view.expected_size));
+    rootfs_obj.insert("block_size".to_owned(), json!(DAX_BLOCK_SIZE_BYTES));
+    if let Some(chunk_size) = view.preserved_chunk_size.or_else(|| {
+        (planned.rootfs_fs == RootfsFs::Erofs).then_some(u64::from(DAX_BLOCK_SIZE_BYTES))
+    }) {
+        rootfs_obj.insert("chunk_size".to_owned(), json!(chunk_size));
+    }
+    rootfs_obj.insert("aligned_2mib".to_owned(), json!(true));
+    rootfs_obj.insert("dax_compatible".to_owned(), json!(true));
+    rootfs_obj.insert("sha256".to_owned(), json!(view.expected_sha256));
+
+    let root_obj = view
+        .manifest
+        .as_object_mut()
+        .context("manifest root is not an object")?;
+    let assets_entry = root_obj
+        .entry("assets".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let assets_obj = assets_entry
+        .as_object_mut()
+        .context("manifest.assets is not an object")?;
+    assets_obj.insert("rootfs".to_owned(), Value::Object(rootfs_obj));
+
+    let sha_entry = root_obj
+        .entry("sha256".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let sha_obj = sha_entry
+        .as_object_mut()
+        .context("manifest.sha256 is not an object")?;
+    sha_obj.insert(view.target_rootfs_name, json!(view.expected_sha256));
+
+    let out_manifest = view_dir.join("manifest.json");
+    let rendered = serde_json::to_vec_pretty(&view.manifest)?;
+    fs::write(&out_manifest, rendered)
+        .with_context(|| format!("failed to write {}", out_manifest.display()))?;
+
+    Ok(ResolvedAssets {
+        daemon_assets_dir: view_dir.to_path_buf(),
+        rootfs_fs: planned.rootfs_fs,
+        rootfs_path: planned.rootfs_path,
+        rootfs_size_bytes: planned.rootfs_size_bytes,
+    })
+}
+
+fn plan_assets_view(
+    assets_dir: &Path,
+    selection: SingleRootfsSelection,
+    explicit_rootfs: Option<&Path>,
+) -> Result<PlannedAssets> {
     let manifest_path = assets_dir.join("manifest.json");
     let raw_manifest = fs::read(&manifest_path)
         .with_context(|| format!("failed to read {}", manifest_path.display()))?;
-    let mut manifest: Value = serde_json::from_slice(&raw_manifest)
+    let manifest: Value = serde_json::from_slice(&raw_manifest)
         .with_context(|| format!("failed to parse {}", manifest_path.display()))?;
     if !manifest.is_object() {
         bail!("manifest {} must be a JSON object", manifest_path.display());
@@ -230,31 +360,24 @@ pub(crate) fn prepare_assets_view(
     let vmlinux_name = manifest_asset_filename(&manifest, "vmlinux")
         .unwrap_or("vmlinux")
         .to_owned();
+    let config_name = manifest_asset_filename(&manifest, "kernel_config")
+        .unwrap_or("vmlinux.config")
+        .to_owned();
     let primary_rootfs_name = manifest_asset_filename(&manifest, "rootfs")
         .unwrap_or("rootfs.ext4")
         .to_owned();
+    let primary_path = assets_dir.join(&primary_rootfs_name);
 
     let chosen_path = match explicit_rootfs {
         Some(path) => fs::canonicalize(path)
             .with_context(|| format!("failed to canonicalize --rootfs-path {}", path.display()))?,
         None => {
-            let candidate_name = match selection {
-                SingleRootfsSelection::Auto => primary_rootfs_name.as_str(),
-                SingleRootfsSelection::Specific(RootfsFs::Ext4) => {
-                    if primary_rootfs_name.ends_with(".ext4") {
-                        primary_rootfs_name.as_str()
-                    } else {
-                        "rootfs.ext4"
-                    }
-                }
-                SingleRootfsSelection::Specific(RootfsFs::Erofs) => {
-                    if primary_rootfs_name.ends_with(".erofs") {
-                        primary_rootfs_name.as_str()
-                    } else {
-                        manifest_asset_filename(&manifest, "rootfs_erofs").unwrap_or("rootfs.erofs")
-                    }
-                }
-            };
+            let candidate_name = select_manifest_rootfs_filename(
+                assets_dir,
+                &manifest,
+                &primary_rootfs_name,
+                selection,
+            );
             let candidate = assets_dir.join(candidate_name);
             if !candidate.exists() {
                 bail!(
@@ -279,25 +402,7 @@ pub(crate) fn prepare_assets_view(
         );
     }
 
-    verify_kernel_config_for_fs(assets_dir, detected_fs)?;
-
-    let primary_path = assets_dir.join(&primary_rootfs_name);
-    if primary_path.exists()
-        && let Ok(primary_canonical) = fs::canonicalize(&primary_path)
-        && primary_canonical == chosen_path
-    {
-        return Ok(ResolvedAssets {
-            daemon_assets_dir: assets_dir.to_path_buf(),
-            rootfs_fs: detected_fs,
-            rootfs_path: chosen_path,
-            rootfs_size_bytes,
-        });
-    }
-
-    // Synthesize a zero-copy symlink view so `pumiced` validates and boots the chosen rootfs
-    // without mutating the source assets directory.
-    fs::create_dir_all(view_dir)
-        .with_context(|| format!("failed to create assets view {}", view_dir.display()))?;
+    verify_kernel_config_for_fs(assets_dir, &config_name, detected_fs)?;
 
     let vmlinux_src = fs::canonicalize(assets_dir.join(&vmlinux_name)).with_context(|| {
         format!(
@@ -306,94 +411,110 @@ pub(crate) fn prepare_assets_view(
             assets_dir.display()
         )
     })?;
-    symlink(&vmlinux_src, view_dir.join(&vmlinux_name)).with_context(|| {
-        format!(
-            "failed to symlink {} into {}",
-            vmlinux_src.display(),
-            view_dir.display()
-        )
-    })?;
 
-    let config_src = assets_dir.join("vmlinux.config");
-    if config_src.exists()
-        && let Ok(config_canonical) = fs::canonicalize(&config_src)
+    if primary_path.exists()
+        && let Ok(primary_canonical) = fs::canonicalize(&primary_path)
+        && primary_canonical == chosen_path
     {
-        let _ = symlink(config_canonical, view_dir.join("vmlinux.config"));
+        return Ok(PlannedAssets {
+            rootfs_fs: detected_fs,
+            rootfs_path: chosen_path,
+            rootfs_size_bytes,
+            view: None,
+        });
     }
+
+    let config_src = {
+        let candidate = assets_dir.join(&config_name);
+        if candidate.exists() {
+            fs::canonicalize(&candidate).ok()
+        } else {
+            None
+        }
+    };
 
     let target_rootfs_name = chosen_path
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n != "manifest.json" && *n != vmlinux_name)
+        .filter(|n| {
+            !n.is_empty() && *n != "manifest.json" && *n != vmlinux_name && *n != config_name
+        })
         .unwrap_or_else(|| detected_fs.default_filename())
         .to_owned();
-    symlink(&chosen_path, view_dir.join(&target_rootfs_name)).with_context(|| {
-        format!(
-            "failed to symlink {} into {}",
-            chosen_path.display(),
-            view_dir.display()
-        )
-    })?;
 
     // Preserve any expected SHA-256 / size from the source manifest so `pumiced::doctor` still
     // enforces digest integrity on images declared in `manifest.json`. Only compute a fresh hash
-    // for external `--rootfs-path` overrides not listed in the source manifest.
+    // for explicit external `--rootfs-path` overrides not listed in the source manifest.
     let (expected_sha256, expected_size, preserved_chunk_size) = resolve_expected_rootfs_digest(
         assets_dir,
         &manifest,
         &chosen_path,
         &target_rootfs_name,
         rootfs_size_bytes,
+        explicit_rootfs.is_some(),
     )?;
 
-    let mut rootfs_obj = Map::new();
-    rootfs_obj.insert("filename".to_owned(), json!(target_rootfs_name));
-    rootfs_obj.insert("fs_type".to_owned(), json!(detected_fs.as_str()));
-    rootfs_obj.insert("size_bytes".to_owned(), json!(expected_size));
-    rootfs_obj.insert("block_size".to_owned(), json!(DAX_BLOCK_SIZE_BYTES));
-    if let Some(chunk_size) = preserved_chunk_size
-        .or_else(|| (detected_fs == RootfsFs::Erofs).then_some(u64::from(DAX_BLOCK_SIZE_BYTES)))
-    {
-        rootfs_obj.insert("chunk_size".to_owned(), json!(chunk_size));
-    }
-    rootfs_obj.insert("aligned_2mib".to_owned(), json!(true));
-    rootfs_obj.insert("dax_compatible".to_owned(), json!(true));
-    rootfs_obj.insert("sha256".to_owned(), json!(expected_sha256));
-
-    let root_obj = manifest
-        .as_object_mut()
-        .context("manifest root is not an object")?;
-    let assets_entry = root_obj
-        .entry("assets".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let assets_obj = assets_entry
-        .as_object_mut()
-        .context("manifest.assets is not an object")?;
-    assets_obj.insert("rootfs".to_owned(), Value::Object(rootfs_obj));
-
-    let sha_entry = root_obj
-        .entry("sha256".to_owned())
-        .or_insert_with(|| Value::Object(Map::new()));
-    let sha_obj = sha_entry
-        .as_object_mut()
-        .context("manifest.sha256 is not an object")?;
-    sha_obj.insert(target_rootfs_name, json!(expected_sha256));
-
-    let out_manifest = view_dir.join("manifest.json");
-    let rendered = serde_json::to_vec_pretty(&manifest)?;
-    fs::write(&out_manifest, rendered)
-        .with_context(|| format!("failed to write {}", out_manifest.display()))?;
-
-    Ok(ResolvedAssets {
-        daemon_assets_dir: view_dir.to_path_buf(),
+    Ok(PlannedAssets {
         rootfs_fs: detected_fs,
         rootfs_path: chosen_path,
         rootfs_size_bytes,
+        view: Some(SynthesizedViewPlan {
+            manifest,
+            vmlinux_name,
+            vmlinux_src,
+            config_name,
+            config_src,
+            target_rootfs_name,
+            expected_sha256,
+            expected_size,
+            preserved_chunk_size,
+        }),
     })
+}
+
+fn select_manifest_rootfs_filename<'a>(
+    assets_dir: &Path,
+    manifest: &'a Value,
+    primary_rootfs_name: &'a str,
+    selection: SingleRootfsSelection,
+) -> &'a str {
+    let SingleRootfsSelection::Specific(target_fs) = selection else {
+        return primary_rootfs_name;
+    };
+
+    let primary_matches = match manifest_asset_fs_type(manifest, "rootfs") {
+        Some(fs) => fs == target_fs,
+        None => {
+            let suffix_match = match target_fs {
+                RootfsFs::Ext4 => primary_rootfs_name.ends_with(".ext4"),
+                RootfsFs::Erofs => primary_rootfs_name.ends_with(".erofs"),
+            };
+            suffix_match
+                || inspect_rootfs_image(&assets_dir.join(primary_rootfs_name))
+                    .is_ok_and(|(fs, _)| fs == target_fs)
+        }
+    };
+    if primary_matches {
+        return primary_rootfs_name;
+    }
+
+    let secondary_key = match target_fs {
+        RootfsFs::Ext4 => "rootfs_ext4",
+        RootfsFs::Erofs => "rootfs_erofs",
+    };
+    manifest_asset_filename(manifest, secondary_key).unwrap_or_else(|| target_fs.default_filename())
 }
 
 fn manifest_asset_filename<'a>(manifest: &'a Value, key: &str) -> Option<&'a str> {
     manifest.get("assets")?.get(key)?.get("filename")?.as_str()
+}
+
+fn manifest_asset_fs_type(manifest: &Value, key: &str) -> Option<RootfsFs> {
+    match manifest.get("assets")?.get(key)?.get("fs_type")?.as_str()? {
+        "ext4" => Some(RootfsFs::Ext4),
+        "erofs" => Some(RootfsFs::Erofs),
+        _ => None,
+    }
 }
 
 fn resolve_expected_rootfs_digest(
@@ -402,6 +523,7 @@ fn resolve_expected_rootfs_digest(
     chosen_canonical: &Path,
     target_name: &str,
     actual_size: u64,
+    allow_compute_digest: bool,
 ) -> Result<(String, u64, Option<u64>)> {
     for asset_key in ["rootfs", "rootfs_erofs", "rootfs_ext4"] {
         if let Some(entry) = manifest.get("assets").and_then(|a| a.get(asset_key))
@@ -432,6 +554,14 @@ fn resolve_expected_rootfs_digest(
             .and_then(Value::as_str)
     {
         return Ok((sha.to_owned(), actual_size, None));
+    }
+
+    if !allow_compute_digest {
+        bail!(
+            "manifest.json in {} has no SHA-256 entry for {target_name}; rebuild assets or pass \
+             --rootfs-path explicitly to benchmark an untracked image",
+            assets_dir.display()
+        );
     }
 
     let computed = compute_sha256_hex(chosen_canonical)?;
@@ -735,5 +865,108 @@ mod tests {
             view_manifest["assets"]["rootfs"]["sha256"].as_str(),
             Some(expected_sha.as_str())
         );
+    }
+
+    #[test]
+    fn prepare_assets_view_handles_custom_filenames_and_rejects_untracked_manifest_entry() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let assets = tmp.path().join("assets");
+        fs::create_dir_all(&assets).expect("mkdir assets");
+
+        fs::write(assets.join("vmlinux"), b"fake-vmlinux").expect("write vmlinux");
+        fs::write(
+            assets.join("custom.config"),
+            "CONFIG_FS_DAX=y\nCONFIG_EROFS_FS=y\n",
+        )
+        .expect("write custom config");
+        // Primary is EROFS with a non-.erofs extension; secondary is custom-named ext4.
+        write_erofs_fixture(
+            &assets.join("base.img"),
+            PMEM_ALIGNMENT_BYTES,
+            12,
+            EROFS_FEATURE_INCOMPAT_CHUNKED_FILE,
+        );
+        write_ext4_fixture(&assets.join("alt-ext4.img"), PMEM_ALIGNMENT_BYTES, 2);
+
+        let manifest = json!({
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 12, "sha256": "aaa" },
+                "kernel_config": { "filename": "custom.config", "size_bytes": 34, "sha256": "ccc" },
+                "rootfs": { "filename": "base.img", "fs_type": "erofs", "size_bytes": PMEM_ALIGNMENT_BYTES, "sha256": "erofs-sha" },
+                "rootfs_ext4": { "filename": "alt-ext4.img", "fs_type": "ext4", "size_bytes": PMEM_ALIGNMENT_BYTES, "sha256": "ext4-sha" }
+            }
+        });
+        fs::write(
+            assets.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).expect("serialize manifest"),
+        )
+        .expect("write manifest");
+
+        // Selecting EROFS picks primary `base.img` directly (no view needed).
+        let view_erofs = tmp.path().join("view-erofs");
+        let resolved_erofs = prepare_assets_view(
+            &assets,
+            SingleRootfsSelection::Specific(RootfsFs::Erofs),
+            None,
+            &view_erofs,
+        )
+        .expect("primary erofs custom filename");
+        assert_eq!(resolved_erofs.daemon_assets_dir, assets);
+        assert_eq!(resolved_erofs.rootfs_fs, RootfsFs::Erofs);
+
+        // Selecting ext4 resolves `assets.rootfs_ext4` symmetrically and symlinks `custom.config`.
+        let view_ext4 = tmp.path().join("view-ext4");
+        let resolved_ext4 = prepare_assets_view(
+            &assets,
+            SingleRootfsSelection::Specific(RootfsFs::Ext4),
+            None,
+            &view_ext4,
+        )
+        .expect("secondary ext4 custom filename");
+        assert_eq!(resolved_ext4.daemon_assets_dir, view_ext4);
+        assert_eq!(resolved_ext4.rootfs_fs, RootfsFs::Ext4);
+        assert!(view_ext4.join("custom.config").exists());
+        assert!(view_ext4.join("alt-ext4.img").exists());
+
+        // Passing an external `--rootfs-path` whose basename collides with `custom.config`
+        // falls back to the default rootfs filename instead of failing with EEXIST.
+        let colliding_dir = tmp.path().join("colliding");
+        fs::create_dir_all(&colliding_dir).expect("mkdir colliding");
+        let colliding_path = colliding_dir.join("custom.config");
+        write_ext4_fixture(&colliding_path, PMEM_ALIGNMENT_BYTES, 2);
+        let view_collide = tmp.path().join("view-collide");
+        let resolved_collide = prepare_assets_view(
+            &assets,
+            SingleRootfsSelection::Specific(RootfsFs::Ext4),
+            Some(&colliding_path),
+            &view_collide,
+        )
+        .expect("colliding filename avoided");
+        assert_eq!(resolved_collide.rootfs_fs, RootfsFs::Ext4);
+        assert!(view_collide.join("rootfs.ext4").exists());
+        assert!(view_collide.join("custom.config").exists());
+
+        // Untracked secondary image in `assets_dir` without any SHA-256 in `manifest.json`
+        // must be rejected instead of forging a digest.
+        let untracked_manifest = json!({
+            "assets": {
+                "vmlinux": { "filename": "vmlinux", "size_bytes": 12, "sha256": "aaa" },
+                "kernel_config": { "filename": "custom.config" },
+                "rootfs": { "filename": "base.img", "fs_type": "erofs", "size_bytes": PMEM_ALIGNMENT_BYTES, "sha256": "erofs-sha" },
+                "rootfs_ext4": { "filename": "alt-ext4.img", "fs_type": "ext4" }
+            }
+        });
+        fs::write(
+            assets.join("manifest.json"),
+            serde_json::to_vec_pretty(&untracked_manifest).expect("serialize untracked"),
+        )
+        .expect("write untracked manifest");
+        let err = validate_assets_selection(
+            &assets,
+            SingleRootfsSelection::Specific(RootfsFs::Ext4),
+            None,
+        )
+        .expect_err("must reject untracked asset without manifest sha256");
+        assert!(err.to_string().contains("no SHA-256 entry"));
     }
 }
