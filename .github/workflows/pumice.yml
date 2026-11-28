@@ -23,6 +23,7 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       python: ${{ steps.filter.outputs.python }}
+      typescript: ${{ steps.filter.outputs.typescript }}
       proto: ${{ steps.filter.outputs.proto }}
     steps:
       - name: Checkout repository
@@ -47,6 +48,9 @@ jobs:
               - '.github/workflows/pumice.yml'
             python:
               - 'sdk/python/**'
+              - '.github/workflows/pumice.yml'
+            typescript:
+              - 'sdk/typescript/**'
               - '.github/workflows/pumice.yml'
             proto:
               - 'proto/**'
@@ -173,6 +177,44 @@ jobs:
             git status --short -- src/pumice/_proto >&2
             exit 1
           fi
+
+  typescript:
+    name: TypeScript SDK (biome, tsc, node --test)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+
+      - name: Install TypeScript SDK dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
 
   kvm-e2e:
     name: Live KVM E2E
@@ -301,12 +343,12 @@ jobs:
 
   alls-green:
     name: CI Status
-    needs: [changes, rust, python]
+    needs: [changes, rust, python, typescript]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check all required jobs succeeded
         uses: re-actors/alls-green@release/v1
         with:
-          allowed-skips: rust,python
+          allowed-skips: rust,python,typescript
           jobs: ${{ toJSON(needs) }}
