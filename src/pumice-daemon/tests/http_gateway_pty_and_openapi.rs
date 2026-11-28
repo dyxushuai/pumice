@@ -7,7 +7,7 @@
 //!   `merge-back` over HTTP
 //! - Early `--http-auth-token ""` rejection in `pumiced` before acquiring socket/lock
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::Path;
@@ -15,23 +15,29 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use hyper_util::rt::TokioIo;
 use pumice_daemon::config::{CliArgs, DaemonConfig};
 use pumice_daemon::console_client::ConsoleClient;
-use pumice_daemon::http_gateway::HttpGatewayServer;
+use pumice_daemon::http_gateway::{HttpGatewayServer, MAX_FILE_COPY_UPLOAD_BYTES};
 use pumice_daemon::server::DaemonServer;
 use pumice_proto::v1::sandbox_service_client::SandboxServiceClient;
 use pumice_proto::v1::{
     PtyConfig, RunCommandRequest, RunInteractiveRequest, run_command_event, run_interactive_request,
 };
 use pumice_proto::wire::{
-    ExecExit, ExecExitStatus, ExecStart, ExecStdin, FLAG_EOF, FLAG_NONE, Frame, MsgType,
+    CopyAck, CopyDirection, CopyDone, CopyFormat as WireCopyFormat, CopyStart, ErrorCode,
+    ErrorPayload, ExecExit, ExecExitStatus, ExecStart, ExecStdin, FLAG_EOF, FLAG_NONE, Frame,
+    MsgType,
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::{Channel, Endpoint, Uri};
@@ -58,6 +64,7 @@ fn make_test_config(tmp: &TempDir) -> DaemonConfig {
 
 struct HttpResp {
     status: u16,
+    headers: HashMap<String, String>,
     body: Vec<u8>,
 }
 
@@ -89,35 +96,7 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn send_json(
-    addr: SocketAddr,
-    method: &str,
-    path: &str,
-    bearer: Option<&str>,
-    json_body: Option<Value>,
-) -> HttpResp {
-    let payload = json_body
-        .map(|v| serde_json::to_vec(&v).unwrap())
-        .unwrap_or_default();
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
-        payload.len()
-    );
-    if !payload.is_empty() {
-        req.push_str("Content-Type: application/json\r\n");
-    }
-    if let Some(tok) = bearer {
-        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
-    }
-    req.push_str("\r\n");
-
-    stream.write_all(req.as_bytes()).await.unwrap();
-    if !payload.is_empty() {
-        stream.write_all(&payload).await.unwrap();
-    }
-    stream.flush().await.unwrap();
-
+async fn read_http_response(stream: &mut TcpStream) -> HttpResp {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let sep = raw
@@ -134,22 +113,68 @@ async fn send_json(
         .unwrap()
         .parse()
         .unwrap();
-    let mut is_chunked = false;
+    let mut headers = HashMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':')
-            && k.trim().eq_ignore_ascii_case("transfer-encoding")
-            && v.to_ascii_lowercase().contains("chunked")
-        {
-            is_chunked = true;
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
         }
     }
     let body_raw = &raw[sep + 4..];
-    let body = if is_chunked {
+    let body = if headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    {
         decode_chunked(body_raw)
     } else {
         body_raw.to_vec()
     };
-    HttpResp { status, body }
+    HttpResp {
+        status,
+        headers,
+        body,
+    }
+}
+
+async fn send_raw_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    content_type: Option<&str>,
+    body: Option<&[u8]>,
+) -> HttpResp {
+    let payload = body.unwrap_or(&[]);
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(ct) = content_type {
+        req.push_str(&format!("Content-Type: {ct}\r\n"));
+    }
+    if let Some(tok) = bearer {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !payload.is_empty() {
+        stream.write_all(payload).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+    read_http_response(&mut stream).await
+}
+
+async fn send_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    json_body: Option<Value>,
+) -> HttpResp {
+    let payload = json_body.map(|v| serde_json::to_vec(&v).unwrap());
+    let ct = payload.as_ref().map(|_| "application/json");
+    send_raw_http(addr, method, path, bearer, ct, payload.as_deref()).await
 }
 
 async fn connect_channel(sock: &Path) -> Channel {
@@ -324,6 +349,34 @@ async fn openapi_spec_has_valid_refs_unique_operations_and_path_parameters() {
         list_sb_params
             .iter()
             .any(|p| p["name"] == "parent_checkpoint_id")
+    );
+
+    // Wave 2 NDJSON streaming and file transfer routes are documented with expected schemas & params.
+    let run_stream = &paths["/v1/sandboxes/{id}/run/stream"]["post"];
+    assert_eq!(run_stream["operationId"], "runCommandStream");
+    assert_eq!(
+        run_stream["responses"]["200"]["content"]["application/x-ndjson"]["schema"]["$ref"],
+        "#/components/schemas/RunCommandStreamEvent"
+    );
+    let files_put = &paths["/v1/sandboxes/{id}/files"]["put"];
+    assert_eq!(files_put["operationId"], "copyToSandbox");
+    assert!(files_put["responses"].get("413").is_some());
+    assert_eq!(
+        files_put["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/CopyToSandboxResponse"
+    );
+    let files_get = &paths["/v1/sandboxes/{id}/files"]["get"];
+    assert_eq!(files_get["operationId"], "copyFromSandbox");
+    let files_get_params = files_get["parameters"].as_array().unwrap();
+    assert!(
+        files_get_params
+            .iter()
+            .any(|p| p["name"] == "path" && p["in"] == "query" && p["required"] == true)
+    );
+    assert!(
+        files_get_params
+            .iter()
+            .any(|p| p["name"] == "format" && p["in"] == "query")
     );
 
     let _ = http_tx.send(());
@@ -698,4 +751,602 @@ fn pumiced_binary_rejects_empty_http_auth_token_before_binding_socket() {
         !sock.exists(),
         "socket should not be created when --http-auth-token validation fails"
     );
+}
+
+#[tokio::test]
+async fn ndjson_run_stream_and_binary_file_copy_and_64mib_limit_roundtrip() {
+    #[derive(Clone)]
+    struct StoredEntry {
+        format: WireCopyFormat,
+        mode: u32,
+        bytes: Vec<u8>,
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = make_test_config(&tmp);
+    let bound = DaemonServer::bind(cfg).unwrap();
+    let mgr = Arc::clone(bound.manager());
+    let server = HttpGatewayServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&mgr), None)
+        .await
+        .unwrap();
+    let http_addr = server.local_addr();
+    let (http_tx, http_rx) = oneshot::channel::<()>();
+    let (grpc_tx, grpc_rx) = oneshot::channel::<()>();
+    let http_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(async {
+                let _ = http_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    let grpc_task = tokio::spawn(async move {
+        bound
+            .serve_with_shutdown(async {
+                let _ = grpc_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    let store: Arc<Mutex<HashMap<String, StoredEntry>>> = Arc::new(Mutex::new(HashMap::new()));
+    let ctrl_sock = tmp.path().join("ctrl-http-io.sock");
+    let listener = UnixListener::bind(&ctrl_sock).unwrap();
+    let store_bg = Arc::clone(&store);
+    let mock_guest = tokio::spawn(async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut active_uploads: HashMap<u64, (CopyStart, Vec<u8>)> = HashMap::new();
+
+        while let Some(frame) = read_wire_frame(&mut conn, &mut buf).await {
+            let ep = frame.header.epoch_id;
+            let req_id = frame.header.req_id;
+            match frame.header.msg_type {
+                MsgType::ExecStart => {
+                    let req = ExecStart::decode(&frame.payload).unwrap();
+                    if req.argv.first().map(String::as_str) == Some("mid-stream-fail") {
+                        write_wire_frame(
+                            &mut conn,
+                            Frame::new(
+                                MsgType::ExecStdout,
+                                FLAG_NONE,
+                                ep,
+                                req_id,
+                                b"partial\n".to_vec(),
+                            )
+                            .unwrap(),
+                        )
+                        .await;
+                        drop(conn);
+                        return;
+                    }
+                    if req.argv.first().map(String::as_str) == Some("slow") {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecStdout,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            b"hello-\xff\x00\xfe\n".to_vec(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecStderr,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            b"warn-line\n".to_vec(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                    )
+                    .await;
+                    let exit = ExecExit {
+                        exit_code: 0,
+                        signal: 0,
+                        status: ExecExitStatus::Exited,
+                        duration_ms: 12,
+                        error_message: String::new(),
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecExit,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            exit.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                MsgType::CopyStart => {
+                    let start = CopyStart::decode(&frame.payload).unwrap();
+                    match start.direction {
+                        CopyDirection::HostToGuest => {
+                            let ack = CopyAck {
+                                initial_credit: 256 * 1024,
+                                accepted_size: 0,
+                                mode: 0,
+                            };
+                            active_uploads.insert(req_id, (start, Vec::new()));
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                        CopyDirection::GuestToHost => {
+                            let entry = store_bg.lock().await.get(&start.guest_path).cloned();
+                            let Some(entry) = entry else {
+                                let err = ErrorPayload {
+                                    code: ErrorCode::NotFound,
+                                    message: format!("guest file not found: {}", start.guest_path),
+                                };
+                                write_wire_frame(
+                                    &mut conn,
+                                    Frame::new(
+                                        MsgType::Error,
+                                        FLAG_NONE,
+                                        ep,
+                                        req_id,
+                                        err.encode().unwrap(),
+                                    )
+                                    .unwrap(),
+                                )
+                                .await;
+                                continue;
+                            };
+                            if start.format == WireCopyFormat::SingleFile
+                                && entry.format != WireCopyFormat::SingleFile
+                            {
+                                let err = ErrorPayload {
+                                    code: ErrorCode::InvalidArgument,
+                                    message: "guest_path is a directory".to_string(),
+                                };
+                                write_wire_frame(
+                                    &mut conn,
+                                    Frame::new(
+                                        MsgType::Error,
+                                        FLAG_NONE,
+                                        ep,
+                                        req_id,
+                                        err.encode().unwrap(),
+                                    )
+                                    .unwrap(),
+                                )
+                                .await;
+                                continue;
+                            }
+                            let ack = CopyAck {
+                                initial_credit: 0,
+                                accepted_size: entry.bytes.len() as u64,
+                                mode: entry.mode,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                            for chunk in entry.bytes.chunks(64 * 1024) {
+                                write_wire_frame(
+                                    &mut conn,
+                                    Frame::new(
+                                        MsgType::CopyChunk,
+                                        FLAG_NONE,
+                                        ep,
+                                        req_id,
+                                        chunk.to_vec(),
+                                    )
+                                    .unwrap(),
+                                )
+                                .await;
+                            }
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyChunk, FLAG_EOF, ep, req_id, vec![])
+                                    .unwrap(),
+                            )
+                            .await;
+                            let done = CopyDone {
+                                bytes_transferred: entry.bytes.len() as u64,
+                                files_transferred: 1,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                MsgType::CopyChunk => {
+                    if let Some((_start, data)) = active_uploads.get_mut(&req_id) {
+                        data.extend_from_slice(&frame.payload);
+                        let is_eof = (frame.header.flags & FLAG_EOF) != 0;
+                        if !is_eof && !frame.payload.is_empty() {
+                            let fc = pumice_proto::wire::FlowCredit {
+                                credit_bytes: u32::try_from(frame.payload.len())
+                                    .unwrap_or(u32::MAX),
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::FlowCredit, FLAG_NONE, ep, req_id, fc.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                        if is_eof {
+                            let (start, data) = active_uploads.remove(&req_id).unwrap();
+                            let bytes_len = data.len() as u64;
+                            let files_transferred = match start.format {
+                                WireCopyFormat::SingleFile => 1,
+                                WireCopyFormat::Tar => {
+                                    let mut ar = tar::Archive::new(data.as_slice());
+                                    ar.entries().unwrap().count() as u64
+                                }
+                                WireCopyFormat::TarGz => {
+                                    let mut ar = tar::Archive::new(GzDecoder::new(data.as_slice()));
+                                    ar.entries().unwrap().count() as u64
+                                }
+                            };
+                            store_bg.lock().await.insert(
+                                start.guest_path,
+                                StoredEntry {
+                                    format: start.format,
+                                    mode: start.mode,
+                                    bytes: data,
+                                },
+                            );
+                            let done = CopyDone {
+                                bytes_transferred: bytes_len,
+                                files_transferred,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox("sb-io".into(), String::new(), None, Some(console))
+        .unwrap();
+
+    // 1. Pre-stream error envelopes on /run/stream (400 empty argv, 400 bad JSON, 404 missing sandbox)
+    let bad_argv = send_json(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/sb-io/run/stream",
+        None,
+        Some(json!({ "argv": [] })),
+    )
+    .await;
+    assert_eq!(bad_argv.status, 400);
+    assert_eq!(bad_argv.json()["error"]["code"], "invalid_argument");
+
+    let bad_json = send_raw_http(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/sb-io/run/stream",
+        None,
+        Some("application/json"),
+        Some(b"{not-json"),
+    )
+    .await;
+    assert_eq!(bad_json.status, 400);
+    assert_eq!(bad_json.json()["error"]["code"], "invalid_argument");
+
+    let missing_sb = send_json(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/missing/run/stream",
+        None,
+        Some(json!({ "argv": ["echo", "hi"] })),
+    )
+    .await;
+    assert_eq!(missing_sb.status, 404);
+    assert_eq!(missing_sb.json()["error"]["code"], "not_found");
+
+    // 2. Concurrent /run/stream while sandbox is already Running returns 412 failed_precondition BEFORE streaming.
+    let busy_addr = http_addr;
+    let slow_task = tokio::spawn(async move {
+        send_json(
+            busy_addr,
+            "POST",
+            "/v1/sandboxes/sb-io/run/stream",
+            None,
+            Some(json!({ "argv": ["slow"] })),
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let busy_resp = send_json(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/sb-io/run/stream",
+        None,
+        Some(json!({ "argv": ["echo", "nope"] })),
+    )
+    .await;
+    assert_eq!(busy_resp.status, 412);
+    assert_eq!(busy_resp.json()["error"]["code"], "failed_precondition");
+
+    let slow_resp = slow_task.await.unwrap();
+    assert_eq!(slow_resp.status, 200);
+    assert_eq!(
+        slow_resp.headers.get("content-type").map(String::as_str),
+        Some("application/x-ndjson; charset=utf-8")
+    );
+    assert_eq!(
+        slow_resp.headers.get("cache-control").map(String::as_str),
+        Some("no-cache")
+    );
+    let slow_lines: Vec<Value> = String::from_utf8(slow_resp.body)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(slow_lines.len(), 3);
+    assert_eq!(slow_lines[0]["type"], "stdout");
+    assert_eq!(slow_lines[0]["data_b64"], "aGVsbG8t/wD+Cg==");
+    assert_eq!(
+        slow_lines[0]["data"],
+        String::from_utf8_lossy(b"hello-\xff\x00\xfe\n").as_ref()
+    );
+    assert_eq!(slow_lines[1]["type"], "stderr");
+    assert_eq!(slow_lines[1]["data"], "warn-line\n");
+    assert_eq!(
+        slow_lines[2],
+        json!({
+            "type": "exit",
+            "exit_code": 0,
+            "signal": 0,
+            "status": "EXITED",
+            "timed_out": false,
+            "cancelled": false,
+            "error_message": "",
+            "duration_ms": 12
+        })
+    );
+
+    // 3. Binary single-file upload + mode preservation + download roundtrip (case-insensitive format)
+    let bin_bytes: Vec<u8> = (0..=255u8).cycle().take(70_000).collect();
+    let expected_sha = format!("{:x}", Sha256::digest(&bin_bytes));
+    let put_bin = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/blob.bin&format=SINGLE_FILE&mode=493",
+        None,
+        Some("application/octet-stream"),
+        Some(&bin_bytes),
+    )
+    .await;
+    assert_eq!(
+        put_bin.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&put_bin.body)
+    );
+    let put_json = put_bin.json();
+    assert_eq!(put_json["bytes_transferred"], bin_bytes.len() as u64);
+    assert_eq!(put_json["files_transferred"], 1);
+    assert_eq!(put_json["bytes_written"], bin_bytes.len() as u64);
+    assert_eq!(put_json["sha256"], expected_sha);
+
+    let get_bin = send_raw_http(
+        http_addr,
+        "GET",
+        "/v1/sandboxes/sb-io/files?path=/tmp/blob.bin&format=single_file",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_bin.status, 200);
+    assert_eq!(
+        get_bin.headers.get("content-type").map(String::as_str),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("SINGLE_FILE")
+    );
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-file-mode")
+            .map(String::as_str),
+        Some("493")
+    );
+    let expected_len = bin_bytes.len().to_string();
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-total-bytes")
+            .map(String::as_str),
+        Some(expected_len.as_str())
+    );
+    assert_eq!(get_bin.body, bin_bytes);
+
+    // 4. tar_gz directory upload + auto-detected download roundtrip
+    let mut tar_gz_buf = Vec::new();
+    {
+        let enc = GzEncoder::new(&mut tar_gz_buf, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let mut hdr = tar::Header::new_gnu();
+        let data = b"\xde\xad\xbe\xef";
+        hdr.set_size(data.len() as u64);
+        hdr.set_mode(0o640);
+        hdr.set_cksum();
+        builder
+            .append_data(&mut hdr, "dir/item.bin", &data[..])
+            .unwrap();
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+    let put_tar = send_raw_http(
+        http_addr,
+        "PUT",
+        "/v1/sandboxes/sb-io/files?path=/tmp/archive_dir&format=TAR_GZ",
+        None,
+        Some("application/gzip"),
+        Some(&tar_gz_buf),
+    )
+    .await;
+    assert_eq!(put_tar.status, 200);
+    assert_eq!(put_tar.json()["files_transferred"], 1);
+
+    // Omitting `format` auto-detects SingleFile -> TarGz fallback on directory.
+    let get_tar = send_raw_http(
+        http_addr,
+        "GET",
+        "/v1/sandboxes/sb-io/files?path=/tmp/archive_dir",
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_tar.status, 200);
+    assert_eq!(
+        get_tar.headers.get("content-type").map(String::as_str),
+        Some("application/gzip")
+    );
+    assert_eq!(
+        get_tar
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("TAR_GZ")
+    );
+    assert_eq!(get_tar.body, tar_gz_buf);
+
+    // 5. Validation & pre-header errors on /files
+    for (method, uri, code) in [
+        ("PUT", "/v1/sandboxes/sb-io/files", 400),
+        ("PUT", "/v1/sandboxes/sb-io/files?path=relative/bad", 400),
+        (
+            "PUT",
+            "/v1/sandboxes/sb-io/files?path=/tmp/a&format=zip",
+            400,
+        ),
+        (
+            "PUT",
+            "/v1/sandboxes/sb-io/files?path=/tmp/a&mode=nope",
+            400,
+        ),
+        ("PUT", "/v1/sandboxes/missing/files?path=/tmp/a", 404),
+        ("GET", "/v1/sandboxes/sb-io/files", 400),
+        ("GET", "/v1/sandboxes/sb-io/files?path=/tmp/../escape", 400),
+        (
+            "GET",
+            "/v1/sandboxes/sb-io/files?path=/tmp/a&format=zip",
+            400,
+        ),
+        (
+            "GET",
+            "/v1/sandboxes/sb-io/files?path=/tmp/does-not-exist",
+            404,
+        ),
+        ("GET", "/v1/sandboxes/missing/files?path=/tmp/a", 404),
+    ] {
+        let resp = send_raw_http(http_addr, method, uri, None, None, None).await;
+        assert_eq!(resp.status, code, "{method} {uri}");
+        assert!(resp.json()["error"]["code"].is_string());
+    }
+
+    // 6. 64 MiB upload cap returns 413 Payload Too Large (both Content-Length and chunked streaming)
+    let mut cl_stream = TcpStream::connect(http_addr).await.unwrap();
+    let cl_req = format!(
+        "PUT /v1/sandboxes/sb-io/files?path=/tmp/too-big HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+        MAX_FILE_COPY_UPLOAD_BYTES + 1
+    );
+    cl_stream.write_all(cl_req.as_bytes()).await.unwrap();
+    cl_stream.flush().await.unwrap();
+    let cl_resp = read_http_response(&mut cl_stream).await;
+    assert_eq!(cl_resp.status, 413);
+    assert_eq!(cl_resp.json()["error"]["code"], "invalid_argument");
+
+    // Chunked streaming upload exceeding 64 MiB without Content-Length
+    let mut chunk_stream = TcpStream::connect(http_addr).await.unwrap();
+    let chunk_head = format!(
+        "PUT /v1/sandboxes/sb-io/files?path=/tmp/too-big-chunked HTTP/1.1\r\nHost: {http_addr}\r\nConnection: close\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+    );
+    chunk_stream.write_all(chunk_head.as_bytes()).await.unwrap();
+    let block = vec![b'A'; 1024 * 1024];
+    let block_hdr = format!("{:x}\r\n", block.len());
+    for _ in 0..64 {
+        if chunk_stream.write_all(block_hdr.as_bytes()).await.is_err()
+            || chunk_stream.write_all(&block).await.is_err()
+            || chunk_stream.write_all(b"\r\n").await.is_err()
+        {
+            break;
+        }
+    }
+    let _ = chunk_stream.write_all(b"1\r\nZ\r\n0\r\n\r\n").await;
+    let _ = chunk_stream.flush().await;
+    let chunk_resp = read_http_response(&mut chunk_stream).await;
+    assert_eq!(chunk_resp.status, 413);
+    assert_eq!(chunk_resp.json()["error"]["code"], "invalid_argument");
+
+    // 7. Mid-stream failure on /run/stream emits {"type":"error",...} after headers are sent.
+    let mid_err = send_json(
+        http_addr,
+        "POST",
+        "/v1/sandboxes/sb-io/run/stream",
+        None,
+        Some(json!({ "argv": ["mid-stream-fail"] })),
+    )
+    .await;
+    assert_eq!(mid_err.status, 200);
+    let mid_events: Vec<Value> = String::from_utf8(mid_err.body)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(mid_events.len(), 2);
+    assert_eq!(mid_events[0]["type"], "stdout");
+    assert_eq!(mid_events[0]["data"], "partial\n");
+    assert_eq!(mid_events[1]["type"], "error");
+    assert_eq!(mid_events[1]["code"], "internal");
+
+    mock_guest.abort();
+    let _ = http_tx.send(());
+    let _ = grpc_tx.send(());
+    http_task.await.unwrap();
+    grpc_task.await.unwrap();
 }

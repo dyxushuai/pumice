@@ -2,7 +2,9 @@
 
 use serde_json::{Map, Value, json};
 
-use super::openapi::{bool_s, int_s, nullable_ref, obj_schema, ref_s, str_arr_s, str_map_s, str_s};
+use super::openapi::{
+    bool_s, enum_s, int_s, nullable_ref, obj_schema, ref_s, str_arr_s, str_map_s, str_s,
+};
 
 pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
     s.insert(
@@ -585,6 +587,80 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 ("git_commit_oid", str_s()),
             ],
             &[],
+        ),
+    );
+    s.insert(
+        "RunCommandStreamOutputEvent".into(),
+        obj_schema(
+            vec![
+                ("type", enum_s(&["stdout", "stderr"])),
+                ("data_b64", str_s()),
+                ("data", str_s()),
+            ],
+            &["type", "data_b64", "data"],
+        ),
+    );
+    s.insert(
+        "RunCommandStreamExitEvent".into(),
+        obj_schema(
+            vec![
+                ("type", enum_s(&["exit"])),
+                ("exit_code", int_s()),
+                ("signal", int_s()),
+                ("status", ref_s("CommandExitStatus")),
+                ("timed_out", bool_s()),
+                ("cancelled", bool_s()),
+                ("error_message", str_s()),
+                ("duration_ms", int_s()),
+            ],
+            &[
+                "type",
+                "exit_code",
+                "signal",
+                "status",
+                "timed_out",
+                "cancelled",
+                "error_message",
+                "duration_ms",
+            ],
+        ),
+    );
+    s.insert(
+        "RunCommandStreamErrorEvent".into(),
+        obj_schema(
+            vec![
+                ("type", enum_s(&["error"])),
+                ("code", str_s()),
+                ("message", str_s()),
+            ],
+            &["type", "code", "message"],
+        ),
+    );
+    s.insert(
+        "RunCommandStreamEvent".into(),
+        json!({
+            "oneOf": [
+                ref_s("RunCommandStreamOutputEvent"),
+                ref_s("RunCommandStreamExitEvent"),
+                ref_s("RunCommandStreamErrorEvent"),
+            ]
+        }),
+    );
+    s.insert(
+        "CopyToSandboxResponse".into(),
+        obj_schema(
+            vec![
+                ("bytes_transferred", int_s()),
+                ("files_transferred", int_s()),
+                ("bytes_written", int_s()),
+                ("sha256", str_s()),
+            ],
+            &[
+                "bytes_transferred",
+                "files_transferred",
+                "bytes_written",
+                "sha256",
+            ],
         ),
     );
 }

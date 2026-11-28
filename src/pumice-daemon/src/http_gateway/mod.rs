@@ -4,6 +4,7 @@
 //! [`SandboxServiceImpl`] so gRPC and HTTP share one canonical implementation.
 
 mod convert;
+mod handlers_io;
 mod handlers_resources;
 mod handlers_sandbox;
 pub mod openapi;
@@ -20,6 +21,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::handler::Handler;
 use axum::http::HeaderValue;
 use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
@@ -38,6 +40,8 @@ use tracing::info;
 pub use crate::config::{validate_http_addr, validate_http_auth_token};
 use crate::sandbox::SandboxManager;
 use crate::service::SandboxServiceImpl;
+pub use handlers_io::MAX_FILE_COPY_UPLOAD_BYTES;
+use handlers_io::{handle_copy_from_sandbox, handle_copy_to_sandbox, handle_run_command_stream};
 use handlers_resources::{
     handle_clone_disk, handle_create_disk, handle_delete_disk, handle_delete_workspace_branch,
     handle_diff_workspace, handle_fork_workspace_branch, handle_get_disk, handle_list_disks,
@@ -169,6 +173,15 @@ fn build_router(state: GatewayState) -> Router {
             get(handle_get_sandbox).delete(handle_remove_sandbox),
         )
         .route("/v1/sandboxes/{id}/run", post(handle_run_command))
+        .route(
+            "/v1/sandboxes/{id}/run/stream",
+            post(handle_run_command_stream),
+        )
+        .route(
+            "/v1/sandboxes/{id}/files",
+            get(handle_copy_from_sandbox)
+                .put(handle_copy_to_sandbox.layer(DefaultBodyLimit::disable())),
+        )
         .route("/v1/sandboxes/{id}/rollback", post(handle_rollback_sandbox))
         .route(
             "/v1/sandboxes/{id}/checkpoints",

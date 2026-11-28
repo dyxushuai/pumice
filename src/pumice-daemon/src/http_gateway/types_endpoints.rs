@@ -387,3 +387,11 @@ pub struct MergeBackWorkspaceResponseJson {
     pub git_branch: String,
     pub git_commit_oid: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CopyToSandboxResponseJson {
+    pub bytes_transferred: u64,
+    pub files_transferred: u64,
+    pub bytes_written: u64,
+    pub sha256: String,
+}

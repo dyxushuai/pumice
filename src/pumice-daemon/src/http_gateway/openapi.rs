@@ -85,14 +85,18 @@ fn param_path(name: &str, desc: &str) -> Value {
     })
 }
 
-fn param_query(name: &str, schema_type: &str, desc: &str) -> Value {
+fn param_query_opt(name: &str, schema_type: &str, desc: &str, required: bool) -> Value {
     json!({
         "name": name,
         "in": "query",
-        "required": false,
+        "required": required,
         "description": desc,
         "schema": { "type": schema_type }
     })
+}
+
+fn param_query(name: &str, schema_type: &str, desc: &str) -> Value {
+    param_query_opt(name, schema_type, desc, false)
 }
 
 fn req_body(schema_name: &str, required: bool) -> Value {
@@ -113,17 +117,7 @@ fn json_resp(desc: &str, schema_name: &str) -> Value {
     })
 }
 
-fn op(
-    op_id: &str,
-    summary: &str,
-    params: Vec<Value>,
-    body: Option<Value>,
-    ok_code: &str,
-    ok_schema: &str,
-    exempt_auth: bool,
-) -> Value {
-    let mut responses = Map::new();
-    responses.insert(ok_code.to_string(), json_resp("Success", ok_schema));
+fn insert_error_responses(responses: &mut Map<String, Value>, exempt_auth: bool) {
     for (code, msg) in [
         ("400", "Invalid argument or malformed JSON"),
         ("401", "Missing or invalid bearer token"),
@@ -139,6 +133,49 @@ fn op(
         }
         responses.insert(code.to_string(), json_resp(msg, "ErrorEnvelope"));
     }
+}
+
+fn op_with_ok(
+    op_id: &str,
+    summary: &str,
+    params: Vec<Value>,
+    body: Option<Value>,
+    ok_code: &str,
+    ok_resp: Value,
+    extra_errors: &[(&str, &str)],
+) -> Value {
+    let mut responses = Map::new();
+    responses.insert(ok_code.to_string(), ok_resp);
+    insert_error_responses(&mut responses, false);
+    for &(code, msg) in extra_errors {
+        responses.insert(code.to_string(), json_resp(msg, "ErrorEnvelope"));
+    }
+
+    let mut obj = Map::new();
+    obj.insert("operationId".into(), json!(op_id));
+    obj.insert("summary".into(), json!(summary));
+    if !params.is_empty() {
+        obj.insert("parameters".into(), Value::Array(params));
+    }
+    if let Some(b) = body {
+        obj.insert("requestBody".into(), b);
+    }
+    obj.insert("responses".into(), Value::Object(responses));
+    Value::Object(obj)
+}
+
+fn op(
+    op_id: &str,
+    summary: &str,
+    params: Vec<Value>,
+    body: Option<Value>,
+    ok_code: &str,
+    ok_schema: &str,
+    exempt_auth: bool,
+) -> Value {
+    let mut responses = Map::new();
+    responses.insert(ok_code.to_string(), json_resp("Success", ok_schema));
+    insert_error_responses(&mut responses, exempt_auth);
 
     let mut obj = Map::new();
     obj.insert("operationId".into(), json!(op_id));
@@ -216,6 +253,70 @@ fn build_paths() -> Value {
         },
         "/v1/sandboxes/{id}/run": {
             "post": op("runCommand", "Execute a command inside a sandbox", vec![id_sb.clone()], Some(req_body("RunCommandRequest", true)), "200", "RunCommandResponse", false)
+        },
+        "/v1/sandboxes/{id}/run/stream": {
+            "post": op_with_ok(
+                "runCommandStream",
+                "Execute a command inside a sandbox with NDJSON event streaming",
+                vec![id_sb.clone()],
+                Some(req_body("RunCommandRequest", true)),
+                "200",
+                json!({
+                    "description": "Newline-delimited JSON (NDJSON) stream of stdout, stderr, exit, and error events",
+                    "content": {
+                        "application/x-ndjson": { "schema": ref_s("RunCommandStreamEvent") }
+                    }
+                }),
+                &[],
+            )
+        },
+        "/v1/sandboxes/{id}/files": {
+            "get": op_with_ok(
+                "copyFromSandbox",
+                "Download a file or tar(.gz) archive from a sandbox",
+                vec![
+                    id_sb.clone(),
+                    param_query_opt("path", "string", "Guest path inside the sandbox", true),
+                    param_query("format", "string", "Format (single_file, tar, or tar_gz; auto-detects when omitted)"),
+                ],
+                None,
+                "200",
+                json!({
+                    "description": "Raw binary file or archive stream",
+                    "headers": {
+                        "X-Pumice-Copy-Format": { "description": "Resolved format (SINGLE_FILE, TAR, or TAR_GZ)", "schema": { "type": "string" } },
+                        "X-Pumice-File-Mode": { "description": "POSIX file mode as decimal u32", "schema": { "type": "integer" } },
+                        "X-Pumice-Total-Bytes": { "description": "Total payload bytes", "schema": { "type": "integer" } }
+                    },
+                    "content": {
+                        "application/octet-stream": { "schema": { "type": "string", "format": "binary" } },
+                        "application/x-tar": { "schema": { "type": "string", "format": "binary" } },
+                        "application/gzip": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                }),
+                &[],
+            ),
+            "put": op_with_ok(
+                "copyToSandbox",
+                "Upload a raw file or tar(.gz) archive into a sandbox (64 MiB max)",
+                vec![
+                    id_sb.clone(),
+                    param_query_opt("path", "string", "Destination path inside the sandbox", true),
+                    param_query("format", "string", "Payload format (single_file, tar, or tar_gz; defaults to single_file)"),
+                    param_query("mode", "integer", "Optional POSIX file mode in decimal u32 (0 default)"),
+                ],
+                Some(json!({
+                    "required": true,
+                    "content": {
+                        "application/octet-stream": { "schema": { "type": "string", "format": "binary" } },
+                        "application/x-tar": { "schema": { "type": "string", "format": "binary" } },
+                        "application/gzip": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                })),
+                "200",
+                json_resp("Upload completed", "CopyToSandboxResponse"),
+                &[("413", "Upload payload exceeds 64 MiB streaming limit")],
+            )
         },
         "/v1/sandboxes/{id}/rollback": {
             "post": op("rollbackSandbox", "Roll back a forked sandbox to its parent checkpoint", vec![id_sb.clone()], None, "200", "RollbackResponse", false)

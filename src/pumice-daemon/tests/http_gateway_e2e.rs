@@ -14,11 +14,15 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::Parser;
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use pumice_daemon::config::{
     CliArgs, DaemonConfig, resolve_assets_dir, resolve_firecracker_bin, validate_http_addr,
 };
@@ -26,6 +30,7 @@ use pumice_daemon::doctor::{check_kvm_available, verify_assets};
 use pumice_daemon::http_gateway::{HttpGatewayServer, MAX_HTTP_BODY_BYTES};
 use pumice_daemon::server::DaemonServer;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -84,11 +89,12 @@ fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
     out
 }
 
-async fn send_http(
+async fn send_http_with_content_type(
     addr: SocketAddr,
     method: &str,
     path: &str,
     bearer: Option<&str>,
+    content_type: &str,
     body: Option<&[u8]>,
 ) -> HttpResp {
     let mut stream = TcpStream::connect(addr).await.unwrap();
@@ -98,7 +104,7 @@ async fn send_http(
         payload.len()
     );
     if body.is_some() {
-        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Type: {content_type}\r\n"));
     }
     if let Some(tok) = bearer {
         req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
@@ -147,6 +153,26 @@ async fn send_http(
         headers,
         body: decoded,
     }
+}
+
+async fn send_http(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> HttpResp {
+    send_http_with_content_type(addr, method, path, bearer, "application/json", body).await
+}
+
+async fn send_binary(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&[u8]>,
+) -> HttpResp {
+    send_http_with_content_type(addr, method, path, bearer, "application/octet-stream", body).await
 }
 
 async fn send_json(
@@ -279,6 +305,16 @@ async fn bearer_auth_exempts_healthz_and_protects_openapi_and_v1_routes() {
         assert_eq!(wrong.json()["error"]["code"], "unauthenticated");
     }
 
+    for (method, path) in [
+        ("POST", "/v1/sandboxes/sb-auth/run/stream"),
+        ("PUT", "/v1/sandboxes/sb-auth/files?path=/tmp/a"),
+        ("GET", "/v1/sandboxes/sb-auth/files?path=/tmp/a"),
+    ] {
+        let missing = send_json(addr, method, path, None, None).await;
+        assert_eq!(missing.status, 401, "{method} {path}");
+        assert_eq!(missing.json()["error"]["code"], "unauthenticated");
+    }
+
     // Valid token succeeds on /v1/capabilities and /openapi.json.
     let caps = send_json(addr, "GET", "/v1/capabilities", Some(token), None).await;
     assert_eq!(caps.status, 200);
@@ -326,6 +362,8 @@ async fn bearer_auth_exempts_healthz_and_protects_openapi_and_v1_routes() {
         "/v1/sandboxes",
         "/v1/sandboxes/{id}",
         "/v1/sandboxes/{id}/run",
+        "/v1/sandboxes/{id}/run/stream",
+        "/v1/sandboxes/{id}/files",
         "/v1/sandboxes/{id}/rollback",
         "/v1/sandboxes/{id}/checkpoints",
         "/v1/sandboxes/{id}/network",
@@ -369,6 +407,28 @@ async fn error_envelopes_body_limit_network_reload_disk_and_workspace_http_round
     let too_big = send_http(addr, "POST", "/v1/sandboxes", None, Some(&oversized)).await;
     assert_eq!(too_big.status, 413);
     assert_eq!(too_big.json()["error"]["code"], "invalid_argument");
+
+    let stream_too_big = send_http(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-1/run/stream",
+        None,
+        Some(&oversized),
+    )
+    .await;
+    assert_eq!(stream_too_big.status, 413);
+    assert_eq!(stream_too_big.json()["error"]["code"], "invalid_argument");
+
+    let stream_missing_sb = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes/sb-missing/run/stream",
+        None,
+        Some(json!({ "argv": ["/bin/echo", "hi"] })),
+    )
+    .await;
+    assert_eq!(stream_missing_sb.status, 404);
+    assert_eq!(stream_missing_sb.json()["error"]["code"], "not_found");
 
     // 2. Malformed JSON and invalid query params -> 400 invalid_argument.
     let bad_json = send_http(
@@ -853,6 +913,206 @@ async fn kvm_e2e_http_gateway_full_lifecycle() {
     let rto = run_to.json();
     assert_eq!(rto["timed_out"], true);
     assert_eq!(rto["status"], "TIMED_OUT");
+
+    // 2b. NDJSON streaming execution (/run/stream) + binary single_file & tar_gz file copy (/files)
+    let stream_resp = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{sb_id}/run/stream"),
+        Some(token),
+        Some(json!({
+            "argv": ["/bin/sh", "-c", "printf 'stream-ok\\n'; echo stream-err >&2; exit 3"],
+            "timeout_ms": 5000
+        })),
+    )
+    .await;
+    assert_eq!(
+        stream_resp.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&stream_resp.body)
+    );
+    assert_eq!(
+        stream_resp.headers.get("content-type").map(String::as_str),
+        Some("application/x-ndjson; charset=utf-8")
+    );
+    assert_eq!(
+        stream_resp.headers.get("cache-control").map(String::as_str),
+        Some("no-cache")
+    );
+    let events: Vec<Value> = String::from_utf8(stream_resp.body)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "stdout" && e["data"].as_str().unwrap().contains("stream-ok")),
+        "missing stdout event in {events:?}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["type"] == "stderr" && e["data"].as_str().unwrap().contains("stream-err")),
+        "missing stderr event in {events:?}"
+    );
+    let exit_ev = events.last().expect("expected exit NDJSON line");
+    assert_eq!(exit_ev["type"], "exit");
+    assert_eq!(exit_ev["exit_code"], 3);
+    assert_eq!(exit_ev["status"], "EXITED");
+
+    let bin_payload: &[u8] = b"\xff\x00\xfe\x7f\x01live-binary-copy\x80";
+    let expected_sha = format!("{:x}", Sha256::digest(bin_payload));
+    let put_bin = send_binary(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_bin.dat&format=single_file&mode=493"),
+        Some(token),
+        Some(bin_payload),
+    )
+    .await;
+    assert_eq!(
+        put_bin.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&put_bin.body)
+    );
+    let put_bin_json = put_bin.json();
+    assert_eq!(put_bin_json["bytes_transferred"], bin_payload.len() as u64);
+    assert_eq!(put_bin_json["files_transferred"], 1);
+    assert_eq!(put_bin_json["bytes_written"], bin_payload.len() as u64);
+    assert_eq!(put_bin_json["sha256"], expected_sha);
+
+    let get_bin = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_bin.dat&format=single_file"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_bin.status, 200);
+    assert_eq!(
+        get_bin.headers.get("content-type").map(String::as_str),
+        Some("application/octet-stream")
+    );
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("SINGLE_FILE")
+    );
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-file-mode")
+            .map(String::as_str),
+        Some("493")
+    );
+    let expected_len = bin_payload.len().to_string();
+    assert_eq!(
+        get_bin
+            .headers
+            .get("x-pumice-total-bytes")
+            .map(String::as_str),
+        Some(expected_len.as_str())
+    );
+    assert_eq!(get_bin.body.as_slice(), bin_payload);
+
+    let missing_file = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/no-such-http-file"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(missing_file.status, 404);
+    assert_eq!(missing_file.json()["error"]["code"], "not_found");
+
+    // tar_gz directory upload + download roundtrip on live KVM VM
+    let mut tar_gz_buf = Vec::new();
+    {
+        let enc = GzEncoder::new(&mut tar_gz_buf, Compression::default());
+        let mut builder = tar::Builder::new(enc);
+        let mut hdr1 = tar::Header::new_gnu();
+        let data1 = b"nested-tar-content\n";
+        hdr1.set_size(data1.len() as u64);
+        hdr1.set_mode(0o644);
+        hdr1.set_cksum();
+        builder
+            .append_data(&mut hdr1, "sub/hello.txt", &data1[..])
+            .unwrap();
+        let mut hdr2 = tar::Header::new_gnu();
+        let data2 = b"\x00\xff\x01";
+        hdr2.set_size(data2.len() as u64);
+        hdr2.set_mode(0o755);
+        hdr2.set_cksum();
+        builder
+            .append_data(&mut hdr2, "raw.bin", &data2[..])
+            .unwrap();
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
+    }
+    let put_tar = send_binary(
+        addr,
+        "PUT",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_tar_dir&format=tar_gz"),
+        Some(token),
+        Some(&tar_gz_buf),
+    )
+    .await;
+    assert_eq!(
+        put_tar.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&put_tar.body)
+    );
+    assert_eq!(put_tar.json()["files_transferred"], 2);
+
+    let get_tar = send_json(
+        addr,
+        "GET",
+        &format!("/v1/sandboxes/{sb_id}/files?path=/tmp/http_tar_dir&format=tar_gz"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(get_tar.status, 200);
+    assert_eq!(
+        get_tar.headers.get("content-type").map(String::as_str),
+        Some("application/gzip")
+    );
+    assert_eq!(
+        get_tar
+            .headers
+            .get("x-pumice-copy-format")
+            .map(String::as_str),
+        Some("TAR_GZ")
+    );
+    let mut unpacked = HashMap::new();
+    let gz = GzDecoder::new(get_tar.body.as_slice());
+    let mut archive = tar::Archive::new(gz);
+    for entry in archive.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if entry.header().entry_type().is_file() {
+            let p = entry.path().unwrap().to_string_lossy().into_owned();
+            let mut contents = Vec::new();
+            entry.read_to_end(&mut contents).unwrap();
+            unpacked.insert(p, contents);
+        }
+    }
+    assert_eq!(
+        unpacked.get("sub/hello.txt").map(Vec::as_slice),
+        Some(&b"nested-tar-content\n"[..])
+    );
+    assert_eq!(
+        unpacked.get("raw.bin").map(Vec::as_slice),
+        Some(&b"\x00\xff\x01"[..])
+    );
 
     // 3. Create checkpoint C0
     let cp_resp = send_json(
