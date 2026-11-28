@@ -14,7 +14,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use http::header::{
+    ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST, HeaderName, HeaderValue,
+};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Uri, Version};
 use http_body_util::{BodyExt as _, Full, LengthLimitError, Limited};
 use hyper::body::Incoming;
@@ -1227,6 +1229,14 @@ async fn execute_upstream_http_exchange(
             u64::try_from(injection_report.injected_secret_names.len()).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
+    }
+
+    // Prevent compressed upstream responses (gzip/br/zstd) from bypassing Aho-Corasick
+    // response secret scrubbing on secret-scrubbing hosts or injected requests.
+    if !injection_report.injected_secret_names.is_empty()
+        || profile.vault().has_secrets_for_host(&host)
+    {
+        headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     }
 
     // Canonical Host header and single-use Connection: close for upstream isolation.

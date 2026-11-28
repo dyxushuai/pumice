@@ -14,7 +14,11 @@ allow = [
     "BSD-3-Clause",
     "0BSD",
     "ISC",
-    "Unicode-3.0"
+    "Unicode-3.0",
+    # Needed by webpki-roots (Mozilla root CA bundle for pumice-proxy upstream TLS)
+    "CDLA-Permissive-2.0",
+    # Needed by foldhash (transitive dep via hashbrown / petgraph / prost-build)
+    "Zlib",
 ]
 
 [[bans.deny]]

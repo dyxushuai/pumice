@@ -493,6 +493,19 @@ impl SecretVault {
             .collect()
     }
 
+    /// Return `true` if any secret binding in this vault authorizes `target_host`.
+    #[must_use]
+    pub fn has_secrets_for_host(&self, target_host: &str) -> bool {
+        if self.bindings.is_empty() {
+            return false;
+        }
+        let normalized_host =
+            normalize_host(target_host).unwrap_or_else(|_| target_host.to_ascii_lowercase());
+        self.bindings
+            .iter()
+            .any(|binding| binding.allows_host(&normalized_host))
+    }
+
     /// Validate an outbound HTTP request targeting `target_host` for placeholder scope violations
     /// without mutating the request or materializing any real secret values.
     ///
@@ -1472,5 +1485,16 @@ mod tests {
         assert!(!scrubbed.contains(&real_basic));
         assert!(scrubbed.contains(openai_ph.as_str()));
         assert!(scrubbed.contains(&guest_basic));
+    }
+
+    #[test]
+    fn has_secrets_for_host_distinguishes_bound_and_unbound_hosts() {
+        let empty = SecretVault::empty();
+        assert!(!empty.has_secrets_for_host("api.openai.com"));
+
+        let (vault, _, _) = sample_vault(PlaceholderMismatchAction::RejectRequest);
+        assert!(vault.has_secrets_for_host("api.openai.com"));
+        assert!(vault.has_secrets_for_host("API.OPENAI.COM."));
+        assert!(!vault.has_secrets_for_host("cdn.example.com"));
     }
 }

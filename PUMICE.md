@@ -109,7 +109,8 @@ See runnable end-to-end scripts under `examples/`:
 
 - **HTTPS Upstream TLS & Opt-In MITM (`NetworkConfig`)**:
   - **Mode 1 (`ProxyUpstreamTlsMode.ALL_ALLOWLISTED`)**: Guest sends plaintext HTTP to the local tunnel proxy (`http://127.0.0.1:3128`); `pumice-proxy` upgrades to HTTPS upstream for allowlisted hosts (`upstream_tls_hosts` optional filter with `ProxyUpstreamTlsMode.MATCHED_HOSTS`) and injects real secrets on the host without MITM certs.
-  - **Mode 2 (`enable_mitm=True`)**: Guest speaks standard HTTPS `CONNECT` through `127.0.0.1:3128`; `pumice-proxy` terminates TLS only for `mitm_hosts` using an ephemeral per-sandbox CA (`SandboxNetworkInfo.mitm_ca_cert_pem` / `mitm_ca_guest_path`) so placeholder secrets can be swapped transparently in headers, query params, or bodies:
+  - **Mode 2 (`enable_mitm=True`)**: Guest speaks standard HTTPS `CONNECT` through `127.0.0.1:3128`; `pumice-proxy` terminates TLS only for `mitm_hosts` using an ephemeral per-sandbox CA (`SandboxNetworkInfo.mitm_ca_cert_pem` / `mitm_ca_guest_path`) so placeholder secrets can be swapped transparently in headers, query params, or bodies.
+  - **Response Compression-Scrubbing Hardening**: In both Mode 1 (plain HTTP / TLS upgrade) and Mode 2 (`CONNECT` MITM), whenever an outbound request injects a secret or targets a host with a bound secret in `SecretVault`, `pumice-proxy` overrides `Accept-Encoding` to `identity` so compressed upstream responses (`gzip`, `br`, `zstd`) cannot bypass Aho-Corasick secret scrubbing. Requests to non-secret allowlisted hosts keep `Accept-Encoding` intact for full pass-through throughput.
 
 ```python
 from pumice import NetworkConfig, ProxyUpstreamTlsMode, PumiceClient, SecretPlaceholderConfig
@@ -159,4 +160,22 @@ with sb.open_pty(["/bin/sh"], cols=100, rows=32) as pty:
     pty.send_eof()
     res = pty.read_until_exit()
     print(res.stdout)
+```
+
+### 4. Offline Assets & Live `/dev/kvm` Smoke Verification
+
+Build or verify `x86_64` (default) or `aarch64` (`tools/pumice-assets/kernel-aarch64.fragment`) offline assets with `tools/pumice-assets/build-assets.sh`, and smoke-boot Firecracker over read-only `virtio-pmem` + DAX with `tools/pumice-assets/smoke-boot.sh`:
+
+```bash
+# Verify both rootfs.ext4 and rootfs.erofs sequentially on /dev/kvm (auto also runs both when present)
+./tools/pumice-assets/smoke-boot.sh \
+  --rootfs-fs both \
+  --firecracker ./build/cargo_target/x86_64-unknown-linux-musl/release/firecracker \
+  --assets-dir ~/.local/share/pumice/assets/default
+
+# Select a single rootfs format (auto, ext4, erofs, or both)
+./tools/pumice-assets/smoke-boot.sh --rootfs-fs erofs
+
+# ARM64 asset scaffolding (cross-build or native aarch64)
+./tools/pumice-assets/build-assets.sh --arch aarch64 --rootfs-fs both --output-dir /tmp/pumice-arm64-assets
 ```

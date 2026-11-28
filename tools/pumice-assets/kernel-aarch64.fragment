@@ -1,0 +1,53 @@
+# Mandatory Pumice guest kernel configuration fragment (aarch64).
+# Applied on top of Firecracker's CI aarch64 microVM base config and verified by
+# tools/pumice-assets/build-assets.sh --arch aarch64 before emitting manifest.json.
+
+# VirtIO core, MMIO transport, multiport console, pmem, blk, and entropy
+CONFIG_VIRTIO=y
+CONFIG_VIRTIO_MMIO=y
+CONFIG_VIRTIO_CONSOLE=y
+CONFIG_VIRTIO_PMEM=y
+CONFIG_VIRTIO_BLK=y
+CONFIG_HW_RANDOM=y
+CONFIG_HW_RANDOM_VIRTIO=y
+
+# NVDIMM / DAX support for read-only virtio-pmem rootfs without guest page cache duplication
+CONFIG_ZONE_DEVICE=y
+CONFIG_LIBNVDIMM=y
+CONFIG_BLK_DEV_PMEM=y
+CONFIG_ND_BTT=y
+CONFIG_NVDIMM_DAX=y
+CONFIG_DAX=y
+CONFIG_FS_DAX=y
+CONFIG_FS_DAX_PMD=y
+
+# Filesystems: RO ext4 + kernel-native RO EROFS (FS_DAX via CONFIG_FS_DAX) + RAM-backed tmpfs/overlayfs
+CONFIG_EXT4_FS=y
+CONFIG_EXT4_FS_POSIX_ACL=y
+CONFIG_EXT4_FS_SECURITY=y
+# Linux 6.18 enables EROFS FS_DAX automatically whenever CONFIG_FS_DAX=y (no separate CONFIG_EROFS_FS_DAX symbol)
+CONFIG_EROFS_FS=y
+CONFIG_EROFS_FS_XATTR=y
+CONFIG_EROFS_FS_POSIX_ACL=y
+CONFIG_EROFS_FS_SECURITY=y
+CONFIG_OVERLAY_FS=y
+CONFIG_TMPFS=y
+CONFIG_TMPFS_POSIX_ACL=y
+CONFIG_TMPFS_XATTR=y
+CONFIG_DEVTMPFS=y
+CONFIG_DEVTMPFS_MOUNT=y
+CONFIG_PROC_FS=y
+CONFIG_SYSFS=y
+CONFIG_UNIX98_PTYS=y
+
+# Firecracker ARM64 4 KiB page size (matches 4096B ext4/EROFS DAX block size), ACPI/MMIO,
+# PL011 + 8250 serial consoles, and PID 1 event loop primitives
+CONFIG_ARM64_4K_PAGES=y
+CONFIG_ACPI=y
+CONFIG_SERIAL_8250=y
+CONFIG_SERIAL_8250_CONSOLE=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_EPOLL=y
+CONFIG_SIGNALFD=y
+CONFIG_MAGIC_SYSRQ=y

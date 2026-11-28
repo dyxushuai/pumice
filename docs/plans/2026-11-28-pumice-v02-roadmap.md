@@ -28,7 +28,7 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
 
 ---
 
-## 2. v0.2 Wave 1 (Launching Immediately in Parallel)
+## 2. v0.2 Wave 1 (Completed)
 
 1. **Track 1 — Zero-Root Guest→Host Proxy Tunnel (`VirtioConsole` Port 1 mux, ADR-0004)**:
    - Additive wire messages (`NetOpen`, `NetOpenAck`, `NetData`, `NetClose`) with `conn_id: u32`, bounded backpressure, and `epoch_id` isolation.
@@ -36,20 +36,35 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
    - `pumiced`: relay `NetOpen`/`NetData`/`NetClose` to the sandbox's registered `pumice-proxy` listener, fail closed when disabled/revoked, tear down all tunnels cleanly on rollback/remove/crash, and prove live on `/dev/kvm`.
 
 2. **Track 2 — First-Class EROFS in `pumiced` & `pumice image import --fs erofs` + `pumiced` P-Core Affinity (ADR-0003)**:
-   - Add `--rootfs-fs auto|ext4|erofs` to `pumiced` config/CLI, `doctor.rs` validation of `rootfs.erofs` alignment & DAX superblock (`CHUNKED_FILE` + uncompressed), and `baseline.rs`/`vmm_proc.rs` booting `rootfstype=erofs`.
-   - Pin `pumiced` to the hybrid-CPU non-LP-E P-core mask (matching Firecracker children, no-op on homogeneous hosts) to eliminate `Fork-to-exec` / `grpc_rollback_us` scheduling jitter.
-   - Add `--fs ext4|erofs` support to `pumice image import`.
+   - Added `--rootfs-fs auto|ext4|erofs` to `pumiced` config/CLI, `doctor.rs` validation of `rootfs.erofs` alignment & DAX superblock (`CHUNKED_FILE` + uncompressed), and `baseline.rs`/`vmm_proc.rs` booting `rootfstype=erofs`.
+   - Pinned `pumiced` to the hybrid-CPU non-LP-E P-core mask (matching Firecracker children, no-op on homogeneous hosts).
+   - Added `--fs ext4|erofs` support to `pumice image import`.
 
 3. **Track 3 — `pumice-py` Path B API, `pumice mcp` Workspace/Tree Tools & Developer Docs**:
-   - Expose full `network`, `secret_placeholders`, and `workspace` (snapshot, branch, diff, push, pull, merge-back) APIs in `sdk/python/src/pumice/{client,aio,types}.py` + `pytest` coverage.
-   - Expose workspace (`pumice_workspace_*`) and checkpoint-tree tools in `src/pumice-cli/src/mcp_tools.rs` + integration tests (strict zero-non-JSON stdout hygiene).
-   - Author `PUMICE.md` and runnable examples under `examples/` (`rl_rollout_pool.py`, `coding_agent_workspace.py`).
+   - Exposed `network`, `secret_placeholders`, and `workspace` (snapshot, branch, diff, push, pull, merge-back) APIs in `sdk/python/src/pumice/{client,aio,types}.py` + `pytest` coverage.
+   - Exposed workspace (`pumice_workspace_*`) and checkpoint-tree tools in `src/pumice-cli/src/mcp_tools.rs` + integration tests (strict zero-non-JSON stdout hygiene).
+   - Authored `PUMICE.md` and runnable examples under `examples/` (`rl_rollout_pool.py`, `coding_agent_workspace.py`).
 
 ---
 
-## 3. v0.2 Wave 2 (Planned After Wave 1 Lands)
+## 3. v0.2 Wave 2 & Wave 3 (Completed)
 
-1. **HTTPS Upstream TLS / Opt-In MITM Secret Injection in `pumice-proxy`**: Support real `https://api.github.com` / `https://api.openai.com` secret brokering without exposing real keys to guest RAM/snapshots.
-2. **Gate 2 / Gate 3 (`40 MiB`) Perf Recovery & Hardening**: Profile why `Fork-to-first-exec` (`5.54 ms`) and `40 MiB` rollback (`1035–1173 µs`) drifted above `5.0 ms` / `1000 µs` on idle host and restore comfortable `<5 ms` / `<1 ms` headroom across both `ext4` and `erofs`.
-3. **Optional `virtio-blk` CoW Persistent Workspace Disk Tier**: Opt-in disk tier for multi-GB `target/` / `node_modules/` builds without degrading Path A's pure-RAM `<1 ms` rollback tier.
-4. **Interactive PTY Streaming & Multi-Image CAS EROFS / ARM64 KVM**: `RunCommand` `tty: true` + resize, named persistent sessions, diff-only / deduplicated multi-image EROFS store, and `aarch64` KVM support.
+1. **Wave 2 — HTTPS Upstream TLS / Opt-In MITM Secret Injection (`pumice-proxy`)**:
+   - Implemented Mode 1 (plain HTTP → HTTPS upstream TLS upgrade) and Mode 2 (opt-in ephemeral root CA `CONNECT` MITM) with leaf cert caching, SNI/Host validation, and response scrubbing (`1e2c3485d`, `3d4671723`).
+2. **Wave 2 — Gate 2 / Gate 3 Performance Recovery (`vmm`, `pumiced`)**:
+   - Overlapped vCPU restore with parallel memory revert (`977121f87`, `1f88c656d`) to recover `Fork-to-first-exec` and `40 MiB` VMM rollback headroom.
+3. **Wave 3 — Persistent CoW Workspace Disks (`pumice-disk`) & Interactive PTY Streaming**:
+   - Implemented sparse `ext4` `virtio-blk` CoW disk engine (`FICLONE` snapshots, clones, and rollbacks) and bidirectional `RunInteractive` PTY streaming + resize across `pumice-proto`, `pumice-agent`, `pumiced`, `pumice-cli`, and `pumice-py` (`1c22f59d8`..`cc5a209a0`).
+
+---
+
+## 4. v0.3 Wave 1 & Next Steps
+
+1. **Production Hygiene, Proxy Compression Hardening & ARM64 Asset Prep (v0.3 Wave 1)**:
+   - CI license hygiene in `deny.toml` (`CDLA-Permissive-2.0` for `webpki-roots`, `Zlib` for `foldhash`) so `cargo deny check advisories bans licenses` passes cleanly.
+   - `pumice-proxy` response compression-scrubbing hardening across both plain HTTP/Mode 1 TLS upgrade and Mode 2 MITM: overrides `Accept-Encoding` to `identity` on secret-scrubbing hosts/requests so upstream `gzip`/`br` responses cannot bypass Aho-Corasick secret scrubbing, while preserving `Accept-Encoding` on non-secret pass-through requests.
+   - Dual-FS `tools/pumice-assets/smoke-boot.sh` (`--rootfs-fs auto|ext4|erofs|both`) verified live on `/dev/kvm` for both `ext4` and `erofs`, plus `tools/pumice-assets/kernel-aarch64.fragment` and `--arch x86_64|aarch64` scaffolding in `tools/pumice-assets/build-assets.sh`.
+2. **Upcoming v0.3 Priorities**:
+   - Native `aarch64` KVM CI validation and reproducible ARM64 guest asset publishing.
+   - Multi-image deduplicated CAS EROFS store for rapid image layering without guest FUSE.
+   - End-to-end soak benchmarks and policy/vault hot-reload stress testing under concurrent sandboxes.

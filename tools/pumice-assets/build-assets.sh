@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Reproducible offline base asset builder for Pumice MVP 1.
 # Produces:
-#   - vmlinux        (uncompressed x86_64 ELF kernel with verified CONFIG_* flags)
+#   - vmlinux        (uncompressed x86_64 ELF or aarch64 PE Image with verified CONFIG_* flags)
 #   - vmlinux.config (exact .config used to build/verify vmlinux)
 #   - rootfs.ext4    (4 KiB block-size RO ext4 image padded to an exact 2 MiB multiple; default)
 #   - rootfs.erofs   (optional 4 KiB chunk-deduped RO EROFS DAX image aligned to 2 MiB; --rootfs-fs erofs|both)
@@ -15,12 +15,13 @@ FRAGMENT_FILE="${SCRIPT_DIR}/kernel.fragment"
 SMOKE_INIT_FILE="${SCRIPT_DIR}/smoke-init.sh"
 
 PMEM_ALIGNMENT=$((2 * 1024 * 1024)) # 2 MiB (Pmem::ALIGNMENT in Firecracker)
-EXT4_BLOCK_SIZE=4096               # Required by ext4 FS_DAX on x86_64 (PAGE_SIZE)
-EROFS_BLOCK_SIZE=4096              # Required by EROFS FS_DAX on x86_64 (PAGE_SIZE)
+EXT4_BLOCK_SIZE=4096               # Required by ext4 FS_DAX on 4 KiB PAGE_SIZE (x86_64 & arm64 4K)
+EROFS_BLOCK_SIZE=4096              # Required by EROFS FS_DAX on 4 KiB PAGE_SIZE (x86_64 & arm64 4K)
 EROFS_CHUNK_SIZE=4096              # 4 KiB chunk-based layout for EROFS S_DAX + content-addressed block dedup
 
 DEFAULT_OUTPUT_DIR="${PUMICE_ASSETS_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pumice/assets/default}"
 DEFAULT_CACHE_DIR="${PUMICE_ASSETS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/pumice-assets}"
+DEFAULT_ARCH="x86_64"
 DEFAULT_KERNEL_VERSION="6.18.65"
 DEFAULT_ALPINE_VERSION="3.24.4"
 DEFAULT_ASSET_VERSION="mvp1-v1"
@@ -28,6 +29,7 @@ DEFAULT_KERNEL_CMDLINE="console=ttyS0 reboot=k panic=1 pci=off root=/dev/pmem0 r
 
 OUTPUT_DIR="${DEFAULT_OUTPUT_DIR}"
 CACHE_DIR="${DEFAULT_CACHE_DIR}"
+TARGET_ARCH="${DEFAULT_ARCH}"
 KERNEL_VERSION="${DEFAULT_KERNEL_VERSION}"
 ALPINE_VERSION="${DEFAULT_ALPINE_VERSION}"
 ASSET_VERSION="${DEFAULT_ASSET_VERSION}"
@@ -46,21 +48,22 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [OPTIONS]
 
-Build and verify Pumice MVP 1 offline base assets (vmlinux, 2 MiB-aligned RO rootfs.ext4, manifest.json).
+Build and verify Pumice MVP 1 offline base assets (vmlinux, 2 MiB-aligned RO rootfs, manifest.json).
 
 Options:
+  --arch <arch>            Target guest architecture: x86_64 (default) or aarch64
   --output-dir <dir>       Output directory (default: ${DEFAULT_OUTPUT_DIR})
   --cache-dir <dir>        Build/download cache directory (default: ${DEFAULT_CACHE_DIR})
-  --kernel-version <ver>   Linux x86_64 kernel version to build (default: ${DEFAULT_KERNEL_VERSION})
+  --kernel-version <ver>   Linux kernel version to build (default: ${DEFAULT_KERNEL_VERSION})
   --base-config <path>     Base kernel config (default: matching Firecracker CI config)
   --kernel-src <dir>       Existing unpacked Linux source tree (skip download)
-  --vmlinux <path>         Use existing vmlinux (still verifies --kernel-config against kernel.fragment)
+  --vmlinux <path>         Use existing vmlinux (still verifies --kernel-config against arch fragment)
   --kernel-config <path>   Kernel .config accompanying --vmlinux (default: <vmlinux>.config)
   --skip-kernel            Reuse existing vmlinux + vmlinux.config in --output-dir (still verifies .config)
   --alpine-version <ver>   Alpine version for rootfs (default: ${DEFAULT_ALPINE_VERSION})
   --rootfs-fs <fs>         Rootfs filesystem format: ext4 (default), erofs, or both
   --rootfs-size-mb <mb>    Override rootfs image size in MiB (rounded up to exact 2 MiB multiple)
-  --agent-bin <path>       Embed static x86_64 pumice-agent binary at /sbin/pumice-agent
+  --agent-bin <path>       Embed static target-arch pumice-agent binary at /sbin/pumice-agent
   --no-docker              Build rootfs without Docker (uses alpine-minirootfs + fakeroot + host mkfs)
   --asset-version <ver>    Asset version recorded in manifest.json (default: ${DEFAULT_ASSET_VERSION})
   --jobs <n>               Parallel make jobs (default: ${JOBS})
@@ -81,29 +84,53 @@ require_cmd() {
     command -v "$1" >/dev/null 2>&1 || die "Required command not found: $1"
 }
 
+require_arg() {
+    [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1 (use --help)"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
-        --cache-dir) CACHE_DIR="$2"; shift 2 ;;
-        --kernel-version) KERNEL_VERSION="$2"; shift 2 ;;
-        --base-config) BASE_CONFIG="$2"; shift 2 ;;
-        --kernel-src) KERNEL_SRC="$2"; shift 2 ;;
-        --vmlinux) PREBUILT_VMLINUX="$2"; shift 2 ;;
-        --kernel-config) PREBUILT_CONFIG="$2"; shift 2 ;;
+        --arch) require_arg "$1" "${2:-}"; TARGET_ARCH="$2"; shift 2 ;;
+        --output-dir) require_arg "$1" "${2:-}"; OUTPUT_DIR="$2"; shift 2 ;;
+        --cache-dir) require_arg "$1" "${2:-}"; CACHE_DIR="$2"; shift 2 ;;
+        --kernel-version) require_arg "$1" "${2:-}"; KERNEL_VERSION="$2"; shift 2 ;;
+        --base-config) require_arg "$1" "${2:-}"; BASE_CONFIG="$2"; shift 2 ;;
+        --kernel-src) require_arg "$1" "${2:-}"; KERNEL_SRC="$2"; shift 2 ;;
+        --vmlinux) require_arg "$1" "${2:-}"; PREBUILT_VMLINUX="$2"; shift 2 ;;
+        --kernel-config) require_arg "$1" "${2:-}"; PREBUILT_CONFIG="$2"; shift 2 ;;
         --skip-kernel) SKIP_KERNEL=1; shift ;;
-        --alpine-version) ALPINE_VERSION="$2"; shift 2 ;;
-        --rootfs-fs) ROOTFS_FS="$2"; shift 2 ;;
-        --rootfs-size-mb) ROOTFS_SIZE_MB="$2"; shift 2 ;;
-        --agent-bin) AGENT_BIN="$2"; shift 2 ;;
+        --alpine-version) require_arg "$1" "${2:-}"; ALPINE_VERSION="$2"; shift 2 ;;
+        --rootfs-fs) require_arg "$1" "${2:-}"; ROOTFS_FS="$2"; shift 2 ;;
+        --rootfs-size-mb) require_arg "$1" "${2:-}"; ROOTFS_SIZE_MB="$2"; shift 2 ;;
+        --agent-bin) require_arg "$1" "${2:-}"; AGENT_BIN="$2"; shift 2 ;;
         --no-docker) USE_DOCKER=0; shift ;;
-        --asset-version) ASSET_VERSION="$2"; shift 2 ;;
-        --jobs) JOBS="$2"; shift 2 ;;
+        --asset-version) require_arg "$1" "${2:-}"; ASSET_VERSION="$2"; shift 2 ;;
+        --jobs) require_arg "$1" "${2:-}"; JOBS="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1 (use --help)" ;;
     esac
 done
 
-[[ "$(uname -m)" == "x86_64" ]] || die "Pumice MVP 1 targets x86_64 (found $(uname -m))"
+case "${TARGET_ARCH}" in
+    x86_64)
+        FRAGMENT_FILE="${SCRIPT_DIR}/kernel.fragment"
+        KERNEL_MAKE_ARCH="x86_64"
+        KERNEL_IMAGE_TARGET="vmlinux"
+        KERNEL_IMAGE_REL_PATH="vmlinux"
+        KERNEL_RELEASE_PREFIX="^# Linux/x86 "
+        ;;
+    aarch64)
+        FRAGMENT_FILE="${SCRIPT_DIR}/kernel-aarch64.fragment"
+        KERNEL_MAKE_ARCH="arm64"
+        KERNEL_IMAGE_TARGET="Image"
+        KERNEL_IMAGE_REL_PATH="arch/arm64/boot/Image"
+        KERNEL_RELEASE_PREFIX="^# Linux/arm64 "
+        ;;
+    *)
+        die "Unsupported --arch '${TARGET_ARCH}' (expected: x86_64 or aarch64)"
+        ;;
+esac
+
 case "${ROOTFS_FS}" in
     ext4|erofs|both) ;;
     *) die "Unsupported --rootfs-fs '${ROOTFS_FS}' (expected: ext4, erofs, or both)" ;;
@@ -123,9 +150,15 @@ CACHE_DIR="$(cd "${CACHE_DIR}" && pwd)"
 if [[ -n "${AGENT_BIN}" ]]; then
     [[ -f "${AGENT_BIN}" ]] || die "--agent-bin file not found: ${AGENT_BIN}"
     AGENT_BIN="$(cd "$(dirname "${AGENT_BIN}")" && pwd)/$(basename "${AGENT_BIN}")"
-    # Verify ELF magic bytes (7f 45 4c 46)
+    # Verify ELF magic bytes (7f 45 4c 46) and target e_machine (LE: 3e00=x86_64, b700=aarch64)
     ELF_MAGIC="$(od -An -tx1 -N4 "${AGENT_BIN}" | tr -d ' \n')"
     [[ "${ELF_MAGIC}" == "7f454c46" ]] || die "--agent-bin is not an ELF binary: ${AGENT_BIN}"
+    ELF_MACHINE="$(od -An -tx1 -j18 -N2 "${AGENT_BIN}" | tr -d ' \n')"
+    if [[ "${TARGET_ARCH}" == "x86_64" && "${ELF_MACHINE}" != "3e00" ]]; then
+        die "--agent-bin ELF e_machine=${ELF_MACHINE} does not match --arch x86_64 (expected 3e00): ${AGENT_BIN}"
+    elif [[ "${TARGET_ARCH}" == "aarch64" && "${ELF_MACHINE}" != "b700" ]]; then
+        die "--agent-bin ELF e_machine=${ELF_MACHINE} does not match --arch aarch64 (expected b700): ${AGENT_BIN}"
+    fi
 fi
 
 # Verify every mandatory CONFIG_*=y symbol in kernel.fragment is enabled in the target .config.
@@ -177,15 +210,15 @@ resolve_base_config() {
 
     local major_minor
     major_minor="$(printf '%s' "${KERNEL_VERSION}" | awk -F. '{print $1 "." $2}')"
-    local candidate="${REPO_ROOT}/resources/guest_configs/microvm-kernel-ci-x86_64-${major_minor}.config"
+    local candidate="${REPO_ROOT}/resources/guest_configs/microvm-kernel-ci-${TARGET_ARCH}-${major_minor}.config"
     if [[ -f "${candidate}" ]]; then
         printf '%s' "${candidate}"
         return
     fi
 
-    # Fallback to latest Firecracker x86_64 CI config
-    candidate="${REPO_ROOT}/resources/guest_configs/microvm-kernel-ci-x86_64-6.18.config"
-    [[ -f "${candidate}" ]] || die "Could not locate Firecracker x86_64 base kernel config"
+    # Fallback to latest Firecracker CI config for target arch
+    candidate="${REPO_ROOT}/resources/guest_configs/microvm-kernel-ci-${TARGET_ARCH}-6.18.config"
+    [[ -f "${candidate}" ]] || die "Could not locate Firecracker ${TARGET_ARCH} base kernel config"
     printf '%s' "${candidate}"
 }
 
@@ -208,7 +241,7 @@ build_or_verify_kernel() {
         if [[ "$(realpath "${cfg}")" != "$(realpath -m "${out_config}")" ]]; then
             cp -f "${cfg}" "${out_config}"
         fi
-        BUILT_KERNEL_RELEASE="$(grep -m1 '^# Linux/x86 ' "${out_config}" | awk '{print $3}' || true)"
+        BUILT_KERNEL_RELEASE="$(grep -m1 "${KERNEL_RELEASE_PREFIX}" "${out_config}" | awk '{print $3}' || true)"
         BUILT_KERNEL_RELEASE="${BUILT_KERNEL_RELEASE:-${KERNEL_VERSION}}"
         log "Using verified prebuilt vmlinux: ${out_vmlinux} (${BUILT_KERNEL_RELEASE})"
         return
@@ -218,7 +251,7 @@ build_or_verify_kernel() {
         [[ -f "${out_vmlinux}" ]] || die "--skip-kernel specified, but ${out_vmlinux} does not exist"
         [[ -f "${out_config}" ]] || die "--skip-kernel specified, but ${out_config} does not exist"
         verify_kernel_config "${out_config}" "${require_erofs_prebuilt}"
-        BUILT_KERNEL_RELEASE="$(grep -m1 '^# Linux/x86 ' "${out_config}" | awk '{print $3}' || true)"
+        BUILT_KERNEL_RELEASE="$(grep -m1 "${KERNEL_RELEASE_PREFIX}" "${out_config}" | awk '{print $3}' || true)"
         BUILT_KERNEL_RELEASE="${BUILT_KERNEL_RELEASE:-${KERNEL_VERSION}}"
         log "Reusing verified vmlinux in ${out_vmlinux} (${BUILT_KERNEL_RELEASE})"
         return
@@ -228,9 +261,19 @@ build_or_verify_kernel() {
         require_cmd "${cmd}"
     done
 
+    local make_arch_args=("ARCH=${KERNEL_MAKE_ARCH}")
+    local host_arch
+    host_arch="$(uname -m)"
+    if [[ "${host_arch}" != "${TARGET_ARCH}" ]]; then
+        local default_cross="${TARGET_ARCH}-linux-gnu-"
+        local cross="${CROSS_COMPILE:-${default_cross}}"
+        require_cmd "${cross}gcc"
+        make_arch_args+=("CROSS_COMPILE=${cross}")
+    fi
+
     local base_cfg
     base_cfg="$(resolve_base_config)"
-    log "Building Linux ${KERNEL_VERSION} (base config: ${base_cfg})"
+    log "Building Linux ${KERNEL_VERSION} for ${TARGET_ARCH} (base config: ${base_cfg})"
 
     local src_dir="${KERNEL_SRC}"
     if [[ -z "${src_dir}" ]]; then
@@ -250,22 +293,22 @@ build_or_verify_kernel() {
         fi
     fi
 
-    local build_dir="${CACHE_DIR}/build-x86_64-${KERNEL_VERSION}"
+    local build_dir="${CACHE_DIR}/build-${TARGET_ARCH}-${KERNEL_VERSION}"
     mkdir -p "${build_dir}"
 
     # Concatenate base config and mandatory fragment; later values override earlier ones.
     awk 1 "${base_cfg}" "${FRAGMENT_FILE}" > "${build_dir}/.config"
-    make -C "${src_dir}" O="${build_dir}" ARCH=x86_64 olddefconfig
+    make -C "${src_dir}" O="${build_dir}" "${make_arch_args[@]}" olddefconfig
 
     # Fail fast before compilation if Kconfig dropped any required option.
     verify_kernel_config "${build_dir}/.config"
 
-    log "Compiling vmlinux with -j${JOBS}..."
-    make -C "${src_dir}" O="${build_dir}" ARCH=x86_64 -j"${JOBS}" vmlinux
+    log "Compiling ${KERNEL_IMAGE_TARGET} (${TARGET_ARCH}) with -j${JOBS}..."
+    make -C "${src_dir}" O="${build_dir}" "${make_arch_args[@]}" -j"${JOBS}" "${KERNEL_IMAGE_TARGET}"
 
     verify_kernel_config "${build_dir}/.config"
 
-    cp -f "${build_dir}/vmlinux" "${out_vmlinux}"
+    cp -f "${build_dir}/${KERNEL_IMAGE_REL_PATH}" "${out_vmlinux}"
     cp -f "${build_dir}/.config" "${out_config}"
     if [[ -f "${build_dir}/include/config/kernel.release" ]]; then
         BUILT_KERNEL_RELEASE="$(cat "${build_dir}/include/config/kernel.release")"
@@ -284,6 +327,7 @@ build_rootfs_docker() {
 
     local docker_args=(
         run --rm -i
+        -e "PUMICE_TARGET_ARCH=${TARGET_ARCH}"
         -e "PUMICE_ROOTFS_FS=${ROOTFS_FS}"
         -e "PUMICE_ROOTFS_SIZE_MB=${ROOTFS_SIZE_MB}"
         -e "PUMICE_PMEM_ALIGNMENT=${PMEM_ALIGNMENT}"
@@ -295,6 +339,11 @@ build_rootfs_docker() {
         -v "${OUTPUT_DIR}:/out"
         -v "${SMOKE_INIT_FILE}:/in/smoke-init.sh:ro"
     )
+    if [[ "${TARGET_ARCH}" == "aarch64" && "$(uname -m)" != "aarch64" ]]; then
+        docker_args+=(--platform linux/arm64)
+    elif [[ "${TARGET_ARCH}" == "x86_64" && "$(uname -m)" != "x86_64" ]]; then
+        docker_args+=(--platform linux/amd64)
+    fi
     if [[ -n "${AGENT_BIN}" ]]; then
         docker_args+=(-v "${AGENT_BIN}:/in/pumice-agent:ro")
     fi
@@ -316,7 +365,7 @@ mkdir -p "${ROOTFS}"
 # Install minimal Alpine base + coding-agent toolchain into clean target root
 apk --root "${ROOTFS}" \
     --initdb \
-    --arch x86_64 \
+    --arch "${PUMICE_TARGET_ARCH}" \
     --keys-dir /etc/apk/keys \
     --repositories-file /etc/apk/repositories \
     add --no-cache \
@@ -452,9 +501,9 @@ build_rootfs_nodocker() {
 
     local alpine_branch
     alpine_branch="$(printf '%s' "${ALPINE_VERSION}" | awk -F. '{print $1 "." $2}')"
-    local tarball_name="alpine-minirootfs-${ALPINE_VERSION}-x86_64.tar.gz"
+    local tarball_name="alpine-minirootfs-${ALPINE_VERSION}-${TARGET_ARCH}.tar.gz"
     local tarball="${CACHE_DIR}/${tarball_name}"
-    local url="https://dl-cdn.alpinelinux.org/alpine/v${alpine_branch}/releases/x86_64/${tarball_name}"
+    local url="https://dl-cdn.alpinelinux.org/alpine/v${alpine_branch}/releases/${TARGET_ARCH}/${tarball_name}"
 
     if [[ ! -f "${tarball}" ]]; then
         log "Downloading ${url}"
@@ -724,7 +773,7 @@ write_manifest() {
 {
   "schema_version": 1,
   "asset_version": "${ASSET_VERSION}",
-  "arch": "x86_64",
+  "arch": "${TARGET_ARCH}",
   "kernel_version": "${BUILT_KERNEL_RELEASE}",
   "kernel_cmdline": "${DEFAULT_KERNEL_CMDLINE}",
   "pmem_alignment_bytes": ${PMEM_ALIGNMENT},

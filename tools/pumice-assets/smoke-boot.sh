@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Empirically boot-test Pumice offline assets (vmlinux + RO 2 MiB-aligned rootfs.ext4)
+# Empirically boot-test Pumice offline assets (vmlinux + RO 2 MiB-aligned rootfs.ext4 / rootfs.erofs)
 # with Firecracker over virtio-pmem (read_only=true, root_device=true) + DAX on /dev/kvm.
 
 set -euo pipefail
@@ -17,13 +17,13 @@ usage() {
 Usage: $(basename "$0") [OPTIONS]
 
 Verify manifest digests, 2 MiB alignment, and real Firecracker /dev/kvm boot over
-read-only virtio-pmem + DAX + overlayfs (ext4 or EROFS).
+read-only virtio-pmem + DAX + overlayfs (ext4, EROFS, or both).
 
 Options:
-  --assets-dir <dir>    Directory containing vmlinux, rootfs image, manifest.json (default: ${ASSETS_DIR})
-  --rootfs-fs <fs>      Rootfs filesystem to boot: auto (default, from manifest.json), ext4, or erofs
+  --assets-dir <dir>    Directory containing vmlinux, rootfs image(s), manifest.json (default: ${ASSETS_DIR})
+  --rootfs-fs <fs>      Rootfs filesystem(s) to boot: auto (default, picks manifest rootfs or both when present), ext4, erofs, or both
   --firecracker <path>  Path to firecracker binary (auto-detected if omitted)
-  --timeout <sec>       Boot timeout in seconds (default: ${TIMEOUT_SEC})
+  --timeout <sec>       Boot timeout in seconds per filesystem (default: ${TIMEOUT_SEC})
   -h, --help            Show this help message
 EOF
 }
@@ -33,20 +33,24 @@ die() {
     exit 1
 }
 
+require_arg() {
+    [[ $# -ge 2 && -n "$2" ]] || die "Missing value for $1 (use --help)"
+}
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --assets-dir) ASSETS_DIR="$2"; shift 2 ;;
-        --rootfs-fs) ROOTFS_FS="$2"; shift 2 ;;
-        --firecracker) FIRECRACKER_BIN="$2"; shift 2 ;;
-        --timeout) TIMEOUT_SEC="$2"; shift 2 ;;
+        --assets-dir) require_arg "$1" "${2:-}"; ASSETS_DIR="$2"; shift 2 ;;
+        --rootfs-fs) require_arg "$1" "${2:-}"; ROOTFS_FS="$2"; shift 2 ;;
+        --firecracker) require_arg "$1" "${2:-}"; FIRECRACKER_BIN="$2"; shift 2 ;;
+        --timeout) require_arg "$1" "${2:-}"; TIMEOUT_SEC="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
         *) die "Unknown option: $1" ;;
     esac
 done
 
 case "${ROOTFS_FS}" in
-    auto|ext4|erofs) ;;
-    *) die "Unsupported --rootfs-fs '${ROOTFS_FS}' (expected: auto, ext4, or erofs)" ;;
+    auto|ext4|erofs|both) ;;
+    *) die "Unsupported --rootfs-fs '${ROOTFS_FS}' (expected: auto, ext4, erofs, or both)" ;;
 esac
 
 ASSETS_DIR="$(cd "${ASSETS_DIR}" && pwd)"
@@ -58,35 +62,54 @@ VMLINUX_CFG="${ASSETS_DIR}/vmlinux.config"
 [[ -f "${VMLINUX}" ]] || die "Missing vmlinux: ${VMLINUX}"
 [[ -f "${MANIFEST}" ]] || die "Missing manifest.json: ${MANIFEST}"
 
-ROOTFS_NAME="rootfs.ext4"
-EXPECTED_FS="ext4"
-if [[ "${ROOTFS_FS}" == "auto" ]]; then
+MANIFEST_ARCH="x86_64"
+if command -v jq >/dev/null 2>&1; then
+    MANIFEST_ARCH="$(jq -r '.arch // "x86_64"' "${MANIFEST}")"
+elif grep -qE '"arch"[[:space:]]*:[[:space:]]*"aarch64"' "${MANIFEST}"; then
+    MANIFEST_ARCH="aarch64"
+fi
+
+FRAGMENT_FILE="${SCRIPT_DIR}/kernel.fragment"
+if [[ "${MANIFEST_ARCH}" == "aarch64" && -f "${SCRIPT_DIR}/kernel-aarch64.fragment" ]]; then
+    FRAGMENT_FILE="${SCRIPT_DIR}/kernel-aarch64.fragment"
+fi
+
+FS_LIST=()
+if [[ "${ROOTFS_FS}" == "both" ]]; then
+    FS_LIST=(ext4 erofs)
+elif [[ "${ROOTFS_FS}" == "erofs" ]]; then
+    FS_LIST=(erofs)
+elif [[ "${ROOTFS_FS}" == "ext4" ]]; then
+    FS_LIST=(ext4)
+else
     if command -v jq >/dev/null 2>&1; then
-        MANIFEST_ROOTFS="$(jq -r '.assets.rootfs.filename // "rootfs.ext4"' "${MANIFEST}")"
-        ROOTFS_NAME="${MANIFEST_ROOTFS}"
-        if [[ "${ROOTFS_NAME}" == *.erofs ]]; then
-            EXPECTED_FS="erofs"
+        HAS_EXT4_SHA="$(jq -r '(.sha256["rootfs.ext4"] // (if .assets.rootfs.filename == "rootfs.ext4" then .assets.rootfs.sha256 else empty end)) // empty' "${MANIFEST}")"
+        HAS_EROFS_SHA="$(jq -r '(.sha256["rootfs.erofs"] // (if .assets.rootfs.filename == "rootfs.erofs" then .assets.rootfs.sha256 else (.assets.rootfs_erofs.sha256 // empty) end)) // empty' "${MANIFEST}")"
+        if [[ -n "${HAS_EXT4_SHA}" && -n "${HAS_EROFS_SHA}" \
+            && -f "${ASSETS_DIR}/rootfs.ext4" && -f "${ASSETS_DIR}/rootfs.erofs" ]]; then
+            FS_LIST=(ext4 erofs)
         else
-            EXPECTED_FS="ext4"
+            MANIFEST_ROOTFS="$(jq -r '.assets.rootfs.filename // "rootfs.ext4"' "${MANIFEST}")"
+            if [[ "${MANIFEST_ROOTFS}" == *.erofs || ( ! -f "${ASSETS_DIR}/rootfs.ext4" && -f "${ASSETS_DIR}/rootfs.erofs" ) ]]; then
+                FS_LIST=(erofs)
+            else
+                FS_LIST=(ext4)
+            fi
         fi
+    elif [[ -f "${ASSETS_DIR}/rootfs.ext4" && -f "${ASSETS_DIR}/rootfs.erofs" ]]; then
+        FS_LIST=(ext4 erofs)
     elif grep -qE '"filename"[[:space:]]*:[[:space:]]*"rootfs\.erofs"' "${MANIFEST}" \
         || [[ ! -f "${ASSETS_DIR}/rootfs.ext4" && -f "${ASSETS_DIR}/rootfs.erofs" ]]; then
-        ROOTFS_NAME="rootfs.erofs"
-        EXPECTED_FS="erofs"
+        FS_LIST=(erofs)
+    else
+        FS_LIST=(ext4)
     fi
-elif [[ "${ROOTFS_FS}" == "erofs" ]]; then
-    ROOTFS_NAME="rootfs.erofs"
-    EXPECTED_FS="erofs"
-else
-    ROOTFS_NAME="rootfs.ext4"
-    EXPECTED_FS="ext4"
 fi
-ROOTFS="${ASSETS_DIR}/${ROOTFS_NAME}"
-[[ -f "${ROOTFS}" ]] || die "Missing ${ROOTFS_NAME}: ${ROOTFS}"
 
 if [[ -z "${FIRECRACKER_BIN}" ]]; then
+    HOST_ARCH="$(uname -m)"
     for candidate in \
-        "${REPO_ROOT}/build/cargo_target/x86_64-unknown-linux-musl/release/firecracker" \
+        "${REPO_ROOT}/build/cargo_target/${HOST_ARCH}-unknown-linux-musl/release/firecracker" \
         "${REPO_ROOT}/build/cargo_target/release/firecracker" \
         "${REPO_ROOT}/build/cargo_target/debug/firecracker" \
         "$(command -v firecracker 2>/dev/null || true)"; do
@@ -98,63 +121,76 @@ if [[ -z "${FIRECRACKER_BIN}" ]]; then
 fi
 [[ -n "${FIRECRACKER_BIN}" && -x "${FIRECRACKER_BIN}" ]] || die "Firecracker binary not found (pass --firecracker)"
 
-# 1. Verify manifest JSON & SHA-256 digests
-if command -v jq >/dev/null 2>&1; then
-    EXPECTED_VMLINUX_SHA="$(jq -r '.assets.vmlinux.sha256' "${MANIFEST}")"
-    EXPECTED_ROOTFS_SHA="$(jq -r --arg name "${ROOTFS_NAME}" '.sha256[$name] // (if .assets.rootfs.filename == $name then .assets.rootfs.sha256 else empty end)' "${MANIFEST}")"
-    ACTUAL_VMLINUX_SHA="$(sha256sum "${VMLINUX}" | awk '{print $1}')"
-    ACTUAL_ROOTFS_SHA="$(sha256sum "${ROOTFS}" | awk '{print $1}')"
-    [[ "${EXPECTED_VMLINUX_SHA}" == "${ACTUAL_VMLINUX_SHA}" ]] || die "vmlinux SHA-256 mismatch"
-    [[ -n "${EXPECTED_ROOTFS_SHA}" ]] || die "manifest.json has no SHA-256 entry for ${ROOTFS_NAME}"
-    [[ "${EXPECTED_ROOTFS_SHA}" == "${ACTUAL_ROOTFS_SHA}" ]] || die "${ROOTFS_NAME} SHA-256 mismatch"
-    printf '[smoke-boot] Verified manifest.json SHA-256 digests (%s)\n' "${ROOTFS_NAME}"
-fi
+TMP_BASE="$(mktemp -d /tmp/pumice-smoke-boot.XXXXXX)"
+trap 'rm -rf "${TMP_BASE}"' EXIT
 
-# 2. Verify 2 MiB alignment and filesystem header invariants
-ROOTFS_SIZE="$(stat -c '%s' "${ROOTFS}")"
-PMEM_ALIGNMENT=$((2 * 1024 * 1024))
-[[ $(( ROOTFS_SIZE % PMEM_ALIGNMENT )) -eq 0 ]] || die "${ROOTFS_NAME} (${ROOTFS_SIZE}B) is not 2 MiB aligned"
-if [[ "${EXPECTED_FS}" == "erofs" ]]; then
-    SB_MAGIC="$(od -An -tx1 -j1024 -N4 "${ROOTFS}" | tr -d ' \n')"
-    [[ "${SB_MAGIC}" == "e2e1f5e0" ]] || die "${ROOTFS_NAME} is not a valid EROFS image (magic=${SB_MAGIC})"
-    BLKSZBITS_HEX="$(od -An -tx1 -j1036 -N1 "${ROOTFS}" | tr -d ' \n')"
-    [[ $(( 1 << 16#${BLKSZBITS_HEX} )) -eq 4096 ]] || die "${ROOTFS_NAME} block size is not 4096B (required for DAX)"
-    FEATURE_INCOMPAT="$(od -An -tu4 -j1104 -N4 "${ROOTFS}" | tr -d ' \n')"
-    [[ $(( FEATURE_INCOMPAT & 0x04 )) -ne 0 ]] || die "${ROOTFS_NAME} lacks EROFS_FEATURE_INCOMPAT_CHUNKED_FILE (feature_incompat=${FEATURE_INCOMPAT})"
-    [[ $(( FEATURE_INCOMPAT & 0x32 )) -eq 0 ]] || die "${ROOTFS_NAME} has compressed incompat features incompatible with FS_DAX (feature_incompat=${FEATURE_INCOMPAT})"
-fi
+smoke_boot_one() {
+    local expected_fs="$1"
+    local rootfs_name="rootfs.${expected_fs}"
+    local rootfs="${ASSETS_DIR}/${rootfs_name}"
+    [[ -f "${rootfs}" ]] || die "Missing ${rootfs_name}: ${rootfs}"
 
-# 3. Verify mandatory kernel configs if vmlinux.config is present
-if [[ -f "${VMLINUX_CFG}" ]]; then
-    EROFS_MISSING=()
-    while IFS= read -r line; do
-        line="${line%%#*}"
-        line="$(printf '%s' "${line}" | tr -d '[:space:]')"
-        [[ -n "${line}" ]] || continue
-        if ! grep -qxF "${line}" "${VMLINUX_CFG}"; then
-            if [[ "${EXPECTED_FS}" == "ext4" && "${line}" == CONFIG_EROFS_FS* ]]; then
-                EROFS_MISSING+=("${line}")
-            else
-                die "Missing mandatory config in ${VMLINUX_CFG}: ${line}"
-            fi
-        fi
-    done < "${SCRIPT_DIR}/kernel.fragment"
-    if [[ ${#EROFS_MISSING[@]} -gt 0 ]]; then
-        printf '[smoke-boot] WARNING: Pre-EROFS ext4 kernel config lacks (%s); rebuild vmlinux for EROFS support\n' "${EROFS_MISSING[*]}"
-    else
-        printf '[smoke-boot] Verified all mandatory CONFIG_* flags in vmlinux.config\n'
+    # 1. Verify manifest JSON & SHA-256 digests
+    if command -v jq >/dev/null 2>&1; then
+        local expected_vmlinux_sha expected_rootfs_sha actual_vmlinux_sha actual_rootfs_sha
+        expected_vmlinux_sha="$(jq -r '.assets.vmlinux.sha256' "${MANIFEST}")"
+        expected_rootfs_sha="$(jq -r --arg name "${rootfs_name}" '.sha256[$name] // (if .assets.rootfs.filename == $name then .assets.rootfs.sha256 else empty end)' "${MANIFEST}")"
+        actual_vmlinux_sha="$(sha256sum "${VMLINUX}" | awk '{print $1}')"
+        actual_rootfs_sha="$(sha256sum "${rootfs}" | awk '{print $1}')"
+        [[ "${expected_vmlinux_sha}" == "${actual_vmlinux_sha}" ]] || die "vmlinux SHA-256 mismatch"
+        [[ -n "${expected_rootfs_sha}" ]] || die "manifest.json has no SHA-256 entry for ${rootfs_name}"
+        [[ "${expected_rootfs_sha}" == "${actual_rootfs_sha}" ]] || die "${rootfs_name} SHA-256 mismatch"
+        printf '[smoke-boot] Verified manifest.json SHA-256 digests (%s)\n' "${rootfs_name}"
     fi
-fi
 
-TMP_DIR="$(mktemp -d /tmp/pumice-smoke-boot.XXXXXX)"
-trap 'rm -rf "${TMP_DIR}"' EXIT
+    # 2. Verify 2 MiB alignment and filesystem header invariants
+    local rootfs_size pmem_alignment
+    rootfs_size="$(stat -c '%s' "${rootfs}")"
+    pmem_alignment=$((2 * 1024 * 1024))
+    [[ $(( rootfs_size % pmem_alignment )) -eq 0 ]] || die "${rootfs_name} (${rootfs_size}B) is not 2 MiB aligned"
+    if [[ "${expected_fs}" == "erofs" ]]; then
+        local sb_magic blkszbits_hex feature_incompat
+        sb_magic="$(od -An -tx1 -j1024 -N4 "${rootfs}" | tr -d ' \n')"
+        [[ "${sb_magic}" == "e2e1f5e0" ]] || die "${rootfs_name} is not a valid EROFS image (magic=${sb_magic})"
+        blkszbits_hex="$(od -An -tx1 -j1036 -N1 "${rootfs}" | tr -d ' \n')"
+        [[ $(( 1 << 16#${blkszbits_hex} )) -eq 4096 ]] || die "${rootfs_name} block size is not 4096B (required for DAX)"
+        feature_incompat="$(od -An -tu4 -j1104 -N4 "${rootfs}" | tr -d ' \n')"
+        [[ $(( feature_incompat & 0x04 )) -ne 0 ]] || die "${rootfs_name} lacks EROFS_FEATURE_INCOMPAT_CHUNKED_FILE (feature_incompat=${feature_incompat})"
+        [[ $(( feature_incompat & 0x32 )) -eq 0 ]] || die "${rootfs_name} has compressed incompat features incompatible with FS_DAX (feature_incompat=${feature_incompat})"
+    fi
 
-CFG_JSON="${TMP_DIR}/vm-config.json"
-CONSOLE_RAW="${TMP_DIR}/console.raw"
-CONSOLE_LOG="${TMP_DIR}/console.log"
-FC_LOG="${TMP_DIR}/firecracker.log"
+    # 3. Verify mandatory kernel configs if vmlinux.config is present
+    if [[ -f "${VMLINUX_CFG}" ]]; then
+        local erofs_missing=()
+        local line
+        while IFS= read -r line; do
+            line="${line%%#*}"
+            line="$(printf '%s' "${line}" | tr -d '[:space:]')"
+            [[ -n "${line}" ]] || continue
+            if ! grep -qxF "${line}" "${VMLINUX_CFG}"; then
+                if [[ "${expected_fs}" == "ext4" && "${line}" == CONFIG_EROFS_FS* ]]; then
+                    erofs_missing+=("${line}")
+                else
+                    die "Missing mandatory config in ${VMLINUX_CFG}: ${line}"
+                fi
+            fi
+        done < "${FRAGMENT_FILE}"
+        if [[ ${#erofs_missing[@]} -gt 0 ]]; then
+            printf '[smoke-boot] WARNING: Pre-EROFS ext4 kernel config lacks (%s); rebuild vmlinux for EROFS support\n' "${erofs_missing[*]}"
+        else
+            printf '[smoke-boot] Verified all mandatory CONFIG_* flags in vmlinux.config (%s)\n' "${expected_fs}"
+        fi
+    fi
 
-cat > "${CFG_JSON}" <<EOF
+    local run_dir="${TMP_BASE}/${expected_fs}"
+    mkdir -p "${run_dir}"
+
+    local cfg_json="${run_dir}/vm-config.json"
+    local console_raw="${run_dir}/console.raw"
+    local console_log="${run_dir}/console.log"
+    local fc_log="${run_dir}/firecracker.log"
+
+    cat > "${cfg_json}" <<EOF
 {
   "boot-source": {
     "kernel_image_path": "${VMLINUX}",
@@ -169,7 +205,7 @@ cat > "${CFG_JSON}" <<EOF
   "pmem": [
     {
       "id": "rootfs",
-      "path_on_host": "${ROOTFS}",
+      "path_on_host": "${rootfs}",
       "root_device": true,
       "read_only": true
     }
@@ -178,44 +214,49 @@ cat > "${CFG_JSON}" <<EOF
 }
 EOF
 
-printf '[smoke-boot] Booting Firecracker (%s) with RO virtio-pmem + DAX...\n' "${FIRECRACKER_BIN}"
-set +e
-timeout "${TIMEOUT_SEC}" "${FIRECRACKER_BIN}" \
-    --no-api \
-    --config-file "${CFG_JSON}" \
-    --log-path "${FC_LOG}" \
-    </dev/null >"${CONSOLE_RAW}" 2>&1
-RC=$?
-set -e
+    printf '[smoke-boot] Booting Firecracker (%s) with %s over RO virtio-pmem + DAX...\n' "${FIRECRACKER_BIN}" "${rootfs_name}"
+    set +e
+    timeout "${TIMEOUT_SEC}" "${FIRECRACKER_BIN}" \
+        --no-api \
+        --config-file "${cfg_json}" \
+        --log-path "${fc_log}" \
+        </dev/null >"${console_raw}" 2>&1
+    local rc=$?
+    set -e
 
-tr -d '\r' < "${CONSOLE_RAW}" > "${CONSOLE_LOG}"
+    tr -d '\r' < "${console_raw}" > "${console_log}"
 
-if [[ "${RC}" -ne 0 ]]; then
-    printf '[smoke-boot] Firecracker exited with code %d. Firecracker log:\n' "${RC}" >&2
-    tail -n 30 "${FC_LOG}" >&2 || true
-    printf '[smoke-boot] Console tail:\n' >&2
-    tail -n 60 "${CONSOLE_LOG}" >&2
-    exit 1
-fi
+    if [[ "${rc}" -ne 0 ]]; then
+        printf '[smoke-boot] Firecracker (%s) exited with code %d. Firecracker log:\n' "${expected_fs}" "${rc}" >&2
+        tail -n 30 "${fc_log}" >&2 || true
+        printf '[smoke-boot] Console tail:\n' >&2
+        tail -n 60 "${console_log}" >&2
+        exit 1
+    fi
 
-# Assert expected boot evidence
-grep -q '^PUMICE_SMOKE_BOOT_OK$' "${CONSOLE_LOG}" || {
-    printf '[smoke-boot] Missing PUMICE_SMOKE_BOOT_OK in serial output:\n' >&2
-    cat "${CONSOLE_LOG}" >&2
-    exit 1
+    # Assert expected boot evidence
+    grep -q '^PUMICE_SMOKE_BOOT_OK$' "${console_log}" || {
+        printf '[smoke-boot] Missing PUMICE_SMOKE_BOOT_OK in serial output (%s):\n' "${expected_fs}" >&2
+        cat "${console_log}" >&2
+        exit 1
+    }
+    grep -q '^PUMICE_SMOKE_OVERLAY_WRITE=ok$' "${console_log}" || die "Overlayfs write check failed (${expected_fs})"
+    grep -q '^PUMICE_SMOKE_LOWER_RO=ok$' "${console_log}" || die "Lower rootfs RO check failed (${expected_fs})"
+    grep -E "^PUMICE_SMOKE_PMEM_MOUNT=.*\b${expected_fs}\b.*\bro\b.*\bdax" "${console_log}" >/dev/null || {
+        printf '[smoke-boot] Root pmem mount did not report %s + ro + dax:\n' "${expected_fs}" >&2
+        grep '^PUMICE_SMOKE_' "${console_log}" >&2
+        exit 1
+    }
+    if grep -qiE 'Kernel panic|DAX unsupported' "${console_log}"; then
+        printf '[smoke-boot] Detected kernel panic or DAX error (%s):\n' "${expected_fs}" >&2
+        cat "${console_log}" >&2
+        exit 1
+    fi
+
+    printf '[smoke-boot] PASS (%s)! Serial boot summary:\n' "${expected_fs}"
+    grep '^PUMICE_SMOKE_' "${console_log}"
 }
-grep -q '^PUMICE_SMOKE_OVERLAY_WRITE=ok$' "${CONSOLE_LOG}" || die "Overlayfs write check failed"
-grep -q '^PUMICE_SMOKE_LOWER_RO=ok$' "${CONSOLE_LOG}" || die "Lower rootfs RO check failed"
-grep -E "^PUMICE_SMOKE_PMEM_MOUNT=.*\b${EXPECTED_FS}\b.*\bro\b.*\bdax" "${CONSOLE_LOG}" >/dev/null || {
-    printf '[smoke-boot] Root pmem mount did not report %s + ro + dax:\n' "${EXPECTED_FS}" >&2
-    grep '^PUMICE_SMOKE_' "${CONSOLE_LOG}" >&2
-    exit 1
-}
-if grep -qiE 'Kernel panic|DAX unsupported' "${CONSOLE_LOG}"; then
-    printf '[smoke-boot] Detected kernel panic or DAX error:\n' >&2
-    cat "${CONSOLE_LOG}" >&2
-    exit 1
-fi
 
-printf '[smoke-boot] PASS! Serial boot summary:\n'
-grep '^PUMICE_SMOKE_' "${CONSOLE_LOG}"
+for fs in "${FS_LIST[@]}"; do
+    smoke_boot_one "${fs}"
+done

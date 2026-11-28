@@ -1798,4 +1798,595 @@ mod tests {
         handle.shutdown().await;
         upstream_task.abort();
     }
+
+    #[tokio::test]
+    async fn mode1_accept_encoding_hardening_for_secret_vs_passthrough() {
+        let pki = TestPki::new("Mode1 Accept-Encoding Test CA");
+        let upstream = MockHttpsUpstream::spawn(
+            pki.server_config_for_hosts(&["api.openai.com", "cdn.example.com"]),
+        )
+        .await;
+        let port = upstream.port();
+
+        let placeholder = PlaceholderToken::try_new("pumice_secret_mode1_ae_01").expect("ph");
+        let real_secret = "sk-live-mode1-ae-secret-value-123456";
+        let mut vault_builder = SecretVault::builder();
+        vault_builder
+            .add_binding(
+                SecretBinding::try_new(
+                    "OPENAI_API_KEY",
+                    placeholder.clone(),
+                    SecretValue::try_new("OPENAI_API_KEY", real_secret).expect("secret"),
+                    vec!["api.openai.com".parse().expect("host")],
+                    InjectionTargets::headers_only(),
+                )
+                .expect("binding"),
+            )
+            .mismatch_action(PlaceholderMismatchAction::RejectRequest);
+        let vault = vault_builder.build().expect("vault");
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::MatchedHosts {
+                rules: vec![
+                    UpstreamTlsRule::with_port("api.openai.com".parse().expect("host"), port)
+                        .expect("port"),
+                    UpstreamTlsRule::with_port("cdn.example.com".parse().expect("host"), port)
+                        .expect("port"),
+                ],
+            },
+            MitmPolicy::Disabled,
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode1-ae").expect("id"),
+            SandboxProfile::with_tls(policy_builder.build(), vault, tls_policy),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .upstream_tls(pki.upstream_tls_custom_only());
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        // (a) Secret-injected request with multiple Accept-Encoding headers -> collapsed/forced to
+        // identity, and echoed secret is scrubbed.
+        let secret_req = format!(
+            "POST http://api.openai.com/v1/chat/completions HTTP/1.1\r\nHost: \
+             api.openai.com\r\nAuthorization: Bearer {placeholder}\r\nAccept-Encoding: \
+             gzip\r\nAccept-Encoding: br, zstd\r\nContent-Length: 14\r\nConnection: \
+             close\r\n\r\n{{\"prompt\":123}}"
+        );
+        let secret_resp = send_raw_http_tcp(handle.local_addr(), &secret_req).await;
+        assert!(secret_resp.starts_with("HTTP/1.1 200 OK"), "{secret_resp}");
+        assert!(!secret_resp.contains(real_secret), "{secret_resp}");
+        assert!(secret_resp.contains(placeholder.as_str()), "{secret_resp}");
+
+        // (b1) Request to secret-bound host WITHOUT placeholder or Accept-Encoding still forces
+        // identity so upstream cannot default to compressed encoding.
+        let host_only_req = "GET http://api.openai.com/v1/models HTTP/1.1\r\nHost: \
+                             api.openai.com\r\nConnection: close\r\n\r\n";
+        let host_only_resp = send_raw_http_tcp(handle.local_addr(), host_only_req).await;
+        assert!(
+            host_only_resp.starts_with("HTTP/1.1 200 OK"),
+            "{host_only_resp}"
+        );
+
+        // (b2) Allowlisted host with NO secret binding preserves Accept-Encoding: gzip cleanly.
+        let passthrough_req = "GET http://cdn.example.com/archive.tar.gz HTTP/1.1\r\nHost: \
+                               cdn.example.com\r\nAccept-Encoding: gzip\r\nConnection: \
+                               close\r\n\r\n";
+        let passthrough_resp = send_raw_http_tcp(handle.local_addr(), passthrough_req).await;
+        assert!(
+            passthrough_resp.starts_with("HTTP/1.1 200 OK"),
+            "{passthrough_resp}"
+        );
+
+        let recorded = upstream.recorded().await;
+        assert_eq!(recorded.len(), 3);
+
+        for idx in [0usize, 1usize] {
+            let ae_vals: Vec<&str> = recorded[idx]
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(
+                ae_vals,
+                vec!["identity"],
+                "secret-scrubbing upstream request {idx} must override Accept-Encoding: {:?}",
+                recorded[idx].headers
+            );
+        }
+
+        let passthrough_ae: Vec<&str> = recorded[2]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            passthrough_ae,
+            vec!["gzip"],
+            "non-secret host must preserve Accept-Encoding: gzip: {:?}",
+            recorded[2].headers
+        );
+
+        handle.shutdown().await;
+
+        // Also verify empty SecretVault preserves Accept-Encoding: gzip on Mode 1.
+        let mut empty_policy = EgressPolicy::builder();
+        empty_policy
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+        let empty_tls = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::MatchedHosts {
+                rules: vec![
+                    UpstreamTlsRule::with_port("cdn.example.com".parse().expect("host"), port)
+                        .expect("port"),
+                ],
+            },
+            MitmPolicy::Disabled,
+        );
+        let mut empty_resolver = StaticResolver::new();
+        empty_resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let mut empty_builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode1-empty-ae").expect("id"),
+            SandboxProfile::with_tls(empty_policy.build(), SecretVault::empty(), empty_tls),
+        );
+        empty_builder
+            .resolver(Arc::new(empty_resolver))
+            .upstream_tls(pki.upstream_tls_custom_only());
+        let empty_handle = empty_builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn empty proxy");
+
+        let empty_resp = send_raw_http_tcp(empty_handle.local_addr(), passthrough_req).await;
+        assert!(empty_resp.starts_with("HTTP/1.1 200 OK"), "{empty_resp}");
+        let recorded = upstream.recorded().await;
+        assert_eq!(recorded.len(), 4);
+        let empty_ae: Vec<&str> = recorded[3]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(empty_ae, vec!["gzip"]);
+
+        empty_handle.shutdown().await;
+        upstream.task.abort();
+    }
+
+    #[tokio::test]
+    async fn mode2_mitm_accept_encoding_hardening_for_secret_vs_passthrough() {
+        let pki = TestPki::new("Mode2 MITM Accept-Encoding Test CA");
+        let upstream = MockHttpsUpstream::spawn(
+            pki.server_config_for_hosts(&["api.openai.com", "cdn.example.com"]),
+        )
+        .await;
+        let port = upstream.port();
+
+        let placeholder = PlaceholderToken::try_new("pumice_secret_mode2_ae_01").expect("ph");
+        let real_secret = "sk-live-mode2-ae-secret-value-654321";
+        let mut vault_builder = SecretVault::builder();
+        vault_builder
+            .add_binding(
+                SecretBinding::try_new(
+                    "OPENAI_API_KEY",
+                    placeholder.clone(),
+                    SecretValue::try_new("OPENAI_API_KEY", real_secret).expect("secret"),
+                    vec!["api.openai.com".parse().expect("host")],
+                    InjectionTargets::headers_only(),
+                )
+                .expect("binding"),
+            )
+            .mismatch_action(PlaceholderMismatchAction::RejectRequest);
+        let vault = vault_builder.build().expect("vault");
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![
+                    AllowRule::with_ports(
+                        "api.openai.com".parse().expect("host"),
+                        PortFilter::exact(port).expect("port"),
+                    ),
+                    AllowRule::with_ports(
+                        "cdn.example.com".parse().expect("host"),
+                        PortFilter::exact(port).expect("port"),
+                    ),
+                ],
+            },
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mitm_ca = EphemeralMitmCa::generate_default().expect("mitm ca");
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode2-ae").expect("id"),
+            SandboxProfile::with_tls(policy_builder.build(), vault, tls_policy),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .upstream_tls(pki.upstream_tls_custom_only())
+            .mitm_ca(mitm_ca);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+        let mitm_der = handle
+            .tls_inspector()
+            .mitm_root_cert_der()
+            .expect("mitm root")
+            .to_vec();
+        let connector = client_tls_connector_for_der(&mitm_der);
+
+        // (a) Secret-injected MITM request with Accept-Encoding: gzip, br -> forced to identity,
+        // and echoed secret is scrubbed.
+        let (hdr1, tcp1) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr1.starts_with("HTTP/1.1 200 OK"), "{hdr1}");
+        let mut tls1 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp1)
+            .await
+            .expect("tls1");
+        let secret_req = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: api.openai.com:{port}\r\nAuthorization: Bearer \
+             {placeholder}\r\nAccept-Encoding: gzip, br\r\nContent-Length: 10\r\nConnection: \
+             close\r\n\r\n{{\"x\":true}}"
+        );
+        tls1.write_all(secret_req.as_bytes())
+            .await
+            .expect("write secret req");
+        tls1.flush().await.expect("flush secret req");
+        let mut resp1 = Vec::new();
+        tls1.read_to_end(&mut resp1).await.expect("read resp1");
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(resp1_str.starts_with("HTTP/1.1 200 OK"), "{resp1_str}");
+        assert!(!resp1_str.contains(real_secret), "{resp1_str}");
+        assert!(resp1_str.contains(placeholder.as_str()), "{resp1_str}");
+
+        // (b1) Non-injected MITM request to secret-bound host still forces identity.
+        let (hdr2, tcp2) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.openai.com:{port}")).await;
+        assert!(hdr2.starts_with("HTTP/1.1 200 OK"), "{hdr2}");
+        let mut tls2 = connector
+            .connect(ServerName::try_from("api.openai.com").expect("sni"), tcp2)
+            .await
+            .expect("tls2");
+        let host_only_req = format!(
+            "GET /v1/models HTTP/1.1\r\nHost: api.openai.com:{port}\r\nAccept-Encoding: gzip, \
+             br\r\nConnection: close\r\n\r\n"
+        );
+        tls2.write_all(host_only_req.as_bytes())
+            .await
+            .expect("write host_only");
+        tls2.flush().await.expect("flush host_only");
+        let mut resp2 = Vec::new();
+        tls2.read_to_end(&mut resp2).await.expect("read resp2");
+        assert!(
+            String::from_utf8_lossy(&resp2).starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            String::from_utf8_lossy(&resp2)
+        );
+
+        // (b2) Allowlisted MITM host with NO secret binding preserves Accept-Encoding: gzip.
+        let (hdr3, tcp3) =
+            open_connect_tunnel(handle.local_addr(), &format!("cdn.example.com:{port}")).await;
+        assert!(hdr3.starts_with("HTTP/1.1 200 OK"), "{hdr3}");
+        let mut tls3 = connector
+            .connect(ServerName::try_from("cdn.example.com").expect("sni"), tcp3)
+            .await
+            .expect("tls3");
+        let passthrough_req = format!(
+            "GET /archive.tar.gz HTTP/1.1\r\nHost: cdn.example.com:{port}\r\nAccept-Encoding: \
+             gzip\r\nConnection: close\r\n\r\n"
+        );
+        tls3.write_all(passthrough_req.as_bytes())
+            .await
+            .expect("write passthrough");
+        tls3.flush().await.expect("flush passthrough");
+        let mut resp3 = Vec::new();
+        tls3.read_to_end(&mut resp3).await.expect("read resp3");
+        assert!(
+            String::from_utf8_lossy(&resp3).starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            String::from_utf8_lossy(&resp3)
+        );
+
+        let recorded = upstream.recorded().await;
+        assert_eq!(recorded.len(), 3);
+        for idx in [0usize, 1usize] {
+            let ae_vals: Vec<&str> = recorded[idx]
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+                .map(|(_, v)| v.as_str())
+                .collect();
+            assert_eq!(
+                ae_vals,
+                vec!["identity"],
+                "MITM secret-scrubbing upstream request {idx} must override Accept-Encoding: {:?}",
+                recorded[idx].headers
+            );
+        }
+
+        let passthrough_ae: Vec<&str> = recorded[2]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(
+            passthrough_ae,
+            vec!["gzip"],
+            "MITM non-secret host must preserve Accept-Encoding: gzip: {:?}",
+            recorded[2].headers
+        );
+
+        handle.shutdown().await;
+
+        // Also verify empty SecretVault preserves Accept-Encoding: gzip on Mode 2 MITM.
+        let mut empty_policy = EgressPolicy::builder();
+        empty_policy
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+        let empty_tls = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![AllowRule::with_ports(
+                    "cdn.example.com".parse().expect("host"),
+                    PortFilter::exact(port).expect("port"),
+                )],
+            },
+        );
+        let mut empty_resolver = StaticResolver::new();
+        empty_resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        let empty_ca = EphemeralMitmCa::generate_default().expect("empty ca");
+        let mut empty_builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mode2-empty-ae").expect("id"),
+            SandboxProfile::with_tls(empty_policy.build(), SecretVault::empty(), empty_tls),
+        );
+        empty_builder
+            .resolver(Arc::new(empty_resolver))
+            .upstream_tls(pki.upstream_tls_custom_only())
+            .mitm_ca(empty_ca);
+        let empty_handle = empty_builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn empty proxy");
+        let empty_der = empty_handle
+            .tls_inspector()
+            .mitm_root_cert_der()
+            .expect("empty root")
+            .to_vec();
+        let empty_connector = client_tls_connector_for_der(&empty_der);
+        let (hdr4, tcp4) = open_connect_tunnel(
+            empty_handle.local_addr(),
+            &format!("cdn.example.com:{port}"),
+        )
+        .await;
+        assert!(hdr4.starts_with("HTTP/1.1 200 OK"), "{hdr4}");
+        let mut tls4 = empty_connector
+            .connect(ServerName::try_from("cdn.example.com").expect("sni"), tcp4)
+            .await
+            .expect("tls4");
+        tls4.write_all(passthrough_req.as_bytes())
+            .await
+            .expect("write empty passthrough");
+        tls4.flush().await.expect("flush empty passthrough");
+        let mut resp4 = Vec::new();
+        tls4.read_to_end(&mut resp4).await.expect("read resp4");
+        assert!(
+            String::from_utf8_lossy(&resp4).starts_with("HTTP/1.1 200 OK"),
+            "{}",
+            String::from_utf8_lossy(&resp4)
+        );
+        let recorded = upstream.recorded().await;
+        assert_eq!(recorded.len(), 4);
+        let empty_ae: Vec<&str> = recorded[3]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(empty_ae, vec!["gzip"]);
+
+        empty_handle.shutdown().await;
+        upstream.task.abort();
+    }
+
+    #[tokio::test]
+    async fn plain_http_accept_encoding_hardening_for_secret_vs_passthrough() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind plain http upstream");
+        let port = listener.local_addr().expect("local addr").port();
+        let recorded: Arc<Mutex<Vec<RecordedHttpsRequest>>> = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let upstream_task = tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&recorded_bg);
+                tokio::spawn(async move {
+                    let io = TokioIo::new(tcp);
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let rec_r = Arc::clone(&rec);
+                        async move {
+                            let method = req.method().to_string();
+                            let uri = req.uri().to_string();
+                            let mut headers = Vec::new();
+                            let mut echo_auth = None;
+                            for (k, v) in req.headers() {
+                                let val = v.to_str().unwrap_or("<bin>").to_owned();
+                                if k == AUTHORIZATION {
+                                    echo_auth = Some(val.clone());
+                                }
+                                headers.push((k.as_str().to_owned(), val));
+                            }
+                            let body_bytes = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .expect("read plain body")
+                                .to_bytes();
+                            let body_str = String::from_utf8_lossy(&body_bytes).into_owned();
+                            rec_r.lock().await.push(RecordedHttpsRequest {
+                                sni: None,
+                                method,
+                                uri,
+                                headers,
+                                body: body_str.clone(),
+                            });
+                            let resp_json = serde_json::json!({
+                                "echo_auth": echo_auth,
+                                "echo_body": body_str,
+                            })
+                            .to_string();
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/json")
+                                    .body(Full::new(Bytes::from(resp_json)))
+                                    .expect("plain response"),
+                            )
+                        }
+                    });
+                    let _ = server_http1::Builder::new().serve_connection(io, svc).await;
+                });
+            }
+        });
+
+        let placeholder = PlaceholderToken::try_new("pumice_secret_plain_ae_01").expect("ph");
+        let real_secret = "sk-live-plain-http-ae-secret-999999";
+        let mut vault_builder = SecretVault::builder();
+        vault_builder
+            .add_binding(
+                SecretBinding::try_new(
+                    "OPENAI_API_KEY",
+                    placeholder.clone(),
+                    SecretValue::try_new("OPENAI_API_KEY", real_secret).expect("secret"),
+                    vec!["api.openai.com".parse().expect("host")],
+                    InjectionTargets::headers_only(),
+                )
+                .expect("binding"),
+            )
+            .mismatch_action(PlaceholderMismatchAction::RejectRequest);
+        let vault = vault_builder.build().expect("vault");
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.openai.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "cdn.example.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly);
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.openai.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("cdn.example.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-plain-ae").expect("id"),
+            SandboxProfile::new(policy_builder.build(), vault),
+        );
+        builder.resolver(Arc::new(resolver));
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn plain proxy");
+
+        // Plain HTTP secret-injected request with Accept-Encoding: gzip, br -> forced to identity,
+        // and echoed secret scrubbed back to placeholder.
+        let secret_req = format!(
+            "POST http://api.openai.com:{port}/v1/chat HTTP/1.1\r\nHost: \
+             api.openai.com:{port}\r\nAuthorization: Bearer {placeholder}\r\nAccept-Encoding: \
+             gzip, br\r\nContent-Length: 9\r\nConnection: close\r\n\r\n{{\"a\":123}}"
+        );
+        let secret_resp = send_raw_http_tcp(handle.local_addr(), &secret_req).await;
+        assert!(secret_resp.starts_with("HTTP/1.1 200 OK"), "{secret_resp}");
+        assert!(!secret_resp.contains(real_secret), "{secret_resp}");
+        assert!(secret_resp.contains(placeholder.as_str()), "{secret_resp}");
+
+        // Plain HTTP non-secret allowlisted host preserves Accept-Encoding: gzip.
+        let passthrough_req = format!(
+            "GET http://cdn.example.com:{port}/bundle.tgz HTTP/1.1\r\nHost: \
+             cdn.example.com:{port}\r\nAccept-Encoding: gzip\r\nConnection: close\r\n\r\n"
+        );
+        let passthrough_resp = send_raw_http_tcp(handle.local_addr(), &passthrough_req).await;
+        assert!(
+            passthrough_resp.starts_with("HTTP/1.1 200 OK"),
+            "{passthrough_resp}"
+        );
+
+        let rec = recorded.lock().await;
+        assert_eq!(rec.len(), 2);
+        let secret_ae: Vec<&str> = rec[0]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(secret_ae, vec!["identity"]);
+        let pass_ae: Vec<&str> = rec[1]
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(pass_ae, vec!["gzip"]);
+
+        drop(rec);
+        handle.shutdown().await;
+        upstream_task.abort();
+    }
 }
