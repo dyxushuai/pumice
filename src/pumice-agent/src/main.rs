@@ -485,7 +485,7 @@ fn dispatch_data_frame(
                 if is_eof {
                     msg.eof = true;
                 }
-                exec_mgr.handle_stdin(epoll_fd, req_id, msg);
+                exec_mgr.handle_stdin(epoll_fd, ctrl, epoch_id, req_id, msg);
             }
             Err(e) => send_wire_error(
                 ctrl,

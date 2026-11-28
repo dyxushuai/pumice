@@ -1653,3 +1653,196 @@ fn exec_pty_flood_never_blocks_port0_and_cancels_cleanly() {
         ExecExitStatus::Cancelled
     );
 }
+
+#[test]
+fn exec_pty_raw_mode_passes_ctrl_d_and_delivers_sigwinch() {
+    let mut h = TestHarness::spawn("pty-raw-mode");
+
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "trap 'echo GOT_WINCH:$(stty size)' WINCH; stty raw -echo; printf 'READY\\n'; dd bs=1 \
+             count=4 2>/dev/null | od -An -tx1; printf 'RAW_DONE\\n'"
+                .into(),
+        ],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 5_000,
+        initial_data_credit: 256 * 1024,
+        tty: true,
+        cols: 80,
+        rows: 24,
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 950, req.encode().unwrap()).unwrap());
+
+    let mut out = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for READY; got: {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            assert_eq!(df.header.msg_type, MsgType::ExecStdout);
+            out.extend_from_slice(&df.payload);
+            if String::from_utf8_lossy(&out).contains("READY") {
+                break;
+            }
+        }
+    }
+
+    // Resize PTY while raw mode is active -> delivers SIGWINCH to the foreground process group;
+    // Ping/Pong barrier ensures TIOCSWINSZ completed before sending raw bytes.
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::PtyResize,
+            FLAG_NONE,
+            1,
+            950,
+            PtyResize {
+                exec_id: 950,
+                cols: 111,
+                rows: 37,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::Ping,
+            FLAG_NONE,
+            1,
+            951,
+            Ping { nonce: 77 }.encode(),
+        )
+        .unwrap(),
+    );
+    let pong = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(pong.header.msg_type, MsgType::Pong);
+    assert_eq!(Pong::decode(&pong.payload).unwrap().nonce, 77);
+
+    // Send 4 bytes containing literal Ctrl-D (0x04): raw mode must pass 0x04 verbatim.
+    h.send_data(
+        &Frame::new(
+            MsgType::ExecStdin,
+            FLAG_NONE,
+            1,
+            950,
+            ExecStdin {
+                exec_id: 950,
+                data: vec![b'a', 0x04, b'b', b'\n'],
+                eof: false,
+            }
+            .encode()
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+
+    let exit_frame = h.recv_ctrl(Duration::from_secs(3));
+    assert_eq!(exit_frame.header.msg_type, MsgType::ExecExit);
+    assert_eq!(ExecExit::decode(&exit_frame.payload).unwrap().exit_code, 0);
+
+    let mut out_eof = false;
+    let mut err_eof = false;
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while !(out_eof && err_eof) && Instant::now() < drain_deadline {
+        if let Some(df) = h.try_recv_data(Duration::from_millis(50)) {
+            match df.header.msg_type {
+                MsgType::ExecStdout => {
+                    out.extend_from_slice(&df.payload);
+                    if df.header.is_eof() {
+                        out_eof = true;
+                    }
+                }
+                MsgType::ExecStderr => {
+                    if df.header.is_eof() {
+                        err_eof = true;
+                    }
+                }
+                other => panic!("unexpected data frame: {other:?}"),
+            }
+        }
+    }
+    assert!(out_eof && err_eof);
+    let text = String::from_utf8_lossy(&out);
+    assert!(text.contains("GOT_WINCH:37 111"), "missing winch: {text:?}");
+    assert!(
+        text.contains("61 04 62 0a"),
+        "missing raw 0x04 hex: {text:?}"
+    );
+    assert!(text.contains("RAW_DONE"), "missing RAW_DONE: {text:?}");
+}
+
+#[test]
+fn exec_stdin_overflow_reports_resource_exhausted_instead_of_hanging() {
+    let mut h = TestHarness::spawn("stdin-overflow");
+
+    let req = ExecStart {
+        argv: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "sleep 5; cat >/dev/null".into(),
+        ],
+        cwd: String::new(),
+        env: vec![],
+        timeout_ms: 10_000,
+        initial_data_credit: 65_536,
+        ..Default::default()
+    };
+    h.send_ctrl(&Frame::new(MsgType::ExecStart, FLAG_NONE, 1, 960, req.encode().unwrap()).unwrap());
+
+    // Ensure child has started and stdin pipe is open.
+    h.send_ctrl(&Frame::new(MsgType::Ping, FLAG_NONE, 1, 961, Ping { nonce: 7 }.encode()).unwrap());
+    assert_eq!(
+        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        MsgType::Pong
+    );
+
+    // Send 6 x 200 KiB = 1.2 MiB while child is sleeping (exceeds 1 MiB MAX_STDIN_BUFFER).
+    let chunk = vec![0x42u8; 200 * 1024];
+    for i in 0..6 {
+        h.send_data(
+            &Frame::new(
+                MsgType::ExecStdin,
+                if i == 5 { FLAG_EOF } else { FLAG_NONE },
+                1,
+                960,
+                ExecStdin {
+                    exec_id: 960,
+                    data: chunk.clone(),
+                    eof: i == 5,
+                }
+                .encode()
+                .unwrap(),
+            )
+            .unwrap(),
+        );
+    }
+
+    let err_frame = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(err_frame.header.msg_type, MsgType::Error);
+    assert_eq!(err_frame.header.req_id, 960);
+    let err = ErrorPayload::decode(&err_frame.payload).unwrap();
+    assert_eq!(err.code, ErrorCode::ResourceExhausted);
+
+    h.send_ctrl(
+        &Frame::new(
+            MsgType::ExecCancel,
+            FLAG_NONE,
+            1,
+            960,
+            ExecCancel {
+                signal: libc::SIGKILL,
+                reason: CancelReason::UserCancelled,
+            }
+            .encode(),
+        )
+        .unwrap(),
+    );
+    let exit = h.recv_ctrl(Duration::from_secs(2));
+    assert_eq!(exit.header.msg_type, MsgType::ExecExit);
+}

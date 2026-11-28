@@ -412,4 +412,39 @@ mod tests {
         let tight_store = DiskStore::with_config(dir.path(), tight_cfg, NoopFormatter).unwrap();
         tight_store.rollback(&disk, &snap).unwrap();
     }
+
+    #[test]
+    fn snapshot_missing_disk_leaves_no_empty_snapshot_dir_and_clone_checks_logical_quota() {
+        let dir = TempDir::new().unwrap();
+        let store =
+            DiskStore::with_config(dir.path(), DiskStoreConfig::default(), NoopFormatter).unwrap();
+        let missing = DiskId::try_new("does-not-exist").unwrap();
+        let snap = SnapshotId::try_new("s1").unwrap();
+
+        let err = store.snapshot(&missing, &snap).unwrap_err();
+        assert!(matches!(err, DiskError::NotFound(_)), "got: {err:?}");
+        assert!(
+            !dir.path().join("snapshots").join(missing.as_str()).exists(),
+            "missing disk snapshot must not leave empty snapshot directory"
+        );
+
+        let src = DiskId::try_new("large-src").unwrap();
+        store.create_disk_raw(&src, 16 * 1024 * 1024).unwrap();
+        let tight_store = DiskStore::with_config(
+            dir.path(),
+            DiskStoreConfig {
+                max_total_allocated_bytes: None,
+                max_disk_logical_bytes: Some(8 * 1024 * 1024),
+            },
+            NoopFormatter,
+        )
+        .unwrap();
+        let dst = DiskId::try_new("clone-dst").unwrap();
+        let clone_err = tight_store.clone_disk(&src, &dst).unwrap_err();
+        assert!(
+            matches!(clone_err, DiskError::QuotaExceeded { .. }),
+            "expected QuotaExceeded on logical cap, got: {clone_err:?}"
+        );
+        assert!(!tight_store.disk_path(&dst).exists());
+    }
 }

@@ -137,11 +137,25 @@ impl<F: DiskFormatter> DiskStore<F> {
         if src_id == dst_id {
             return Err(DiskError::AlreadyExists(self.disk_path(dst_id)));
         }
-        let _src_lock = self.acquire_lock(src_id)?;
-        let _dst_lock = self.acquire_lock(dst_id)?;
+        // Acquire locks in deterministic lexicographical order to avoid contention deadlocks.
+        let (_first_lock, _second_lock) = if src_id < dst_id {
+            (self.acquire_lock(src_id)?, self.acquire_lock(dst_id)?)
+        } else {
+            (self.acquire_lock(dst_id)?, self.acquire_lock(src_id)?)
+        };
 
         let src_path = self.validated_disk_path(src_id)?;
         let dst_path = self.validated_disk_path(dst_id)?;
+        let src_usage = file_usage(&src_path, None)?;
+        if let Some(max_logical) = self.config.max_disk_logical_bytes
+            && src_usage.logical_bytes > max_logical
+        {
+            return Err(DiskError::QuotaExceeded {
+                allocated_bytes: src_usage.allocated_bytes,
+                logical_bytes: src_usage.logical_bytes,
+                quota_bytes: max_logical,
+            });
+        }
         let report = clone_image(
             &src_path,
             &dst_path,
@@ -163,18 +177,27 @@ impl<F: DiskFormatter> DiskStore<F> {
     pub fn snapshot(&self, disk_id: &DiskId, snap_id: &SnapshotId) -> Result<CloneReport> {
         let _lock = self.acquire_lock(disk_id)?;
         let src_path = self.validated_disk_path(disk_id)?;
+        let _ = file_usage(&src_path, None)?;
         let snap_dir = ensure_subdir_nofollow(&self.snapshots_dir, disk_id.as_str())?;
         let snap_name = format!("{}.raw", snap_id.as_str());
         let dst_path = resolve_single_child(&snap_dir, &snap_name)?;
 
-        let report = clone_image(
+        let report = match clone_image(
             &src_path,
             &dst_path,
             OverwritePolicy::FailIfExists,
             self.config.max_total_allocated_bytes,
-        )?;
+        ) {
+            Ok(rep) => rep,
+            Err(err) => {
+                // Remove empty snapshot directory if this was the first snapshot attempt.
+                let _ = fs::remove_dir(&snap_dir);
+                return Err(err);
+            }
+        };
         if let Err(err) = self.check_total_quota(report.usage.logical_bytes) {
             let _ = fs::remove_file(&dst_path);
+            let _ = fs::remove_dir(&snap_dir);
             return Err(err);
         }
         Ok(report)
@@ -367,8 +390,8 @@ impl<F: DiskFormatter> DiskStore<F> {
         }
 
         let lock_path = lock.path().to_path_buf();
-        drop(lock);
         let _ = fs::remove_file(&lock_path);
+        drop(lock);
         Ok(())
     }
 

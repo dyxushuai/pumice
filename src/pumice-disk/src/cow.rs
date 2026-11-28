@@ -107,6 +107,17 @@ pub fn clone_image_sparse_only(
     clone_image_inner(src, dst, overwrite, quota_bytes, true)
 }
 
+fn resolve_dst_parent(dst: &Path) -> Result<&Path> {
+    match dst.parent() {
+        Some(p) if p.as_os_str().is_empty() => Ok(Path::new(".")),
+        Some(p) => Ok(p),
+        None => Err(DiskError::UnsafePath(format!(
+            "destination has no parent: {}",
+            dst.display()
+        ))),
+    }
+}
+
 fn clone_image_inner(
     src: &Path,
     dst: &Path,
@@ -120,9 +131,7 @@ fn clone_image_inner(
         .map_err(|e| DiskError::io(format!("stat source {}", src.display()), e))?;
     let logical_len = src_meta.len();
 
-    let dst_parent = dst.parent().ok_or_else(|| {
-        DiskError::UnsafePath(format!("destination has no parent: {}", dst.display()))
-    })?;
+    let dst_parent = resolve_dst_parent(dst)?;
     let dst_name = dst
         .file_name()
         .and_then(|s| s.to_str())
@@ -250,7 +259,7 @@ fn sparse_copy_fd(src: &File, dst: &File, logical_len: u64) -> Result<()> {
                     // Trailing hole up to `logical_len`: destination is already truncated sparsely.
                     break;
                 }
-                Some(libc::EINVAL | libc::EOPNOTSUPP) => {
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS) => {
                     return sparse_scan_copy(src, dst, offset, logical_len);
                 }
                 _ => {
@@ -270,7 +279,7 @@ fn sparse_copy_fd(src: &File, dst: &File, logical_len: u64) -> Result<()> {
             let err = io::Error::last_os_error();
             match err.raw_os_error() {
                 Some(libc::ENXIO) => logical_len,
-                Some(libc::EINVAL | libc::EOPNOTSUPP) => {
+                Some(libc::EINVAL | libc::EOPNOTSUPP | libc::ENOTTY | libc::ENOSYS) => {
                     return sparse_scan_copy(src, dst, data_off, logical_len);
                 }
                 _ => {
@@ -437,5 +446,21 @@ mod tests {
         assert_eq!(&head, b"HEAD");
         dst_file.read_exact_at(&mut head, 1024 * 1024).unwrap();
         assert_eq!(&head, b"TAIL");
+    }
+
+    #[test]
+    fn resolve_dst_parent_normalizes_single_filename() {
+        assert_eq!(
+            resolve_dst_parent(Path::new("workspace.raw")).unwrap(),
+            Path::new(".")
+        );
+        assert_eq!(
+            resolve_dst_parent(Path::new("/tmp/workspace.raw")).unwrap(),
+            Path::new("/tmp")
+        );
+        assert!(matches!(
+            resolve_dst_parent(Path::new("/")),
+            Err(DiskError::UnsafePath(_))
+        ));
     }
 }

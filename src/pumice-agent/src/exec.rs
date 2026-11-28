@@ -260,7 +260,14 @@ impl ExecManager {
     }
 
     /// Queue host-to-guest `ExecStdin` bytes (and optional EOF) into a child stdin pipe or PTY.
-    pub fn handle_stdin(&mut self, epoll_fd: RawFd, req_id_hint: u64, msg: ExecStdin) {
+    pub fn handle_stdin(
+        &mut self,
+        epoll_fd: RawFd,
+        ctrl: &mut PortChannel,
+        epoch_id: u64,
+        req_id_hint: u64,
+        msg: ExecStdin,
+    ) {
         let target_id = if msg.exec_id != 0 {
             msg.exec_id
         } else {
@@ -274,7 +281,21 @@ impl ExecManager {
         }
 
         if !msg.data.is_empty() {
+            // Try flushing already-buffered stdin before checking the memory bound.
+            if !exec.stdin_buf.is_empty() {
+                flush_stdin(epoll_fd, &mut self.fd_to_pipe, exec);
+            }
             if exec.stdin_buf.len().saturating_add(msg.data.len()) > MAX_STDIN_BUFFER {
+                exec.stdin_eof_requested = true;
+                exec.stdin_closed = true;
+                send_error(
+                    ctrl,
+                    epoch_id,
+                    target_id,
+                    ErrorCode::ResourceExhausted,
+                    "stdin buffer exceeded 1 MiB limit",
+                );
+                flush_stdin(epoll_fd, &mut self.fd_to_pipe, exec);
                 return;
             }
             exec.stdin_any_written = true;
@@ -289,11 +310,13 @@ impl ExecManager {
                 && pty::is_canonical_mode(pty_fd.as_raw_fd())
             {
                 let veof = pty::veof_byte(pty_fd.as_raw_fd());
-                if !exec.stdin_any_written || exec.last_stdin_was_newline {
-                    exec.stdin_buf.push_back(veof);
-                } else {
-                    exec.stdin_buf.push_back(veof);
-                    exec.stdin_buf.push_back(veof);
+                if exec.stdin_buf.back().copied() != Some(veof) {
+                    if !exec.stdin_any_written || exec.last_stdin_was_newline {
+                        exec.stdin_buf.push_back(veof);
+                    } else {
+                        exec.stdin_buf.push_back(veof);
+                        exec.stdin_buf.push_back(veof);
+                    }
                 }
             }
         }
