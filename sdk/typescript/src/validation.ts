@@ -175,6 +175,9 @@ export function validateSecretPlaceholder(
 export function validateSecretsList(
   secrets: readonly SecretPlaceholderConfig[],
 ): SecretPlaceholderConfig[] {
+  if (!Array.isArray(secrets)) {
+    failValidation("secrets must be an array of SecretPlaceholderConfig");
+  }
   const seen = new Set<string>();
   const normalized: SecretPlaceholderConfig[] = [];
   for (const secret of secrets) {

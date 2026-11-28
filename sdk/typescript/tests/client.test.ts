@@ -1472,4 +1472,134 @@ describe("@pumice/sdk PumiceClient", () => {
     assert.deepEqual(await emptyPool.map([], async (_sb, x) => x), []);
     assert.deepEqual(emptyPool.sandboxes, []);
   });
+
+  it("enforces labels filtering, timeoutMs: 0 validation, streaming timeout, custom abort reason, and RolloutPool concurrent close", async () => {
+    const srv = await startServer();
+    const client = new PumiceClient({ baseUrl: srv.baseUrl });
+
+    // baseUrl with query/fragment and whitespace authToken handling.
+    assert.throws(
+      () => new PumiceClient({ baseUrl: `${srv.baseUrl}?bad=1` }),
+      InvalidArgumentError,
+    );
+    const blankTokenClient = new PumiceClient({ baseUrl: srv.baseUrl, authToken: "   " });
+    await blankTokenClient.healthz();
+    assert.equal(srv.requests.at(-1)?.headers.authorization, undefined);
+
+    // Per-request timeoutMs: 0 and NaN must throw InvalidArgumentError rather than falling back.
+    await assert.rejects(() => client.healthz({ timeoutMs: 0 }), InvalidArgumentError);
+    await assert.rejects(() => client.healthz({ timeoutMs: Number.NaN }), InvalidArgumentError);
+
+    // Pre-aborted signal and custom abort reason map to CANCELLED without hitting network.
+    const reqCountBefore = srv.requests.length;
+    const preAborted = new AbortController();
+    preAborted.abort(new Error("pre-cancelled"));
+    await assert.rejects(
+      () => client.healthz({ signal: preAborted.signal }),
+      (err: unknown) => err instanceof PumiceError && err.code === "CANCELLED",
+    );
+    assert.equal(srv.requests.length, reqCountBefore);
+
+    // In-flight custom abort reason maps to CANCELLED (not UnavailableError).
+    srv.responseDelayMs = 150;
+    const customAc = new AbortController();
+    setTimeout(() => customAc.abort(new Error("custom stop")), 15);
+    await assert.rejects(
+      () => client.healthz({ signal: customAc.signal }),
+      (err: unknown) => err instanceof PumiceError && err.code === "CANCELLED",
+    );
+    srv.responseDelayMs = 0;
+
+    // Timeout while streaming response body (response.text()) must map to PumiceTimeoutError.
+    const slowBodyClient = new PumiceClient({
+      baseUrl: srv.baseUrl,
+      fetch: async (_input, init) =>
+        ({
+          ok: true,
+          status: 200,
+          text: async () =>
+            await new Promise<string>((_resolve, reject) => {
+              const sig = init?.signal;
+              if (sig?.aborted) {
+                reject(sig.reason);
+                return;
+              }
+              sig?.addEventListener("abort", () => reject(sig.reason), { once: true });
+            }),
+        }) as Response,
+    });
+    await assert.rejects(
+      () => slowBodyClient.healthz({ timeoutMs: 20 }),
+      (err: unknown) => err instanceof PumiceTimeoutError && err.code === "DEADLINE_EXCEEDED",
+    );
+
+    // listSandboxes and listCheckpoints filter by labels accurately.
+    await using sbA = await client.createSandbox({
+      name: "labeled-a",
+      labels: { env: "prod", team: "alpha" },
+    });
+    await using sbB = await client.createSandbox({
+      name: "labeled-b",
+      labels: { env: "staging", team: "alpha" },
+    });
+    const prodSandboxes = await client.listSandboxes({ labels: { env: "prod", team: "alpha" } });
+    assert.deepEqual(
+      prodSandboxes.map((s) => s.id),
+      [sbA.id],
+    );
+    assert.equal((await client.listSandboxes({ labels: { team: "alpha" } })).length, 2);
+
+    const cpA = await sbA.checkpoint({ name: "cp-a", labels: { stage: "c0", tier: "gold" } });
+    const cpB = await sbB.checkpoint({ name: "cp-b", labels: { stage: "c0", tier: "silver" } });
+    const goldCps = await client.listCheckpoints({ labels: { tier: "gold" } });
+    assert.deepEqual(
+      goldCps.map((c) => c.id),
+      [cpA.checkpoint.id],
+    );
+
+    // RolloutPool.close() while start() is in-flight waits for forkBatch teardown.
+    srv.responseDelayMs = 60;
+    const inflightStartPool = client.rolloutPool(cpA.checkpoint.id, { size: 2 });
+    const startPromise = inflightStartPool.start();
+    await new Promise((r) => setTimeout(r, 15));
+    await Promise.all([inflightStartPool.close(), inflightStartPool.close()]);
+    await assert.rejects(() => startPromise, /closed/);
+    srv.responseDelayMs = 0;
+    assert.deepEqual(inflightStartPool.sandboxes, []);
+    assert.equal(
+      Array.from(srv.sandboxes.keys()).filter((id) => id !== sbA.id && id !== sbB.id).length,
+      0,
+    );
+
+    // RolloutPool.close() during active map() never resurrects activeSandboxes in finally.
+    const mapPool = client.rolloutPool(cpA.checkpoint.id, { size: 2 });
+    await mapPool.start();
+    let releaseTask!: () => void;
+    const gate = new Promise<void>((r) => {
+      releaseTask = r;
+    });
+    let resolveEntered!: () => void;
+    const taskEntered = new Promise<void>((r) => {
+      resolveEntered = r;
+    });
+    const mapPromise = mapPool.map([1], async () => {
+      resolveEntered();
+      await gate;
+      return 42;
+    });
+    await taskEntered;
+    const closePromise = mapPool.close();
+    releaseTask();
+    const [mapResult] = await Promise.all([mapPromise, closePromise]);
+    assert.deepEqual(mapResult, [42]);
+    assert.deepEqual(mapPool.sandboxes, []);
+    assert.equal(
+      Array.from(srv.sandboxes.keys()).filter((id) => id !== sbA.id && id !== sbB.id).length,
+      0,
+    );
+
+    // Cleanup checkpoints created during test.
+    await client.removeCheckpoint(cpB.checkpoint.id, { force: true });
+    await client.removeCheckpoint(cpA.checkpoint.id, { force: true });
+  });
 });

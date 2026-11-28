@@ -131,7 +131,43 @@ function normalizeBaseUrl(rawUrl: string): string {
       httpStatus: 0,
     });
   }
+  if (parsed.search.length > 0 || parsed.hash.length > 0) {
+    throw new InvalidArgumentError(
+      `baseUrl must not include query parameters or fragments: ${trimmed}`,
+      {
+        code: "INVALID_ARGUMENT",
+        httpStatus: 0,
+      },
+    );
+  }
   return parsed.toString().replace(/\/+$/, "");
+}
+
+function validateNonNegativeInteger(value: number, fieldName: string): number {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new InvalidArgumentError(`${fieldName} must be a non-negative integer, got ${value}`, {
+      code: "INVALID_ARGUMENT",
+      httpStatus: 0,
+    });
+  }
+  return value;
+}
+
+function matchesLabels(
+  actual: Record<string, string> | undefined,
+  expected: Record<string, string> | undefined,
+): boolean {
+  if (!expected) {
+    return true;
+  }
+  const entries = Object.entries(expected);
+  if (entries.length === 0) {
+    return true;
+  }
+  if (!actual) {
+    return false;
+  }
+  return entries.every(([key, value]) => Object.hasOwn(actual, key) && actual[key] === value);
 }
 
 function validateTimeoutMs(timeoutMs: number | undefined, fallback: number): number {
@@ -153,6 +189,7 @@ export class SandboxHandle implements AsyncDisposable {
   readonly bootUs: number;
   readonly forkUs: number;
   private removed = false;
+  private removePromise: Promise<boolean> | null = null;
 
   constructor(
     client: PumiceClient,
@@ -197,9 +234,13 @@ export class SandboxHandle implements AsyncDisposable {
     argv: string[],
     options: Omit<RunCommandRequest, "argv"> & RequestOptions = {},
   ): Promise<RunCommandResult> {
+    const secretNames = new Set<string>(this.info.network?.secret_names ?? []);
+    for (const key of Object.keys(this.info.network?.secret_placeholders ?? {})) {
+      secretNames.add(key);
+    }
     validateSandboxEnv(options.env, {
       hasNetwork: this.info.network?.enabled === true,
-      secretNames: this.info.network?.secret_names ?? [],
+      secretNames: Array.from(secretNames),
     });
     const { timeoutMs, signal, ...runFields } = options;
     return await this.client.runCommand(
@@ -273,17 +314,16 @@ export class SandboxHandle implements AsyncDisposable {
     );
   }
 
-  async remove(options: { force?: boolean } & RequestOptions = { force: true }): Promise<boolean> {
-    if (this.removed) {
-      return true;
-    }
+  private async executeRemove(options: { force?: boolean } & RequestOptions): Promise<boolean> {
     try {
       const removed = await this.client.removeSandbox(this.id, {
         force: options.force ?? true,
         ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       });
-      this.removed = true;
+      if (removed) {
+        this.removed = true;
+      }
       return removed;
     } catch (err) {
       if (err instanceof SandboxNotFoundError) {
@@ -291,6 +331,27 @@ export class SandboxHandle implements AsyncDisposable {
         return false;
       }
       throw err;
+    }
+  }
+
+  async remove(options: { force?: boolean } & RequestOptions = { force: true }): Promise<boolean> {
+    if (this.removed) {
+      return true;
+    }
+    const force = options.force ?? true;
+    if (force && this.removePromise) {
+      return await this.removePromise;
+    }
+    const pending = this.executeRemove(options);
+    if (force) {
+      this.removePromise = pending;
+    }
+    try {
+      return await pending;
+    } finally {
+      if (this.removePromise === pending) {
+        this.removePromise = null;
+      }
     }
   }
 
@@ -306,6 +367,7 @@ export class RolloutPool implements AsyncDisposable {
   private readonly forkOptions: ForkBatchOptions;
   private activeSandboxes: SandboxHandle[] = [];
   private startPromise: Promise<this> | null = null;
+  private closePromise: Promise<void> | null = null;
   private mapQueue: Promise<void> = Promise.resolve();
   private closed = false;
 
@@ -461,7 +523,11 @@ export class RolloutPool implements AsyncDisposable {
         }
         await Promise.all(workers);
       } finally {
-        this.activeSandboxes = slots.filter((sb): sb is SandboxHandle => sb !== null);
+        if (this.closed) {
+          this.activeSandboxes = [];
+        } else {
+          this.activeSandboxes = slots.filter((sb): sb is SandboxHandle => sb !== null);
+        }
       }
 
       if (hasError) {
@@ -474,17 +540,29 @@ export class RolloutPool implements AsyncDisposable {
   }
 
   async close(): Promise<void> {
+    if (this.closePromise) {
+      return await this.closePromise;
+    }
     if (this.closed) {
       return;
     }
     this.closed = true;
-    const toRemove = this.activeSandboxes.splice(0);
-    const settled = await Promise.allSettled(toRemove.map((sb) => sb.remove({ force: true })));
-    for (const entry of settled) {
-      if (entry.status === "rejected") {
-        throw entry.reason;
+
+    const pending = (async () => {
+      if (this.startPromise) {
+        await this.startPromise.catch(() => undefined);
       }
-    }
+      const toRemove = this.activeSandboxes.splice(0);
+      const settled = await Promise.allSettled(toRemove.map((sb) => sb.remove({ force: true })));
+      for (const entry of settled) {
+        if (entry.status === "rejected") {
+          throw entry.reason;
+        }
+      }
+    })();
+
+    this.closePromise = pending;
+    await pending;
   }
 
   async [Symbol.asyncDispose](): Promise<void> {
@@ -502,7 +580,11 @@ export class PumiceClient implements AsyncDisposable {
     this.baseUrl = normalizeBaseUrl(
       options.baseUrl ?? readEnv("PUMICE_HTTP_URL") ?? DEFAULT_BASE_URL,
     );
-    this.authToken = options.authToken ?? readEnv("PUMICE_HTTP_AUTH_TOKEN");
+    const rawToken =
+      options.authToken !== undefined
+        ? options.authToken.trim()
+        : readEnv("PUMICE_HTTP_AUTH_TOKEN");
+    this.authToken = rawToken && rawToken.length > 0 ? rawToken : undefined;
     this.timeoutMs = validateTimeoutMs(options.timeoutMs, DEFAULT_TIMEOUT_MS);
     this.fetchFn = options.fetch ?? globalThis.fetch;
     if (typeof this.fetchFn !== "function") {
@@ -552,16 +634,25 @@ export class PumiceClient implements AsyncDisposable {
       bodyStr = JSON.stringify(options.body);
     }
 
-    const baseTimeout = options.requestOptions?.timeoutMs
-      ? validateTimeoutMs(options.requestOptions.timeoutMs, this.timeoutMs)
-      : Math.max(this.timeoutMs, options.minTimeoutMs ?? 0);
+    const baseTimeout =
+      options.requestOptions?.timeoutMs !== undefined
+        ? validateTimeoutMs(options.requestOptions.timeoutMs, this.timeoutMs)
+        : Math.max(this.timeoutMs, options.minTimeoutMs ?? 0);
+
+    const userSignal = options.requestOptions?.signal;
+    if (userSignal?.aborted) {
+      throw new PumiceError(`Request aborted: ${method} ${path}`, {
+        code: "CANCELLED",
+        httpStatus: 0,
+        cause: userSignal.reason,
+      });
+    }
 
     const timeoutSignal = AbortSignal.timeout(baseTimeout);
-    const signal = options.requestOptions?.signal
-      ? AbortSignal.any([options.requestOptions.signal, timeoutSignal])
-      : timeoutSignal;
+    const signal = userSignal ? AbortSignal.any([userSignal, timeoutSignal]) : timeoutSignal;
 
     let response: Response;
+    let responseText: string;
     try {
       response = await this.fetchFn(url, {
         method,
@@ -569,17 +660,18 @@ export class PumiceClient implements AsyncDisposable {
         ...(bodyStr !== undefined ? { body: bodyStr } : {}),
         signal,
       });
+      responseText = await response.text();
     } catch (err) {
       if (err instanceof PumiceError) {
         throw err;
       }
-      if (err instanceof Error && err.name === "TimeoutError") {
+      if (timeoutSignal.aborted || (err instanceof Error && err.name === "TimeoutError")) {
         throw new PumiceTimeoutError(
           `Request timed out after ${baseTimeout}ms: ${method} ${path}`,
           { code: "DEADLINE_EXCEEDED", httpStatus: 408, cause: err },
         );
       }
-      if (err instanceof Error && err.name === "AbortError") {
+      if (userSignal?.aborted || (err instanceof Error && err.name === "AbortError")) {
         throw new PumiceError(`Request aborted: ${method} ${path}`, {
           code: "CANCELLED",
           httpStatus: 0,
@@ -597,7 +689,6 @@ export class PumiceClient implements AsyncDisposable {
       );
     }
 
-    const responseText = await response.text();
     if (!response.ok) {
       throw parseHttpError(response.status, responseText);
     }
@@ -655,12 +746,21 @@ export class PumiceClient implements AsyncDisposable {
 
     const payload: Record<string, unknown> = {};
     if (request.name !== undefined) payload.name = request.name;
-    if (request.vcpu_count !== undefined) payload.vcpu_count = request.vcpu_count;
-    if (request.mem_size_mib !== undefined) payload.mem_size_mib = request.mem_size_mib;
+    if (request.vcpu_count !== undefined) {
+      payload.vcpu_count = validateNonNegativeInteger(request.vcpu_count, "vcpu_count");
+    }
+    if (request.mem_size_mib !== undefined) {
+      payload.mem_size_mib = validateNonNegativeInteger(request.mem_size_mib, "mem_size_mib");
+    }
     if (request.env !== undefined) payload.env = request.env;
     if (request.labels !== undefined) payload.labels = request.labels;
     if (request.assets_dir !== undefined) payload.assets_dir = request.assets_dir;
-    if (request.boot_timeout_ms !== undefined) payload.boot_timeout_ms = request.boot_timeout_ms;
+    if (request.boot_timeout_ms !== undefined) {
+      payload.boot_timeout_ms = validateNonNegativeInteger(
+        request.boot_timeout_ms,
+        "boot_timeout_ms",
+      );
+    }
     if (resolvedNetwork !== undefined) payload.network = resolvedNetwork;
     if (resolvedWorkspace !== undefined) payload.workspace = resolvedWorkspace;
     if (resolvedDisk !== undefined) payload.disk = resolvedDisk;
@@ -687,7 +787,10 @@ export class PumiceClient implements AsyncDisposable {
       query,
       requestOptions: options,
     });
-    return resp.sandboxes;
+    const sandboxes = resp.sandboxes ?? [];
+    return options.labels
+      ? sandboxes.filter((sb) => matchesLabels(sb.labels, options.labels))
+      : sandboxes;
   }
 
   async getSandbox(sandboxId: string, options?: RequestOptions): Promise<SandboxInfo> {
@@ -731,7 +834,9 @@ export class PumiceClient implements AsyncDisposable {
     const payload: Record<string, unknown> = { argv: request.argv };
     if (request.env !== undefined) payload.env = request.env;
     if (request.cwd !== undefined) payload.cwd = request.cwd;
-    if (request.timeout_ms !== undefined) payload.timeout_ms = request.timeout_ms;
+    if (request.timeout_ms !== undefined) {
+      payload.timeout_ms = validateNonNegativeInteger(request.timeout_ms, "timeout_ms");
+    }
 
     const minTimeoutMs =
       request.timeout_ms !== undefined && request.timeout_ms > 0 ? request.timeout_ms + 10_000 : 0;
@@ -895,7 +1000,10 @@ export class PumiceClient implements AsyncDisposable {
         requestOptions: options,
       },
     );
-    return resp.checkpoints;
+    const checkpoints = resp.checkpoints ?? [];
+    return options.labels
+      ? checkpoints.filter((cp) => matchesLabels(cp.labels, options.labels))
+      : checkpoints;
   }
 
   async checkpointTree(
