@@ -105,7 +105,7 @@ pub(crate) fn execute_revert_copy_tasks(tasks: &[MemoryRevertCopyTask]) {
 fn partition_copy_tasks_for_workers(
     tasks: &[MemoryRevertCopyTask],
     worker_vcpus: usize,
-    has_madv_work: bool,
+    madv_bytes: usize,
     page_size: usize,
 ) -> (Vec<(usize, usize)>, (usize, usize)) {
     let n = tasks.len();
@@ -117,9 +117,14 @@ fn partition_copy_tasks_for_workers(
         return (Vec::new(), (0, n));
     }
 
-    // Reserve `madv_credit_bytes` so the VMM thread (which also runs `madvise_dontneed_batch`)
-    // finishes its copy share + `madvise` around the same time the vCPU workers finish copying.
-    let madv_credit_bytes = if has_madv_work { 256 * page_size } else { 0 };
+    // Weight `madv_bytes` against user-space copy work (~2 us/MiB for `MADV_DONTNEED` vs
+    // ~50 us/MiB for `memcpy`/`write_bytes`) so the VMM thread finishes `madvise_dontneed_batch`
+    // + its copy share around the same time the vCPU workers finish copying.
+    let madv_credit_bytes = if madv_bytes > 0 {
+        16 * page_size + madv_bytes / 32
+    } else {
+        0
+    };
     let vmm_target_bytes = total_bytes.saturating_sub(madv_credit_bytes) / (worker_vcpus + 1);
     let vcpu_total_bytes = total_bytes.saturating_sub(vmm_target_bytes);
 
@@ -2278,9 +2283,9 @@ where
     let mut copy_tasks: Vec<MemoryRevertCopyTask> = Vec::with_capacity(256);
     let mut slot_guards = Vec::with_capacity(mem.num_regions());
 
-    const SMALL_FILE_EXTENT_MAX_PAGES: usize = 512;
-    const MEMCPY_BUDGET_PAGES: usize = 3072;
-    const FALLBACK_MEMCPY_BUDGET_PAGES: usize = 768;
+    const SMALL_FILE_EXTENT_MAX_PAGES: usize = 64;
+    const MEMCPY_BUDGET_PAGES: usize = 1024;
+    const FALLBACK_MEMCPY_BUDGET_PAGES: usize = 512;
     const MAX_FILE_GAP_PAGES: usize = 8;
     const COPY_TASK_CHUNK_PAGES: usize = 64;
 
@@ -2407,9 +2412,9 @@ where
                 }
                 let thp_iov_count = iovecs.len() - thp_iov_start;
 
-                // 2. Hybrid file-backed revert: queue small/medium extents for parallel
-                // in-place copy/zero restoration and batch larger contiguous extents into
-                // `MADV_DONTNEED`.
+                // 2. Hybrid file-backed revert: queue small/medium extents (`<= 256 KiB`, up to
+                // 4 MiB total) for parallel in-place copy/zero restoration and batch larger
+                // contiguous extents into `process_madvise(MADV_DONTNEED)` alongside `anon_thp`.
                 let mut memcpy_pages = 0usize;
                 let mut zeroed_pages = 0usize;
                 let mut large_file_extents: Vec<(usize, usize)> = Vec::with_capacity(16);
@@ -2562,18 +2567,15 @@ where
         return Ok(total_dirty_pages);
     }
 
-    let (vcpu_ranges, (vmm_start, vmm_end)) = partition_copy_tasks_for_workers(
-        &copy_tasks,
-        vcpu_worker_count,
-        !iovecs.is_empty(),
-        page_size,
-    );
+    let madv_bytes: usize = iovecs.iter().map(|iov| iov.iov_len).sum();
+    let (vcpu_ranges, (vmm_start, vmm_end)) =
+        partition_copy_tasks_for_workers(&copy_tasks, vcpu_worker_count, madv_bytes, page_size);
     let batch = Arc::new(MemoryRevertBatch { tasks: copy_tasks });
     let mut vmm_work = || -> Result<(), MemoryError> {
-        execute_revert_copy_tasks(&batch.tasks[vmm_start..vmm_end]);
         if !iovecs.is_empty() {
             madvise_dontneed_batch(&iovecs)?;
         }
+        execute_revert_copy_tasks(&batch.tasks[vmm_start..vmm_end]);
         Ok(())
     };
 
@@ -4624,7 +4626,7 @@ mod tests {
         let page_size = host_page_size();
         // Empty and below-threshold tasks stay single-threaded on VMM.
         assert_eq!(
-            partition_copy_tasks_for_workers(&[], 2, true, page_size),
+            partition_copy_tasks_for_workers(&[], 2, 4096 * page_size, page_size),
             (Vec::new(), (0, 0))
         );
         let small = [MemoryRevertCopyTask {
@@ -4633,7 +4635,7 @@ mod tests {
             len: 16 * page_size,
         }];
         assert_eq!(
-            partition_copy_tasks_for_workers(&small, 2, true, page_size),
+            partition_copy_tasks_for_workers(&small, 2, 4096 * page_size, page_size),
             (Vec::new(), (0, 1))
         );
 
@@ -4646,9 +4648,9 @@ mod tests {
             })
             .collect();
         for workers in [1usize, 2, 4] {
-            for has_madv in [false, true] {
+            for madv_bytes in [0usize, 1024 * page_size, 10752 * page_size] {
                 let (vcpu_ranges, (vmm_start, vmm_end)) =
-                    partition_copy_tasks_for_workers(&tasks, workers, has_madv, page_size);
+                    partition_copy_tasks_for_workers(&tasks, workers, madv_bytes, page_size);
                 assert!(!vcpu_ranges.is_empty());
                 assert!(vcpu_ranges.len() <= workers);
                 let mut cursor = 0usize;

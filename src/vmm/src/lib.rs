@@ -648,18 +648,14 @@ impl Vmm {
             };
             let bmp_us = t_bmp0.elapsed().as_micros();
 
-            // Wait for vCPU register/MSR/XSAVE restoration (and SMP TSC sync) that overlapped
-            // with `take_dirty_bitmap_no_clear` so paused vCPU threads are free to assist with
-            // parallel file-backed memory rollback.
-            let t_vcpu0 = std::time::Instant::now();
-            kvm_vm.finish_restore_vcpu_states()?;
-            let vcpu_us = t_vcpu0.elapsed().as_micros();
-
-            // Revert dirty CoW pages (vCPU threads + VMM thread in parallel) and zap EPT SPTEs
-            // BEFORE `KVM_CLEAR_DIRTY_LOG`.
+            // Revert dirty CoW pages (vCPU threads + VMM thread in parallel, overlapping with any
+            // in-flight `RestoreState` on the vCPU threads) and zap EPT SPTEs BEFORE
+            // `KVM_CLEAR_DIRTY_LOG`.
             let t_rev0 = std::time::Instant::now();
-            let dirty_pages_discarded = kvm_vm.revert_dirty_pages_parallel(&dirty_bitmap)?;
+            let dirty_pages_discarded =
+                kvm_vm.finish_restore_and_revert_dirty_pages(&dirty_bitmap)?;
             let madv_us = t_rev0.elapsed().as_micros();
+            let vcpu_us = 0u128;
             let t_clr0 = std::time::Instant::now();
             kvm_vm
                 .clear_dirty_log(&dirty_bitmap)

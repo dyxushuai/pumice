@@ -1743,6 +1743,29 @@ mod tests {
             "guest RAM SHA-256 must match C0 after whole-slot fallback rollback"
         );
 
+        // Rollback #4 (direct KvmVm zero-dirty-bitmap check): verify overlapped
+        // `finish_restore_and_revert_dirty_pages` drains vCPU `RestoredState` responses cleanly
+        // even when `dirty_bitmap` is completely empty (early-return path).
+        {
+            use vm_memory::GuestMemoryBackend;
+            let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+            let c0 = vmm.c0_baseline.clone().unwrap();
+            let empty_bitmap: Vec<Vec<u64>> = kvm_vm
+                .guest_memory()
+                .iter()
+                .map(|r| vec![0u64; (r.size() / page_size).div_ceil(64)])
+                .collect();
+            kvm_vm.begin_restore_vcpu_states(&c0).unwrap();
+            assert_eq!(
+                kvm_vm
+                    .finish_restore_and_revert_dirty_pages(&empty_bitmap)
+                    .unwrap(),
+                0
+            );
+            let res4 = vmm.rollback(&RollbackParams::default()).unwrap();
+            assert_eq!(res4.epoch_id, 44);
+        }
+
         vmm.stop(crate::FcExitCode::Ok);
     }
 

@@ -459,12 +459,14 @@ impl KvmVm {
         Ok(())
     }
 
-    /// Reverts dirty guest memory pages in parallel across paused vCPU worker threads and the
-    /// calling VMM thread.
+    /// Finishes overlapped [`Self::begin_restore_vcpu_states`] restoration while simultaneously
+    /// reverting dirty guest memory pages across paused vCPU worker threads and the calling VMM
+    /// thread.
     ///
-    /// Must only be called after [`Self::finish_restore_vcpu_states`] has confirmed every vCPU is
-    /// paused with an empty response channel.
-    pub fn revert_dirty_pages_parallel(
+    /// Must only be called after [`Self::begin_restore_vcpu_states`], before any subsequent vCPU
+    /// event or `restore_state`. Always drains both `RestoreState` and `RevertMemorySlice`
+    /// responses from every vCPU handle before returning.
+    pub fn finish_restore_and_revert_dirty_pages(
         &self,
         dirty_bitmap: &DirtyBitmap,
     ) -> Result<u64, crate::persist::RollbackError> {
@@ -473,8 +475,10 @@ impl KvmVm {
             MemoryRevertBatch, MemoryRevertSlice, revert_dirty_pages_with_workers,
         };
 
-        let worker_count = self.vcpus_handles().len();
+        let handles = self.vcpus_handles();
+        let worker_count = handles.len();
         let mut wait_err: Option<RollbackError> = None;
+        let mut waited_restore = false;
 
         let mem_res = revert_dirty_pages_with_workers(
             self.guest_memory(),
@@ -483,24 +487,47 @@ impl KvmVm {
             |batch: &Arc<MemoryRevertBatch>,
              ranges: &[(usize, usize)],
              vmm_work: &mut dyn FnMut() -> Result<(), MemoryError>| {
-                if !ranges.is_empty() {
-                    let handles = self.vcpus_handles();
-                    for (handle, &(start, end)) in handles.iter().zip(ranges.iter()) {
-                        handle.send_event_paused(crate::VcpuEvent::RevertMemorySlice(
-                            MemoryRevertSlice {
-                                batch: Arc::clone(batch),
-                                start,
-                                end,
-                            },
-                        ));
-                    }
+                waited_restore = true;
+                for (handle, &(start, end)) in handles.iter().zip(ranges.iter()) {
+                    handle.send_event_paused(crate::VcpuEvent::RevertMemorySlice(
+                        MemoryRevertSlice {
+                            batch: Arc::clone(batch),
+                            start,
+                            end,
+                        },
+                    ));
                 }
 
                 let vmm_res = vmm_work();
 
-                if !ranges.is_empty() {
-                    let handles = self.vcpus_handles();
-                    for handle in handles.iter().take(ranges.len()) {
+                let mut restore_ok = true;
+                for (idx, handle) in handles.iter().enumerate() {
+                    match handle
+                        .response_receiver()
+                        .recv_timeout(crate::RECV_TIMEOUT_SEC)
+                    {
+                        Ok(crate::VcpuResponse::RestoredState) => {}
+                        Ok(crate::VcpuResponse::Error(err)) => {
+                            restore_ok = false;
+                            if wait_err.is_none() {
+                                wait_err = Some(RollbackError::RestoreVcpuState(err));
+                            }
+                        }
+                        Ok(crate::VcpuResponse::NotAllowed(reason)) => {
+                            restore_ok = false;
+                            if wait_err.is_none() {
+                                wait_err = Some(RollbackError::VcpuNotAllowed(reason));
+                            }
+                        }
+                        _ => {
+                            restore_ok = false;
+                            if wait_err.is_none() {
+                                wait_err = Some(RollbackError::UnexpectedVcpuResponse);
+                            }
+                        }
+                    }
+
+                    if idx < ranges.len() {
                         match handle
                             .response_receiver()
                             .recv_timeout(crate::RECV_TIMEOUT_SEC)
@@ -525,10 +552,22 @@ impl KvmVm {
                     }
                 }
 
+                #[cfg(target_arch = "x86_64")]
+                if restore_ok && handles.len() > 1 {
+                    let fds: Vec<&kvm_ioctls::VcpuFd> =
+                        handles.iter().map(|h| &h.vcpu_fd).collect();
+                    crate::arch::x86_64::vcpu::synchronize_vcpu_tsc_offsets(&fds);
+                }
+
                 vmm_res
             },
         );
 
+        if !waited_restore {
+            // Drop `handles` (`MutexGuard`) before `finish_restore_vcpu_states()` re-acquires it.
+            drop(handles);
+            self.finish_restore_vcpu_states()?;
+        }
         if let Some(err) = wait_err {
             return Err(err);
         }
