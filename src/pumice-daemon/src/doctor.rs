@@ -13,6 +13,8 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::cgroup::{CgroupDiagnostics, probe_cgroup_diagnostics};
+
 /// Required 2 MiB alignment for `virtio-pmem` RO DAX rootfs images.
 pub const PMEM_ALIGNMENT_BYTES: u64 = 2 * 1024 * 1024;
 /// Required 4 KiB filesystem block size for `FS_DAX` on x86_64 (`PAGE_SIZE`).
@@ -214,7 +216,7 @@ pub struct VerifiedAssets {
     pub default_cwd: Option<String>,
 }
 
-/// Snapshot of host KVM and asset readiness exposed by `GetCapabilities`.
+/// Snapshot of host KVM, cgroup v2 governance, and asset readiness exposed by `GetCapabilities`.
 #[derive(Debug, Clone)]
 pub struct HostStatus {
     pub kvm_available: bool,
@@ -224,6 +226,13 @@ pub struct HostStatus {
     pub assets_error: Option<String>,
     pub verified_assets: Option<VerifiedAssets>,
     pub firecracker_bin: Option<PathBuf>,
+    pub cgroup: CgroupDiagnostics,
+}
+
+/// Probe host cgroup v2 governance readiness with structured diagnostics.
+#[must_use]
+pub fn check_cgroup_v2_support() -> CgroupDiagnostics {
+    probe_cgroup_diagnostics()
 }
 
 /// Probe host KVM usability and verify offline assets in `assets_dir`.
@@ -256,6 +265,8 @@ pub fn probe_host_status_with_fs(
             Err(err) => (false, String::new(), Some(err.to_string()), None),
         };
 
+    let cgroup = probe_cgroup_diagnostics();
+
     HostStatus {
         kvm_available,
         kvm_error,
@@ -264,6 +275,7 @@ pub fn probe_host_status_with_fs(
         assets_error,
         verified_assets,
         firecracker_bin,
+        cgroup,
     }
 }
 
@@ -1202,5 +1214,14 @@ mod tests {
             "rootfs.erofs"
         );
         assert!(verified_auto.kernel_cmdline.contains("rootfstype=erofs"));
+    }
+
+    #[test]
+    fn probe_host_status_reports_structured_cgroup_diagnostics_without_failing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let status = probe_host_status(Path::new("/nonexistent/kvm"), tmp.path(), None);
+        assert!(!status.kvm_available);
+        assert!(!status.assets_ready);
+        assert_eq!(status.cgroup, check_cgroup_v2_support());
     }
 }
