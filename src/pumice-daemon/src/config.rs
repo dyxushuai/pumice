@@ -102,6 +102,11 @@ pub struct CliArgs {
         default_value_t = RootfsFsMode::Auto
     )]
     pub rootfs_fs: RootfsFsMode,
+
+    /// Optional loopback bind address for read-only Prometheus `/metrics` HTTP endpoint
+    /// (disabled by default; e.g. `127.0.0.1:9090`).
+    #[arg(long, env = "PUMICE_METRICS_ADDR")]
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 /// Resolved runtime configuration for `pumiced`.
@@ -121,6 +126,7 @@ pub struct DaemonConfig {
     pub proxy_bind_addr: SocketAddr,
     pub proxy_advertise_host: Option<String>,
     pub rootfs_fs: RootfsFsMode,
+    pub metrics_addr: Option<SocketAddr>,
 }
 
 impl DaemonConfig {
@@ -146,6 +152,7 @@ impl DaemonConfig {
             proxy_bind_addr: args.proxy_bind_addr,
             proxy_advertise_host: args.proxy_advertise_host,
             rootfs_fs: args.rootfs_fs,
+            metrics_addr: args.metrics_addr,
         }
     }
 
@@ -519,5 +526,12 @@ mod tests {
 
         let erofs_args = CliArgs::parse_from(["pumiced", "--rootfs-fs", "erofs"]);
         assert_eq!(erofs_args.rootfs_fs, RootfsFsMode::Erofs);
+        assert!(default_args.metrics_addr.is_none());
+
+        let metrics_args = CliArgs::parse_from(["pumiced", "--metrics-addr", "127.0.0.1:9090"]);
+        assert_eq!(
+            metrics_args.metrics_addr,
+            Some("127.0.0.1:9090".parse().unwrap())
+        );
     }
 }
