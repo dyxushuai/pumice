@@ -62,10 +62,11 @@ Start `pumiced` with the opt-in loopback HTTP gateway enabled:
 pumiced --http-addr 127.0.0.1:8080 --http-auth-token dev-secret-token
 ```
 
-Build `@pumice/sdk` in `sdk/typescript` and run the example (Node 22+ native TypeScript or `tsx`):
+Build and link `@pumice/sdk` from `sdk/typescript`, then run the example with Node 22+ native TypeScript support (or `tsx`):
 
 ```bash
 cd sdk/typescript && npm ci && npm run build && cd ../..
+npm install --no-save ./sdk/typescript
 PUMICE_HTTP_AUTH_TOKEN=dev-secret-token \
   node examples/http_gateway_agent.ts \
   --url http://127.0.0.1:8080 \

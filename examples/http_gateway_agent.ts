@@ -19,12 +19,17 @@
  *     node examples/http_gateway_agent.ts --checkpoint <C0_ID> [--url http://127.0.0.1:8080]
  */
 
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  ProxyUpstreamTlsMode,
   PumiceClient,
   PumiceError,
   RolloutPool,
   type SandboxHandle,
+  type SecretPlaceholderConfig,
 } from "@pumice/sdk";
 
 interface CliOptions {
@@ -70,9 +75,7 @@ function parseCliArgs(): CliOptions {
     process.env.PUMICE_HTTP_ADDR ??
     "http://127.0.0.1:8080";
   const baseUrl = (
-    rawAddr.startsWith("http://") || rawAddr.startsWith("https://")
-      ? rawAddr
-      : `http://${rawAddr}`
+    rawAddr.startsWith("http://") || rawAddr.startsWith("https://") ? rawAddr : `http://${rawAddr}`
   ).replace(/\/+$/, "");
   const authToken = values.token ?? process.env.PUMICE_HTTP_AUTH_TOKEN ?? "";
   const checkpointId = values.checkpoint ?? process.env.PUMICE_CHECKPOINT ?? "";
@@ -80,9 +83,7 @@ function parseCliArgs(): CliOptions {
   const tasks = Number.parseInt(values.tasks ?? "4", 10);
 
   if (!checkpointId) {
-    throw new Error(
-      "Missing --checkpoint <C0_ID> (or PUMICE_CHECKPOINT environment variable).",
-    );
+    throw new Error("Missing --checkpoint <C0_ID> (or PUMICE_CHECKPOINT environment variable).");
   }
   if (!Number.isInteger(poolSize) || poolSize <= 0) {
     throw new Error(`--pool-size must be a positive integer, got ${values["pool-size"]}`);
@@ -94,124 +95,124 @@ function parseCliArgs(): CliOptions {
   return { baseUrl, authToken, checkpointId, poolSize, tasks };
 }
 
-async function probeGatewayMetadata(
-  baseUrl: string,
-  authToken: string,
-): Promise<void> {
-  const headers: Record<string, string> = {};
-  if (authToken) {
-    headers.authorization = `Bearer ${authToken}`;
+function buildSecretBinding(
+  name: string,
+  allowedHosts: string[],
+  hostEnvVar: string,
+  tempDir: string,
+): SecretPlaceholderConfig {
+  if (process.env[hostEnvVar]) {
+    return {
+      name,
+      allowed_hosts: allowedHosts,
+      host_env_var: hostEnvVar,
+    };
   }
-
-  // `/v1/healthz` and `/openapi.json` are served directly by `pumiced --http-addr`.
-  const healthRes = await fetch(`${baseUrl}/v1/healthz`, { headers });
-  if (!healthRes.ok) {
-    throw new Error(`GET /v1/healthz failed with HTTP ${healthRes.status}`);
-  }
-  const healthBody = (await healthRes.json()) as { status?: string };
-
-  const specRes = await fetch(`${baseUrl}/openapi.json`, { headers });
-  if (!specRes.ok) {
-    throw new Error(`GET /openapi.json failed with HTTP ${specRes.status}`);
-  }
-  const spec = (await specRes.json()) as {
-    openapi?: string;
-    paths?: Record<string, unknown>;
+  const secretPath = join(tempDir, `${name.toLowerCase()}.secret`);
+  writeFileSync(secretPath, `demo-only-${name.toLowerCase()}`, { encoding: "utf8", mode: 0o600 });
+  chmodSync(secretPath, 0o600);
+  return {
+    name,
+    allowed_hosts: allowedHosts,
+    host_file_path: secretPath,
   };
-  const routeCount = spec.paths ? Object.keys(spec.paths).length : 0;
+}
+
+async function probeGatewayMetadata(client: PumiceClient): Promise<void> {
+  // `/v1/healthz` and `/openapi.json` are served directly by `pumiced --http-addr`.
+  const health = await client.healthz();
+  const spec = await client.openapi();
+  const paths =
+    spec.paths && typeof spec.paths === "object" ? Object.keys(spec.paths as object) : [];
+  const openapiVersion = typeof spec.openapi === "string" ? spec.openapi : "3.1.0";
   console.log(
-    `Gateway healthy (${healthBody.status ?? "ok"}), OpenAPI ${spec.openapi ?? "3.1.0"} routes=${routeCount}`,
+    `Gateway healthy (${health.status}), OpenAPI ${openapiVersion} routes=${paths.length}`,
   );
 }
 
-async function runSingleAgentLifecycle(
-  client: PumiceClient,
-  checkpointId: string,
-): Promise<void> {
-  // POST /v1/checkpoints/{id}/fork -> returns a SandboxHandle backed by `/v1/sandboxes/{id}/*`.
-  const sb: SandboxHandle = await client.fork(checkpointId, {
-    name: "ts-http-agent",
-    labels: { sdk: "typescript", track: "http-gateway" },
-    network: {
-      enabled: true,
-      allowed_hosts: ["api.openai.com:443"],
-      deny_connect: true,
-      upstream_tls_mode: "PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED",
-      secrets: [
-        {
-          name: "OPENAI_API_KEY",
-          allowed_hosts: ["api.openai.com"],
-          host_env_var: "HOST_OPENAI_KEY",
-        },
-      ],
-    },
-  });
-
+async function runSingleAgentLifecycle(client: PumiceClient, checkpointId: string): Promise<void> {
+  const tempSecretDir = mkdtempSync(join(tmpdir(), "pumice-http-example-"));
   try {
-    console.log(
-      `Forked sandbox ${sb.id} (epoch=${sb.info.epoch_id}, deny_connect=${Boolean(sb.info.network?.deny_connect)})`,
+    const openaiSecret = buildSecretBinding(
+      "OPENAI_API_KEY",
+      ["api.openai.com"],
+      "HOST_OPENAI_KEY",
+      tempSecretDir,
+    );
+    const anthropicSecret = buildSecretBinding(
+      "ANTHROPIC_API_KEY",
+      ["api.anthropic.com"],
+      "HOST_ANTHROPIC_KEY",
+      tempSecretDir,
     );
 
-    const exec1 = await sb.run([
-      "/bin/sh",
-      "-c",
-      "echo 'step-1' > /tmp/agent-state.txt && cat /tmp/agent-state.txt",
-    ]);
-    console.log(
-      `Initial run exit=${exec1.exit_code} duration=${exec1.duration_ms}ms stdout=${exec1.stdout.trim()}`,
-    );
-
-    // Hot-reload egress allowlist & CONNECT policy without restarting the microVM.
-    const updatedNet = await sb.updateNetwork({
-      enabled: true,
-      allowed_hosts: ["api.openai.com:443", "api.anthropic.com:443"],
-      deny_connect: false,
-      upstream_tls_mode: "PROXY_UPSTREAM_TLS_MODE_ALL_ALLOWLISTED",
+    // POST /v1/checkpoints/{id}/fork -> returns a SandboxHandle backed by `/v1/sandboxes/{id}/*`.
+    const sb: SandboxHandle = await client.forkSandbox(checkpointId, {
+      name: "ts-http-agent",
+      labels: { sdk: "typescript", track: "http-gateway" },
+      network: {
+        enabled: true,
+        allowed_hosts: ["api.openai.com:443"],
+        deny_connect: true,
+        upstream_tls_mode: ProxyUpstreamTlsMode.ALL_ALLOWLISTED,
+        secrets: [openaiSecret],
+      },
     });
-    console.log(
-      `Hot-reloaded network: allowed_hosts=[${(updatedNet.allowed_hosts ?? []).join(", ")}], deny_connect=${updatedNet.deny_connect}`,
-    );
 
-    // Hot-reload host-side secret placeholder bindings (requires `/v1/sandboxes/{id}/secrets/reload`).
-    const reloaded = await sb.reloadSecrets([
-      {
-        name: "OPENAI_API_KEY",
-        allowed_hosts: ["api.openai.com"],
-        host_env_var: "HOST_OPENAI_KEY",
-      },
-      {
-        name: "ANTHROPIC_API_KEY",
-        allowed_hosts: ["api.anthropic.com"],
-        host_env_var: "HOST_ANTHROPIC_KEY",
-      },
-    ]);
-    console.log(
-      `Hot-reloaded secrets (${reloaded.secret_names.join(", ")})`,
-    );
+    try {
+      console.log(
+        `Forked sandbox ${sb.id} (epoch=${sb.info.epoch_id}, deny_connect=${Boolean(sb.network?.deny_connect)})`,
+      );
 
-    // Sub-millisecond in-place VMM rollback (`POST /v1/sandboxes/{id}/rollback`).
-    const rb = await sb.rollback();
-    console.log(
-      `Rolled back sandbox ${sb.id}: epoch=${rb.epoch_id}, rollback_us=${rb.rollback_us}, dirty_pages=${rb.dirty_pages_discarded}`,
-    );
+      const exec1 = await sb.run([
+        "/bin/sh",
+        "-c",
+        "echo 'step-1' > /tmp/agent-state.txt && cat /tmp/agent-state.txt",
+      ]);
+      console.log(
+        `Initial run exit=${exec1.exit_code} duration=${exec1.duration_ms}ms stdout=${exec1.stdout.trim()}`,
+      );
 
-    const verifyClean = await sb.run([
-      "/bin/sh",
-      "-c",
-      "test ! -e /tmp/agent-state.txt && echo clean-after-rollback",
-    ]);
-    console.log(
-      `Post-rollback check exit=${verifyClean.exit_code} stdout=${verifyClean.stdout.trim()}`,
-    );
+      // PUT /v1/sandboxes/{id}/network -> hot-reload egress allowlist & CONNECT policy in place.
+      const updatedNet = await sb.updateNetwork({
+        enabled: true,
+        allowed_hosts: ["api.openai.com:443", "api.anthropic.com:443"],
+        deny_connect: false,
+        upstream_tls_mode: ProxyUpstreamTlsMode.ALL_ALLOWLISTED,
+      });
+      console.log(
+        `Hot-reloaded network: allowed_hosts=[${(updatedNet.network?.allowed_hosts ?? []).join(", ")}], deny_connect=${updatedNet.network?.deny_connect}`,
+      );
+
+      // POST /v1/sandboxes/{id}/reload-secrets -> hot-reload host-side secret bindings.
+      const reloaded = await sb.reloadSecrets({
+        secrets: [openaiSecret, anthropicSecret],
+      });
+      console.log(`Hot-reloaded secrets (${reloaded.reloaded_secret_names.join(", ")})`);
+
+      // POST /v1/sandboxes/{id}/rollback -> sub-millisecond in-place VMM rollback.
+      const rb = await sb.rollback();
+      console.log(
+        `Rolled back sandbox ${sb.id}: epoch=${rb.epoch_id}, rollback_us=${rb.rollback_us}, dirty_pages=${rb.dirty_pages_discarded}`,
+      );
+
+      const verifyClean = await sb.run([
+        "/bin/sh",
+        "-c",
+        "test ! -e /tmp/agent-state.txt && echo clean-after-rollback",
+      ]);
+      console.log(
+        `Post-rollback check exit=${verifyClean.exit_code} stdout=${verifyClean.stdout.trim()}`,
+      );
+    } finally {
+      await sb.remove({ force: true });
+    }
   } finally {
-    await sb.remove({ force: true });
+    rmSync(tempSecretDir, { recursive: true, force: true });
   }
 }
 
-async function runPoolRollouts(
-  client: PumiceClient,
-  opts: CliOptions,
-): Promise<void> {
+async function runPoolRollouts(client: PumiceClient, opts: CliOptions): Promise<void> {
   const pool = new RolloutPool(client, opts.checkpointId, {
     size: opts.poolSize,
     name_prefix: "ts-pool",
@@ -229,22 +230,16 @@ async function runPoolRollouts(
           `test ! -e /tmp/cand.txt && echo "cand-${taskId}" > /tmp/cand.txt && cat /tmp/cand.txt`,
         ]);
         if (res.exit_code !== 0) {
-          throw new Error(
-            `Candidate ${taskId} failed with exit=${res.exit_code}: ${res.stderr}`,
-          );
+          throw new Error(`Candidate ${taskId} failed with exit=${res.exit_code}: ${res.stderr}`);
         }
         return { taskId, output: res.stdout.trim(), durationMs: res.duration_ms };
       },
       { rollbackBetween: true },
     );
 
-    console.log(
-      `RolloutPool evaluated ${results.length} tasks across ${opts.poolSize} siblings:`,
-    );
+    console.log(`RolloutPool evaluated ${results.length} tasks across ${opts.poolSize} siblings:`);
     for (const item of results) {
-      console.log(
-        `  task ${item.taskId}: output=${item.output} (${item.durationMs}ms)`,
-      );
+      console.log(`  task ${item.taskId}: output=${item.output} (${item.durationMs}ms)`);
     }
   } finally {
     await pool.close();
@@ -253,31 +248,33 @@ async function runPoolRollouts(
 
 async function main(): Promise<void> {
   const opts = parseCliArgs();
-  await probeGatewayMetadata(opts.baseUrl, opts.authToken);
-
   const client = new PumiceClient({
     baseUrl: opts.baseUrl,
     authToken: opts.authToken || undefined,
   });
 
-  const caps = await client.capabilities();
-  console.log(
-    `Connected to pumiced ${caps.daemon_version} (arch=${caps.host_arch}, kvm=${caps.kvm_available})`,
-  );
+  try {
+    await probeGatewayMetadata(client);
 
-  // List active sandboxes via GET /v1/sandboxes before launching new work.
-  const existing = await client.listSandboxes();
-  console.log(`Active sandboxes before run: ${existing.length}`);
+    const caps = await client.capabilities();
+    console.log(
+      `Connected to pumiced ${caps.daemon_version} (arch=${caps.host_arch}, kvm=${caps.kvm_available})`,
+    );
 
-  await runSingleAgentLifecycle(client, opts.checkpointId);
-  await runPoolRollouts(client, opts);
+    // List active sandboxes via GET /v1/sandboxes before launching new work.
+    const existing = await client.listSandboxes();
+    console.log(`Active sandboxes before run: ${existing.length}`);
+
+    await runSingleAgentLifecycle(client, opts.checkpointId);
+    await runPoolRollouts(client, opts);
+  } finally {
+    client.close();
+  }
 }
 
 main().catch((err: unknown) => {
   if (err instanceof PumiceError) {
-    console.error(
-      `PumiceError [${err.code ?? err.status ?? "unknown"}]: ${err.message}`,
-    );
+    console.error(`PumiceError [${err.code}, status=${err.httpStatus}]: ${err.message}`);
   } else if (err instanceof Error) {
     console.error(`Error: ${err.message}`);
   } else {

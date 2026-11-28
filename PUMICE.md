@@ -203,7 +203,7 @@ sb.close_pty_session("dev")
 `pumiced` exposes an opt-in loopback-only REST + OpenAPI 3.1 gateway (`--http-addr <LOOPBACK_ADDR>`, optional `--http-auth-token <TOKEN>` bearer authentication; disabled by default) alongside the UDS gRPC server:
 
 - **Discovery & Health**: `GET /v1/healthz`, `GET /openapi.json` (OpenAPI 3.1 schema), `GET /v1/capabilities`.
-- **Sandboxes & Checkpoints**: `/v1/sandboxes` (create, list, get, remove), `/v1/sandboxes/{id}/run`, `/v1/sandboxes/{id}/rollback`, `/v1/sandboxes/{id}/network`, `/v1/sandboxes/{id}/secrets/reload`, `/v1/sandboxes/{id}/checkpoints`, `/v1/checkpoints`, `/v1/checkpoints/{id}/fork`, plus workspace and persistent disk `/v1/*` routes.
+- **Sandboxes & Checkpoints**: `/v1/sandboxes` (create, list, get, remove), `/v1/sandboxes/{id}/run`, `/v1/sandboxes/{id}/rollback`, `/v1/sandboxes/{id}/network`, `/v1/sandboxes/{id}/reload-secrets`, `/v1/sandboxes/{id}/checkpoints`, `/v1/sandboxes/{id}/pty-sessions`, `/v1/checkpoints`, `/v1/checkpoints/{id}/fork`, plus `/v1/workspaces/*` and `/v1/disks/*` routes.
 
 ```bash
 # Start pumiced with the loopback HTTP/OpenAPI 3.1 gateway enabled
@@ -217,16 +217,18 @@ curl -fsS http://127.0.0.1:8080/openapi.json | head -n 20
 The zero-runtime-dependency TypeScript ESM SDK (`sdk/typescript/`, `@pumice/sdk`, Node `>= 22.0.0`) provides `PumiceClient`, `SandboxHandle`, `RolloutPool`, and `PumiceError` over this HTTP gateway:
 
 ```ts
-import { PumiceClient, RolloutPool } from "@pumice/sdk";
+import { PumiceClient } from "@pumice/sdk";
 
 const client = new PumiceClient({
   baseUrl: "http://127.0.0.1:8080",
   authToken: process.env.PUMICE_HTTP_AUTH_TOKEN,
 });
 
-const sb = await client.fork("<C0_ID>", { name: "ts-worker" });
+const sb = await client.forkSandbox("<C0_ID>", { name: "ts-worker" });
 await sb.updateNetwork({ enabled: true, allowed_hosts: ["api.openai.com:443"], deny_connect: true });
-await sb.reloadSecrets([{ name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], host_env_var: "HOST_OPENAI_KEY" }]);
+await sb.reloadSecrets({
+  secrets: [{ name: "OPENAI_API_KEY", allowed_hosts: ["api.openai.com"], host_env_var: "HOST_OPENAI_KEY" }],
+});
 await sb.rollback();
 await sb.remove({ force: true });
 ```

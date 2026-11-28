@@ -29,10 +29,12 @@ from __future__ import annotations
 import argparse
 import http.client
 import os
+import re
 import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -135,7 +137,10 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Keep temporary CAS branches after printing the summary",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.pool_size < 1:
+        parser.error(f"--pool-size must be >= 1, got {args.pool_size}")
+    return args
 
 
 def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
@@ -193,6 +198,7 @@ def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
                 "   echo \"$hi\"\n"
                 " else\n"
                 "   echo \"$val\"\n"
+                " fi\n"
             ),
         ),
         CandidatePatch(
@@ -209,6 +215,7 @@ def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
                 "   echo \"$hi\"\n"
                 " else\n"
                 "   echo \"$val\"\n"
+                " fi\n"
             ),
         ),
         CandidatePatch(
@@ -217,7 +224,7 @@ def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
             patch=(
                 "--- a/clamp.sh\n"
                 "+++ b/clamp.sh\n"
-                "@@ -6,8 +6,8 @@\n"
+                "@@ -6,7 +6,7 @@\n"
                 " if [ \"$val\" -lt \"$lo\" ]; then\n"
                 "   echo \"$lo\"\n"
                 "-elif [ \"$val\" -lt \"$hi\" ]; then\n"
@@ -226,6 +233,7 @@ def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
                 "+  echo \"$lo\"\n"
                 " else\n"
                 "   echo \"$val\"\n"
+                " fi\n"
             ),
         ),
         CandidatePatch(
@@ -235,12 +243,21 @@ def create_demo_repo(root: Path) -> tuple[Path, list[CandidatePatch], str]:
                 "--- a/clamp.sh\n"
                 "+++ b/clamp.sh\n"
                 "@@ -1,3 +1,3 @@\n"
+                " #!/bin/sh\n"
                 "-# non-matching context line\n"
                 "+# replaced\n"
+                " val=\"$1\"\n"
             ),
         ),
     ]
     return repo, candidates, "sh ./test_clamp.sh"
+
+
+def _sanitize_branch_slug(raw: str, max_len: int = 48) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-_")
+    if not slug:
+        slug = "patch"
+    return slug[:max_len].rstrip("-_") or "patch"
 
 
 def load_patch_files(args: argparse.Namespace) -> list[CandidatePatch]:
@@ -256,9 +273,10 @@ def load_patch_files(args: argparse.Namespace) -> list[CandidatePatch]:
         resolved = path.resolve()
         if not resolved.is_file():
             raise ValueError(f"Patch file not found: {resolved}")
+        slug = _sanitize_branch_slug(resolved.stem)
         candidates.append(
             CandidatePatch(
-                candidate_id=f"cand-{idx:02d}-{resolved.stem}",
+                candidate_id=f"cand-{idx:02d}-{slug}",
                 description=str(resolved.name),
                 patch=resolved.read_text(encoding="utf-8"),
             )
@@ -268,17 +286,18 @@ def load_patch_files(args: argparse.Namespace) -> list[CandidatePatch]:
 
 def scrape_prometheus_metrics(metrics_addr: str) -> dict[str, float]:
     """Fetch scalar Prometheus counters/histograms from `pumiced --metrics-addr`."""
-    host_port = metrics_addr.strip()
-    if host_port.startswith("http://"):
-        host_port = host_port.removeprefix("http://")
-    host_port = host_port.rstrip("/")
-    conn = http.client.HTTPConnection(host_port, timeout=5.0)
+    raw = metrics_addr.strip()
+    parsed_url = urllib.parse.urlsplit(raw if "://" in raw else f"http://{raw}")
+    if not parsed_url.netloc:
+        raise ValueError(f"Invalid --metrics-addr: {metrics_addr!r}")
+    request_path = parsed_url.path if parsed_url.path and parsed_url.path != "/" else "/metrics"
+    conn = http.client.HTTPConnection(parsed_url.netloc, timeout=5.0)
     try:
-        conn.request("GET", "/metrics")
+        conn.request("GET", request_path)
         resp = conn.getresponse()
         body = resp.read().decode("utf-8", errors="replace")
         if resp.status != 200:
-            raise RuntimeError(f"GET /metrics returned HTTP {resp.status}: {body[:200]}")
+            raise RuntimeError(f"GET {request_path} returned HTTP {resp.status}: {body[:200]}")
     finally:
         conn.close()
 
