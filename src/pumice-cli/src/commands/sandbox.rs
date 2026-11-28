@@ -9,8 +9,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 use pumice_proto::v1::{
     CommandExit, CommandExitStatus, CreateSandboxRequest, ForkSandboxRequest, GetSandboxRequest,
-    ListSandboxesRequest, RemoveSandboxRequest, RollbackSandboxRequest, RunCommandRequest,
-    SandboxState, run_command_event,
+    ListSandboxesRequest, NetworkConfig, RemoveSandboxRequest, RollbackSandboxRequest,
+    RunCommandRequest, SandboxState, SecretPlaceholderConfig, WorkspaceConfig, run_command_event,
 };
 use serde::Serialize;
 use tokio_stream::StreamExt;
@@ -56,6 +56,80 @@ pub enum SandboxAction {
     Checkpoint(CreateCheckpointArgs),
 }
 
+/// Shared Path B network egress proxy, zero-trust secret placeholder, and CAS workspace flags
+/// for `pumice sandbox create` and `pumice sandbox fork`.
+#[derive(Debug, Args, Default)]
+pub struct SandboxExtensionArgs {
+    /// Enable host-side default-deny egress proxy for this sandbox (ADR-0001).
+    #[arg(long)]
+    pub network: bool,
+
+    /// Allowlisted outbound host/CIDR/port spec (repeatable; implies `--network`).
+    #[arg(long = "allow-host")]
+    pub allow_hosts: Vec<String>,
+
+    /// Deny HTTP `CONNECT` tunneling even to allowlisted hosts (implies `--network`).
+    #[arg(long)]
+    pub deny_connect: bool,
+
+    /// Zero-trust host-side secret placeholder binding (repeatable; implies `--network`).
+    /// Format: `NAME=env:HOST_VAR@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`
+    /// or `NAME=file:/path/to/secret@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`.
+    #[arg(long = "secret", value_parser = parse_secret_placeholder_spec)]
+    pub secrets: Vec<SecretPlaceholderConfig>,
+
+    /// Attach an existing host-side CAS workspace branch (synced on startup, zero guest FUSE).
+    #[arg(long)]
+    pub workspace_branch: Option<String>,
+
+    /// Snapshot a host directory or Git repo into host-side CAS and sync on startup.
+    #[arg(long)]
+    pub workspace_dir: Option<PathBuf>,
+
+    /// Guest destination directory for workspace sync (defaults to `/workspace`).
+    #[arg(long)]
+    pub workspace_mount: Option<String>,
+
+    /// Record Git repository metadata (`HEAD`, branch, clean state) for `--workspace-dir`.
+    #[arg(long)]
+    pub workspace_git: bool,
+}
+
+impl SandboxExtensionArgs {
+    fn to_network_config(&self) -> Option<NetworkConfig> {
+        let enabled = self.network
+            || !self.allow_hosts.is_empty()
+            || !self.secrets.is_empty()
+            || self.deny_connect;
+        if !enabled {
+            return None;
+        }
+        Some(NetworkConfig {
+            enabled: true,
+            allowed_hosts: self.allow_hosts.clone(),
+            secrets: self.secrets.clone(),
+            deny_connect: self.deny_connect,
+        })
+    }
+
+    fn to_workspace_config(&self) -> Option<WorkspaceConfig> {
+        if self.workspace_branch.is_none() && self.workspace_dir.is_none() {
+            return None;
+        }
+        Some(WorkspaceConfig {
+            host_repo_path: self
+                .workspace_dir
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            mount_path: self.workspace_mount.clone().unwrap_or_default(),
+            read_only_anchor: false,
+            branch: self.workspace_branch.clone().unwrap_or_default(),
+            git_repo: self.workspace_git,
+        })
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct CreateArgs {
     /// Optional human-readable sandbox name.
@@ -97,6 +171,9 @@ pub struct CreateArgs {
     /// Boot timeout in milliseconds.
     #[arg(long)]
     pub boot_timeout_ms: Option<u64>,
+
+    #[command(flatten)]
+    pub extensions: SandboxExtensionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -185,6 +262,9 @@ pub struct ForkArgs {
     /// Pre-warm hot checkpoint pages on fork.
     #[arg(long)]
     pub prewarm_hot_pages: bool,
+
+    #[command(flatten)]
+    pub extensions: SandboxExtensionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -225,6 +305,9 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             .unwrap_or_default()
     };
 
+    let network = args.extensions.to_network_config();
+    let workspace = args.extensions.to_workspace_config();
+
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .create_sandbox(CreateSandboxRequest {
@@ -235,8 +318,8 @@ pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCo
             labels: args.labels.into_iter().collect(),
             assets_dir,
             boot_timeout_ms: args.boot_timeout_ms.unwrap_or(0),
-            network: None,
-            workspace: None,
+            network,
+            workspace,
         })
         .await
         .context("CreateSandbox RPC failed")?
@@ -490,6 +573,9 @@ pub async fn run_rm(ctx: &CommandContext, args: RmArgs) -> Result<ExitCode> {
 }
 
 pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> {
+    let network = args.extensions.to_network_config();
+    let workspace = args.extensions.to_workspace_config();
+
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .fork_sandbox(ForkSandboxRequest {
@@ -497,8 +583,8 @@ pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> 
             name: args.name.unwrap_or_default(),
             labels: args.labels.into_iter().collect(),
             prewarm_hot_pages: args.prewarm_hot_pages,
-            network: None,
-            workspace: None,
+            network,
+            workspace,
         })
         .await
         .context("ForkSandbox RPC failed")?
@@ -582,6 +668,94 @@ fn parse_copy_endpoint(raw: &str) -> CopyEndpoint {
     CopyEndpoint::Local(PathBuf::from(raw))
 }
 
+/// Parse a zero-trust host-side secret placeholder specification:
+/// `NAME=env:HOST_VAR@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`
+/// or `NAME=file:/path/to/secret@HOST1[,HOST2...][;query][;body][;placeholder=TOKEN]`.
+///
+/// Raw inline secret literals are intentionally rejected so credentials never enter CLI argv.
+pub fn parse_secret_placeholder_spec(raw: &str) -> Result<SecretPlaceholderConfig> {
+    let Some((name, rhs)) = raw.split_once('=') else {
+        bail!(
+            "invalid --secret spec '{raw}': expected NAME=env:VAR@HOST1,HOST2 or \
+             NAME=file:/path@HOST1,HOST2"
+        );
+    };
+    let name = name.trim();
+    if name.is_empty() {
+        bail!("secret name cannot be empty in '{raw}'");
+    }
+
+    let Some((source_part, host_and_opts)) = rhs.rsplit_once('@') else {
+        bail!(
+            "invalid --secret spec '{raw}': missing '@HOST1[,HOST2...]' allowlist (secrets must \
+             be scoped to explicit hosts)"
+        );
+    };
+
+    let (host_env_var, host_file_path) = if let Some(var) = source_part.strip_prefix("env:") {
+        let var = var.trim();
+        if var.is_empty() {
+            bail!("empty env var name in --secret spec '{raw}'");
+        }
+        (var.to_string(), String::new())
+    } else if let Some(path) = source_part.strip_prefix("file:") {
+        let path = path.trim();
+        if path.is_empty() {
+            bail!("empty file path in --secret spec '{raw}'");
+        }
+        (String::new(), path.to_string())
+    } else {
+        bail!(
+            "invalid --secret source in '{raw}': must start with 'env:' or 'file:' \
+             (inline secret literals are forbidden on the CLI)"
+        );
+    };
+
+    let mut segments = host_and_opts.split(';');
+    let hosts_raw = segments.next().unwrap_or("");
+    let allowed_hosts: Vec<String> = hosts_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if allowed_hosts.is_empty() {
+        bail!("--secret '{name}' must specify at least one host after '@'");
+    }
+
+    let mut inject_query = false;
+    let mut inject_body = false;
+    let mut placeholder = String::new();
+    for opt in segments {
+        let opt = opt.trim();
+        if opt.is_empty() {
+            continue;
+        }
+        if opt == "query" {
+            inject_query = true;
+        } else if opt == "body" {
+            inject_body = true;
+        } else if let Some(tok) = opt.strip_prefix("placeholder=") {
+            if tok.trim().is_empty() {
+                bail!("empty placeholder option in --secret '{name}'");
+            }
+            placeholder = tok.trim().to_string();
+        } else {
+            bail!("unknown --secret option '{opt}' (supported: query, body, placeholder=TOKEN)");
+        }
+    }
+
+    Ok(SecretPlaceholderConfig {
+        name: name.to_string(),
+        allowed_hosts,
+        host_env_var,
+        host_file_path,
+        placeholder,
+        inject_query,
+        inject_body,
+    })
+}
+
 fn parse_sandbox_state(raw: &str) -> Result<SandboxState> {
     match raw.to_ascii_uppercase().as_str() {
         "STARTING" => Ok(SandboxState::Starting),
@@ -617,5 +791,38 @@ mod tests {
             parse_copy_endpoint("./dir/file.txt"),
             CopyEndpoint::Local(PathBuf::from("./dir/file.txt"))
         );
+    }
+
+    #[test]
+    fn secret_placeholder_spec_parsing() {
+        let env_spec =
+            parse_secret_placeholder_spec("OPENAI_API_KEY=env:HOST_OPENAI@api.openai.com")
+                .unwrap();
+        assert_eq!(env_spec.name, "OPENAI_API_KEY");
+        assert_eq!(env_spec.host_env_var, "HOST_OPENAI");
+        assert!(env_spec.host_file_path.is_empty());
+        assert_eq!(env_spec.allowed_hosts, vec!["api.openai.com"]);
+        assert!(!env_spec.inject_query);
+        assert!(!env_spec.inject_body);
+
+        let file_spec = parse_secret_placeholder_spec(
+            "GITHUB_TOKEN=file:/run/secrets/gh.tok@api.github.com,uploads.github.com;body;placeholder=pumice_tok_12345",
+        )
+        .unwrap();
+        assert_eq!(file_spec.name, "GITHUB_TOKEN");
+        assert!(file_spec.host_env_var.is_empty());
+        assert_eq!(file_spec.host_file_path, "/run/secrets/gh.tok");
+        assert_eq!(
+            file_spec.allowed_hosts,
+            vec!["api.github.com", "uploads.github.com"]
+        );
+        assert!(file_spec.inject_body);
+        assert!(!file_spec.inject_query);
+        assert_eq!(file_spec.placeholder, "pumice_tok_12345");
+
+        // Reject inline literal secrets and missing host allowlists.
+        let _ = parse_secret_placeholder_spec("KEY=sk-live-secret@api.example.com").unwrap_err();
+        let _ = parse_secret_placeholder_spec("KEY=env:HOST_KEY").unwrap_err();
+        let _ = parse_secret_placeholder_spec("KEY=env:HOST_KEY@").unwrap_err();
     }
 }

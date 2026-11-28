@@ -151,7 +151,8 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
     assert!(flags.virtio_console_shm);
     assert!(flags.pure_ram_overlay);
     assert!(flags.file_copy);
-    assert!(!flags.user_space_network);
+    assert!(flags.user_space_network);
+    assert!(flags.workspace_cow);
     assert!(!flags.interactive_pty);
 
     // 4. Verify gRPC reflection v1 advertises `pumice.v1.SandboxService`.
@@ -177,31 +178,33 @@ async fn daemon_permissions_flock_reflection_capabilities_and_shutdown() {
         "reflection services missing SandboxService: {services:?}"
     );
 
-    // 5. Verify MVP 2/3 unimplemented guards.
+    // 5. Verify Path B network/workspace fast validation and unimplemented PTY guard.
     let net_err = client
         .create_sandbox(CreateSandboxRequest {
             network: Some(NetworkConfig {
                 enabled: true,
-                allowed_hosts: vec![],
+                allowed_hosts: vec!["*".into()],
+                ..Default::default()
             }),
             ..Default::default()
         })
         .await
         .unwrap_err();
-    assert_eq!(net_err.code(), Code::Unimplemented);
+    assert_eq!(net_err.code(), Code::InvalidArgument);
 
     let ws_err = client
         .create_sandbox(CreateSandboxRequest {
             workspace: Some(WorkspaceConfig {
-                host_repo_path: "/tmp/repo".into(),
+                host_repo_path: "/nonexistent/pumice/repo".into(),
                 mount_path: "/workspace".into(),
                 read_only_anchor: true,
+                ..Default::default()
             }),
             ..Default::default()
         })
         .await
         .unwrap_err();
-    assert_eq!(ws_err.code(), Code::Unimplemented);
+    assert_eq!(ws_err.code(), Code::InvalidArgument);
 
     let pty_err = client
         .run_command(RunCommandRequest {

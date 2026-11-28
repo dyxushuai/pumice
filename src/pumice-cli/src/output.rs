@@ -7,7 +7,8 @@ use anyhow::Result;
 use pumice_proto::v1::{
     CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus, CopyFormat,
     CopyToSandboxResponse, CreateCheckpointResponse, CreateSandboxResponse, ForkSandboxResponse,
-    GetCapabilitiesResponse, RollbackSandboxResponse, SandboxInfo, SandboxState,
+    GetCapabilitiesResponse, RollbackSandboxResponse, SandboxInfo, SandboxNetworkInfo,
+    SandboxState, SandboxWorkspaceInfo,
 };
 use serde::Serialize;
 
@@ -72,6 +73,56 @@ pub fn copy_format_name(format: CopyFormat) -> &'static str {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct SandboxNetworkView {
+    pub enabled: bool,
+    pub proxy_url: String,
+    pub allowed_hosts: Vec<String>,
+    pub secret_names: Vec<String>,
+    pub secret_placeholders: BTreeMap<String, String>,
+    pub deny_connect: bool,
+}
+
+impl From<&SandboxNetworkInfo> for SandboxNetworkView {
+    fn from(n: &SandboxNetworkInfo) -> Self {
+        Self {
+            enabled: n.enabled,
+            proxy_url: n.proxy_url.clone(),
+            allowed_hosts: n.allowed_hosts.clone(),
+            secret_names: n.secret_names.clone(),
+            secret_placeholders: n
+                .secret_placeholders
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            deny_connect: n.deny_connect,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SandboxWorkspaceView {
+    pub branch: String,
+    pub mount_path: String,
+    pub base_commit: String,
+    pub head_commit: String,
+    pub tree_id: String,
+    pub host_repo_path: String,
+}
+
+impl From<&SandboxWorkspaceInfo> for SandboxWorkspaceView {
+    fn from(w: &SandboxWorkspaceInfo) -> Self {
+        Self {
+            branch: w.branch.clone(),
+            mount_path: w.mount_path.clone(),
+            base_commit: w.base_commit.clone(),
+            head_commit: w.head_commit.clone(),
+            tree_id: w.tree_id.clone(),
+            host_repo_path: w.host_repo_path.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct SandboxView {
     pub id: String,
     pub name: String,
@@ -87,6 +138,10 @@ pub struct SandboxView {
     pub serial_log_tail: String,
     pub rollback_count: u64,
     pub last_rollback_us: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<SandboxNetworkView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<SandboxWorkspaceView>,
 }
 
 impl From<&SandboxInfo> for SandboxView {
@@ -110,6 +165,8 @@ impl From<&SandboxInfo> for SandboxView {
             serial_log_tail: info.serial_log_tail.clone(),
             rollback_count: info.rollback_count,
             last_rollback_us: info.last_rollback_us,
+            network: info.network.as_ref().map(SandboxNetworkView::from),
+            workspace: info.workspace.as_ref().map(SandboxWorkspaceView::from),
         }
     }
 }
@@ -448,6 +505,25 @@ pub fn print_sandbox_detail(sb: &SandboxInfo) {
             "Rollbacks:     {} (last {} us)",
             sb.rollback_count, sb.last_rollback_us
         );
+    }
+    if let Some(ref net) = sb.network
+        && net.enabled
+    {
+        println!("Proxy URL:     {}", net.proxy_url);
+        println!(
+            "Allowlist:     {}",
+            if net.allowed_hosts.is_empty() {
+                "(default-deny)".to_string()
+            } else {
+                net.allowed_hosts.join(", ")
+            }
+        );
+        if !net.secret_names.is_empty() {
+            println!("Secrets:       {}", net.secret_names.join(", "));
+        }
+    }
+    if let Some(ref ws) = sb.workspace {
+        println!("Workspace:     {} -> {}", ws.branch, ws.mount_path);
     }
     if !sb.exit_reason.is_empty() {
         println!("Exit Reason:   {}", sb.exit_reason);

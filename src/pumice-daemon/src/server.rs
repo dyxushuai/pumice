@@ -139,6 +139,65 @@ impl DaemonServer {
         })
     }
 
+    /// Bind the UDS listener using a pre-constructed [`SandboxManager`] (for integration tests
+    /// that customize host-side proxy policies).
+    pub fn bind_with_manager(
+        config: &DaemonConfig,
+        manager: Arc<SandboxManager>,
+    ) -> Result<BoundDaemon> {
+        let lock = InstanceLock::acquire(&config.socket_path)?;
+        if config.socket_path.exists() {
+            fs::remove_file(&config.socket_path).with_context(|| {
+                format!(
+                    "failed to remove stale socket {}",
+                    config.socket_path.display()
+                )
+            })?;
+        }
+        let listener = UnixListener::bind(&config.socket_path).with_context(|| {
+            format!(
+                "failed to bind daemon Unix socket {}",
+                config.socket_path.display()
+            )
+        })?;
+        fs::set_permissions(&config.socket_path, fs::Permissions::from_mode(0o600)).with_context(
+            || {
+                format!(
+                    "failed to set 0600 permissions on {}",
+                    config.socket_path.display()
+                )
+            },
+        )?;
+        Ok(BoundDaemon {
+            lock,
+            listener,
+            socket_path: config.socket_path.clone(),
+            manager,
+        })
+    }
+
+    /// Spawn a daemon with a pre-constructed [`SandboxManager`] and explicit shutdown trigger.
+    pub fn spawn_with_manager(
+        config: &DaemonConfig,
+        manager: Arc<SandboxManager>,
+    ) -> Result<SpawnedDaemon> {
+        let bound = Self::bind_with_manager(config, manager)?;
+        let manager = Arc::clone(bound.manager());
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            bound
+                .serve_with_shutdown(async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+        });
+        Ok(SpawnedDaemon {
+            manager,
+            shutdown_tx,
+            task,
+        })
+    }
+
     /// Bind and run `pumiced` until `SIGTERM` or `SIGINT` is received.
     pub async fn run_until_signal(config: DaemonConfig) -> Result<()> {
         let bound = Self::bind(config)?;

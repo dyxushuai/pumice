@@ -9,11 +9,17 @@ use pumice_proto::v1::{
     CapabilityFlags, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader, CopyFromSandboxRequest,
     CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest, CopyToSandboxResponse,
     CreateCheckpointRequest, CreateCheckpointResponse, CreateSandboxRequest, CreateSandboxResponse,
-    ForkSandboxRequest, ForkSandboxResponse, GetCapabilitiesRequest, GetCapabilitiesResponse,
+    DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
+    DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse, ForkWorkspaceBranchRequest,
+    ForkWorkspaceBranchResponse, GetCapabilitiesRequest, GetCapabilitiesResponse,
     GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse,
-    ListSandboxesRequest, ListSandboxesResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
-    RemoveSandboxRequest, RemoveSandboxResponse, RollbackSandboxRequest, RollbackSandboxResponse,
-    RunCommandEvent, RunCommandRequest, copy_from_sandbox_response, copy_to_sandbox_request,
+    ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
+    ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
+    RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse,
+    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
+    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
+    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
+    SyncWorkspaceToSandboxResponse, copy_from_sandbox_response, copy_to_sandbox_request,
 };
 use pumice_proto::wire::{CopyFormat as WireCopyFormat, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -24,7 +30,9 @@ use tonic::{Request, Response, Status, Streaming};
 use crate::archive::{ExtractLimits, validate_guest_path};
 use crate::baseline::CheckpointError;
 use crate::console_client::COPY_CHUNK_SIZE;
-use crate::sandbox::{CreateSandboxParams, RunCommandParams, SandboxError, SandboxManager};
+use crate::sandbox::{
+    CreateSandboxParams, ForkSandboxParams, RunCommandParams, SandboxError, SandboxManager,
+};
 
 /// Tonic service implementing `pumice.v1.SandboxService`.
 #[derive(Debug, Clone)]
@@ -72,9 +80,9 @@ impl SandboxService for SandboxServiceImpl {
                 pure_ram_overlay: true,
                 file_copy: true,
                 mcp_server: false,
-                user_space_network: false,
+                user_space_network: true,
                 interactive_pty: false,
-                workspace_cow: false,
+                workspace_cow: true,
             }),
         }))
     }
@@ -84,8 +92,6 @@ impl SandboxService for SandboxServiceImpl {
         request: Request<CreateSandboxRequest>,
     ) -> Result<Response<CreateSandboxResponse>, Status> {
         let req = request.into_inner();
-        reject_unimplemented_mvp2_fields(req.network.as_ref(), req.workspace.as_ref())?;
-
         let assets_dir = (!req.assets_dir.is_empty()).then(|| PathBuf::from(req.assets_dir));
         let (sandbox, boot_us) = self
             .manager
@@ -97,6 +103,8 @@ impl SandboxService for SandboxServiceImpl {
                 labels: req.labels,
                 assets_dir,
                 boot_timeout_ms: req.boot_timeout_ms,
+                network: req.network,
+                workspace: req.workspace,
             })
             .await
             .map_err(map_sandbox_error)?;
@@ -389,16 +397,17 @@ impl SandboxService for SandboxServiceImpl {
         if req.checkpoint_id.is_empty() {
             return Err(Status::invalid_argument("checkpoint_id must not be empty"));
         }
-        reject_unimplemented_mvp2_fields(req.network.as_ref(), req.workspace.as_ref())?;
 
         let (sandbox, fork_us) = self
             .manager
-            .fork_sandbox(
-                &req.checkpoint_id,
-                req.name,
-                req.labels,
-                req.prewarm_hot_pages,
-            )
+            .fork_sandbox(ForkSandboxParams {
+                checkpoint_id: req.checkpoint_id,
+                name: req.name,
+                labels: req.labels,
+                prewarm_hot_pages: req.prewarm_hot_pages,
+                network: req.network,
+                workspace: req.workspace,
+            })
             .await
             .map_err(map_sandbox_error)?;
         Ok(Response::new(ForkSandboxResponse {
@@ -427,23 +436,122 @@ impl SandboxService for SandboxServiceImpl {
             rollback_us: outcome.rollback_us,
         }))
     }
-}
 
-fn reject_unimplemented_mvp2_fields(
-    network: Option<&pumice_proto::v1::NetworkConfig>,
-    workspace: Option<&pumice_proto::v1::WorkspaceConfig>,
-) -> Result<(), Status> {
-    if network.is_some_and(|n| n.enabled) {
-        return Err(Status::unimplemented(
-            "user-space networking is reserved for MVP 2 (MVP 1 sandboxes are offline)",
-        ));
+    async fn snapshot_workspace(
+        &self,
+        request: Request<SnapshotWorkspaceRequest>,
+    ) -> Result<Response<SnapshotWorkspaceResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .snapshot_workspace(request.into_inner())
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
-    if workspace.is_some_and(|w| !w.host_repo_path.is_empty()) {
-        return Err(Status::unimplemented(
-            "repo-anchored CoW workspaces are reserved for MVP 3",
-        ));
+
+    async fn list_workspace_branches(
+        &self,
+        _request: Request<ListWorkspaceBranchesRequest>,
+    ) -> Result<Response<ListWorkspaceBranchesResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .list_branches()
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
     }
-    Ok(())
+
+    async fn fork_workspace_branch(
+        &self,
+        request: Request<ForkWorkspaceBranchRequest>,
+    ) -> Result<Response<ForkWorkspaceBranchResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .fork_branch(request.into_inner())
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn delete_workspace_branch(
+        &self,
+        request: Request<DeleteWorkspaceBranchRequest>,
+    ) -> Result<Response<DeleteWorkspaceBranchResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .delete_branch(request.into_inner())
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn diff_workspace(
+        &self,
+        request: Request<DiffWorkspaceRequest>,
+    ) -> Result<Response<DiffWorkspaceResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .diff_workspace(request.into_inner())
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn sync_workspace_to_sandbox(
+        &self,
+        request: Request<SyncWorkspaceToSandboxRequest>,
+    ) -> Result<Response<SyncWorkspaceToSandboxResponse>, Status> {
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        let resp = self
+            .manager
+            .sync_workspace_to_sandbox(&req.sandbox_id, &req.branch, &req.guest_path, req.full_sync, None)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn sync_workspace_from_sandbox(
+        &self,
+        request: Request<SyncWorkspaceFromSandboxRequest>,
+    ) -> Result<Response<SyncWorkspaceFromSandboxResponse>, Status> {
+        let req = request.into_inner();
+        if req.sandbox_id.is_empty() {
+            return Err(Status::invalid_argument("sandbox_id must not be empty"));
+        }
+        let resp = self
+            .manager
+            .sync_workspace_from_sandbox(
+                &req.sandbox_id,
+                &req.branch,
+                &req.guest_path,
+                req.message,
+                req.author,
+            )
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn merge_back_workspace(
+        &self,
+        request: Request<MergeBackWorkspaceRequest>,
+    ) -> Result<Response<MergeBackWorkspaceResponse>, Status> {
+        let resp = self
+            .manager
+            .workspaces()
+            .merge_back(request.into_inner())
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
 }
 
 fn map_sandbox_error(err: SandboxError) -> Status {

@@ -4,7 +4,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use pumice_proto::v1::{
-    CommandExitStatus, CopyFormat as ProtoCopyFormat, SandboxInfo, SandboxState,
+    CommandExitStatus, CopyFormat as ProtoCopyFormat, NetworkConfig, SandboxInfo, SandboxState,
+    WorkspaceConfig,
 };
 use pumice_proto::wire::{ErrorCode, ExecExitStatus};
 use uuid::Uuid;
@@ -113,6 +114,19 @@ pub struct CreateSandboxParams {
     pub labels: HashMap<String, String>,
     pub assets_dir: Option<PathBuf>,
     pub boot_timeout_ms: u64,
+    pub network: Option<NetworkConfig>,
+    pub workspace: Option<WorkspaceConfig>,
+}
+
+/// Parameters for forking a sandbox from an existing checkpoint.
+#[derive(Debug, Clone)]
+pub struct ForkSandboxParams {
+    pub checkpoint_id: String,
+    pub name: String,
+    pub labels: HashMap<String, String>,
+    pub prewarm_hot_pages: bool,
+    pub network: Option<NetworkConfig>,
+    pub workspace: Option<WorkspaceConfig>,
 }
 
 /// Parameters for executing a command inside a sandbox.

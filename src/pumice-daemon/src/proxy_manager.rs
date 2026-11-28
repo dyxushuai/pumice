@@ -1,0 +1,684 @@
+//! Host-side per-sandbox egress proxy and zero-trust secret placeholder coordinator (ADR-0001).
+//!
+//! Real credentials are resolved strictly on the host from environment variables or host files into
+//! zeroizing [`pumice_proxy::SecretValue`] buffers stored only in the host [`SandboxRegistry`].
+//! Guests receive only opaque [`PlaceholderToken`] values and loopback/gateway `HTTP_PROXY` /
+//! `HTTPS_PROXY` variables. On sandbox teardown or failure, the sandbox profile is atomically
+//! revoked from the registry and its per-sandbox proxy listener is shut down.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+use pumice_proto::v1::{NetworkConfig, SandboxNetworkInfo, SecretPlaceholderConfig};
+use pumice_proxy::{
+    ConnectMode, DnsResolver, EgressPolicy, HostPattern, InjectionTargets,
+    PlaceholderMismatchAction, PlaceholderToken, PrivateIpPolicy, ProxyLimits, ProxyServer,
+    SandboxId, SandboxProfile, SandboxRegistry, SecretBinding, SecretSource, SecretVault,
+    SystemResolver, TcpProxyHandle,
+};
+use tracing::{debug, info};
+
+use crate::sandbox_state::SandboxError;
+
+/// Default loopback address with ephemeral port for per-sandbox host egress proxies.
+pub const DEFAULT_PROXY_BIND_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+
+/// Default `NO_PROXY` list injected alongside proxy URLs.
+const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+/// Validated, host-side ready network & secret specification constructed before VM boot/fork.
+///
+/// Holding a `ValidatedNetworkSpec` guarantees:
+/// - All egress allowlist specs and secret host patterns parsed cleanly (no bare `*` or `/0`).
+/// - All declared host secrets were loaded into zeroizing [`pumice_proxy::SecretValue`] buffers.
+/// - No caller-supplied guest `env` collides with declared secret placeholder env keys.
+#[derive(Debug)]
+pub struct ValidatedNetworkSpec {
+    profile: SandboxProfile,
+    allowed_hosts: Vec<String>,
+    deny_connect: bool,
+    secret_names: Vec<String>,
+}
+
+impl ValidatedNetworkSpec {
+    /// Validate a protobuf [`NetworkConfig`] and load any host-side secrets into a zeroizing
+    /// [`SecretVault`].
+    ///
+    /// Returns `Ok(None)` when `cfg.enabled == false` (after verifying no orphaned allowlists or
+    /// secrets were supplied).
+    ///
+    /// # Errors
+    /// Returns [`SandboxError::InvalidArgument`] on malformed rules, invalid secret bindings,
+    /// missing secret sources, or collisions with `caller_env`.
+    pub fn from_proto(
+        cfg: &NetworkConfig,
+        private_ip_policy: PrivateIpPolicy,
+        caller_env: Option<&HashMap<String, String>>,
+    ) -> Result<Option<Self>, SandboxError> {
+        if !cfg.enabled {
+            if !cfg.allowed_hosts.is_empty() || !cfg.secrets.is_empty() || cfg.deny_connect {
+                return Err(SandboxError::InvalidArgument(
+                    "network.enabled must be true when allowed_hosts, secrets, or deny_connect \
+                     are set"
+                        .to_string(),
+                ));
+            }
+            return Ok(None);
+        }
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .private_ip_policy(private_ip_policy)
+            .connect_mode(if cfg.deny_connect {
+                ConnectMode::Denied
+            } else {
+                ConnectMode::Allowed
+            });
+
+        let mut normalized_hosts = Vec::with_capacity(cfg.allowed_hosts.len());
+        for raw_spec in &cfg.allowed_hosts {
+            policy_builder.allow_spec(raw_spec).map_err(|err| {
+                SandboxError::InvalidArgument(format!(
+                    "invalid network.allowed_hosts entry `{raw_spec}`: {err}"
+                ))
+            })?;
+            normalized_hosts.push(raw_spec.trim().to_string());
+        }
+        let policy = policy_builder.build();
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.mismatch_action(PlaceholderMismatchAction::RejectRequest);
+
+        let mut secret_names = Vec::with_capacity(cfg.secrets.len());
+        let mut seen_names = BTreeSet::new();
+
+        for secret_cfg in &cfg.secrets {
+            let binding = build_secret_binding(secret_cfg, caller_env, &mut seen_names)?;
+            secret_names.push(binding.name().to_string());
+            vault_builder.add_binding(binding);
+        }
+
+        let vault = vault_builder.build().map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid secret placeholder vault: {err}"))
+        })?;
+
+        Ok(Some(Self {
+            profile: SandboxProfile::new(policy, vault),
+            allowed_hosts: normalized_hosts,
+            deny_connect: cfg.deny_connect,
+            secret_names,
+        }))
+    }
+
+    /// Return the guest-safe `{ secret_name -> placeholder }` map (never contains real secrets).
+    #[must_use]
+    pub fn secret_placeholders(&self) -> BTreeMap<String, String> {
+        self.profile.guest_env()
+    }
+}
+
+fn build_secret_binding(
+    cfg: &SecretPlaceholderConfig,
+    caller_env: Option<&HashMap<String, String>>,
+    seen_names: &mut BTreeSet<String>,
+) -> Result<SecretBinding, SandboxError> {
+    if cfg.name.is_empty() {
+        return Err(SandboxError::InvalidArgument(
+            "secret placeholder name must not be empty".to_string(),
+        ));
+    }
+    if !seen_names.insert(cfg.name.clone()) {
+        return Err(SandboxError::InvalidArgument(format!(
+            "duplicate secret placeholder name `{}`",
+            cfg.name
+        )));
+    }
+    if caller_env.is_some_and(|env| env.contains_key(&cfg.name)) {
+        return Err(SandboxError::InvalidArgument(format!(
+            "env var `{}` conflicts with declared secret placeholder `{}`; remove it from sandbox \
+             env so real credentials never enter the guest",
+            cfg.name, cfg.name
+        )));
+    }
+    if cfg.allowed_hosts.is_empty() {
+        return Err(SandboxError::InvalidArgument(format!(
+            "secret `{}` must declare at least one allowed_hosts entry",
+            cfg.name
+        )));
+    }
+
+    let mut host_patterns = Vec::with_capacity(cfg.allowed_hosts.len());
+    for raw_host in &cfg.allowed_hosts {
+        let pattern: HostPattern = raw_host.parse().map_err(|err| {
+            SandboxError::InvalidArgument(format!(
+                "invalid allowed_hosts entry `{raw_host}` for secret `{}`: {err}",
+                cfg.name
+            ))
+        })?;
+        host_patterns.push(pattern);
+    }
+
+    let source = match (cfg.host_env_var.is_empty(), cfg.host_file_path.is_empty()) {
+        (false, true) => SecretSource::Env {
+            var: cfg.host_env_var.clone(),
+        },
+        (true, false) => SecretSource::File {
+            path: PathBuf::from(&cfg.host_file_path),
+        },
+        (false, false) => {
+            return Err(SandboxError::InvalidArgument(format!(
+                "secret `{}` must specify only one of host_env_var or host_file_path",
+                cfg.name
+            )));
+        }
+        (true, true) => {
+            return Err(SandboxError::InvalidArgument(format!(
+                "secret `{}` must specify either host_env_var or host_file_path",
+                cfg.name
+            )));
+        }
+    };
+
+    let secret_value = source.load(&cfg.name).map_err(|err| {
+        SandboxError::InvalidArgument(format!("failed to load host secret `{}`: {err}", cfg.name))
+    })?;
+
+    let placeholder = if cfg.placeholder.is_empty() {
+        PlaceholderToken::generate()
+    } else {
+        PlaceholderToken::try_new(&cfg.placeholder).map_err(|err| {
+            SandboxError::InvalidArgument(format!(
+                "invalid placeholder token for secret `{}`: {err}",
+                cfg.name
+            ))
+        })?
+    };
+
+    let mut targets = InjectionTargets::headers_only();
+    if cfg.inject_query {
+        targets = targets.with_query();
+    }
+    if cfg.inject_body {
+        targets = targets.with_body();
+    }
+
+    SecretBinding::try_new(&cfg.name, placeholder, secret_value, host_patterns, targets).map_err(
+        |err| {
+            SandboxError::InvalidArgument(format!("invalid secret binding `{}`: {err}", cfg.name))
+        },
+    )
+}
+
+/// Guest-safe registration details returned when a sandbox's host-side proxy is started.
+#[derive(Debug, Clone)]
+pub struct ProxyRegistration {
+    /// Guest-safe environment variables (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and secret
+    /// placeholder tokens). Never contains real credentials.
+    pub guest_env: HashMap<String, String>,
+    /// Exact environment variable keys injected by this registration so checkpoints strip
+    /// per-sandbox ephemeral proxy URLs and placeholders.
+    pub env_keys: Vec<String>,
+    /// Protobuf summary attached to `SandboxInfo.network`.
+    pub info: SandboxNetworkInfo,
+}
+
+#[derive(Debug)]
+struct ActiveSandboxProxy {
+    proxy_id: SandboxId,
+    handle: TcpProxyHandle,
+    info: SandboxNetworkInfo,
+}
+
+/// Manages per-sandbox `pumice-proxy` listeners and dynamic [`SandboxRegistry`] profiles.
+pub struct ProxyManager {
+    registry: SandboxRegistry,
+    bind_addr: SocketAddr,
+    advertise_host: Option<String>,
+    private_ip_policy: PrivateIpPolicy,
+    limits: ProxyLimits,
+    resolver: Arc<dyn DnsResolver>,
+    active: RwLock<HashMap<String, ActiveSandboxProxy>>,
+}
+
+impl std::fmt::Debug for ProxyManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let active_count = self.active.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("ProxyManager")
+            .field("bind_addr", &self.bind_addr)
+            .field("advertise_host", &self.advertise_host)
+            .field("private_ip_policy", &self.private_ip_policy)
+            .field("active_proxies", &active_count)
+            .finish()
+    }
+}
+
+impl ProxyManager {
+    /// Create a production [`ProxyManager`] enforcing [`PrivateIpPolicy::BlockAll`].
+    #[must_use]
+    pub fn new(bind_addr: SocketAddr, advertise_host: Option<String>) -> Self {
+        Self::with_options(
+            bind_addr,
+            advertise_host,
+            PrivateIpPolicy::BlockAll,
+            ProxyLimits::default(),
+            Arc::new(SystemResolver::default()),
+        )
+    }
+
+    /// Create a [`ProxyManager`] with custom [`PrivateIpPolicy`], limits, and DNS resolver
+    /// (intended for local integration tests with loopback mock upstream servers).
+    #[must_use]
+    pub fn with_options(
+        bind_addr: SocketAddr,
+        advertise_host: Option<String>,
+        private_ip_policy: PrivateIpPolicy,
+        limits: ProxyLimits,
+        resolver: Arc<dyn DnsResolver>,
+    ) -> Self {
+        Self {
+            registry: SandboxRegistry::new(),
+            bind_addr,
+            advertise_host,
+            private_ip_policy,
+            limits,
+            resolver,
+            active: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Borrow the underlying [`SandboxRegistry`].
+    #[must_use]
+    pub const fn registry(&self) -> &SandboxRegistry {
+        &self.registry
+    }
+
+    /// Return the configured [`PrivateIpPolicy`].
+    #[must_use]
+    pub const fn private_ip_policy(&self) -> PrivateIpPolicy {
+        self.private_ip_policy
+    }
+
+    /// Validate a [`NetworkConfig`] against this manager's [`PrivateIpPolicy`].
+    pub fn validate_config(
+        &self,
+        cfg: &NetworkConfig,
+        caller_env: Option<&HashMap<String, String>>,
+    ) -> Result<Option<ValidatedNetworkSpec>, SandboxError> {
+        ValidatedNetworkSpec::from_proto(cfg, self.private_ip_policy, caller_env)
+    }
+
+    /// Register `spec` for `sandbox_id`, spawn its dedicated host-side proxy listener, and return
+    /// guest-safe proxy environment variables and placeholder metadata.
+    pub async fn register(
+        &self,
+        sandbox_id: &str,
+        spec: ValidatedNetworkSpec,
+    ) -> Result<ProxyRegistration, SandboxError> {
+        let proxy_id = SandboxId::try_new(sandbox_id).map_err(|err| {
+            SandboxError::InvalidArgument(format!("invalid sandbox id `{sandbox_id}`: {err}"))
+        })?;
+
+        let secret_placeholders = spec.secret_placeholders();
+        self.registry.upsert(proxy_id.clone(), spec.profile);
+
+        let mut builder =
+            ProxyServer::builder_with_registry(proxy_id.clone(), self.registry.clone());
+        builder
+            .limits(self.limits)
+            .resolver(Arc::clone(&self.resolver));
+
+        let handle = match builder.build().spawn_tcp(self.bind_addr).await {
+            Ok(h) => h,
+            Err(err) => {
+                self.registry.remove(&proxy_id);
+                return Err(SandboxError::Internal(format!(
+                    "failed to bind egress proxy for sandbox `{sandbox_id}` on {}: {err}",
+                    self.bind_addr
+                )));
+            }
+        };
+
+        let local_addr = handle.local_addr();
+        let proxy_url = format_proxy_url(local_addr, self.advertise_host.as_deref());
+
+        let mut guest_env = HashMap::with_capacity(secret_placeholders.len() + 5);
+        let mut env_keys = Vec::with_capacity(secret_placeholders.len() + 5);
+        for (key, val) in [
+            ("HTTP_PROXY", proxy_url.as_str()),
+            ("HTTPS_PROXY", proxy_url.as_str()),
+            ("http_proxy", proxy_url.as_str()),
+            ("https_proxy", proxy_url.as_str()),
+            ("NO_PROXY", DEFAULT_NO_PROXY),
+            ("no_proxy", DEFAULT_NO_PROXY),
+        ] {
+            guest_env.insert(key.to_string(), val.to_string());
+            env_keys.push(key.to_string());
+        }
+        for (name, placeholder) in &secret_placeholders {
+            guest_env.insert(name.clone(), placeholder.clone());
+            env_keys.push(name.clone());
+        }
+
+        let info = SandboxNetworkInfo {
+            enabled: true,
+            proxy_url: proxy_url.clone(),
+            allowed_hosts: spec.allowed_hosts,
+            secret_names: spec.secret_names,
+            secret_placeholders: secret_placeholders.into_iter().collect(),
+            deny_connect: spec.deny_connect,
+        };
+
+        let insert_res = {
+            if let Ok(mut guard) = self.active.write() {
+                Ok(guard.insert(
+                    sandbox_id.to_string(),
+                    ActiveSandboxProxy {
+                        proxy_id: proxy_id.clone(),
+                        handle,
+                        info: info.clone(),
+                    },
+                ))
+            } else {
+                Err(handle)
+            }
+        };
+
+        let previous = match insert_res {
+            Ok(prev) => prev,
+            Err(handle) => {
+                self.registry.remove(&proxy_id);
+                handle.shutdown().await;
+                return Err(SandboxError::Internal(
+                    "proxy registry lock poisoned".to_string(),
+                ));
+            }
+        };
+
+        if let Some(prev) = previous {
+            prev.handle.shutdown().await;
+        }
+
+        info!(
+            sandbox_id,
+            proxy_url = %info.proxy_url,
+            allow_rules = info.allowed_hosts.len(),
+            secrets = info.secret_names.len(),
+            "registered per-sandbox host egress proxy"
+        );
+
+        Ok(ProxyRegistration {
+            guest_env,
+            env_keys,
+            info,
+        })
+    }
+
+    /// Synchronously revoke `sandbox_id`'s profile from [`SandboxRegistry`] so all subsequent
+    /// requests fail closed with `403` even before async listener teardown completes.
+    pub fn revoke_profile_sync(&self, sandbox_id: &str) {
+        if let Ok(proxy_id) = SandboxId::try_new(sandbox_id) {
+            self.registry.remove(&proxy_id);
+        }
+    }
+
+    /// Atomically revoke `sandbox_id`'s proxy profile and shut down its listener.
+    ///
+    /// Safe to call even if the sandbox had networking disabled.
+    pub async fn unregister(&self, sandbox_id: &str) {
+        let removed = self
+            .active
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(sandbox_id));
+        if let Some(active) = removed {
+            // Revoke from registry first so any concurrent request fails closed immediately.
+            self.registry.remove(&active.proxy_id);
+            active.handle.shutdown().await;
+            debug!(sandbox_id, "revoked per-sandbox host egress proxy");
+        } else if let Ok(proxy_id) = SandboxId::try_new(sandbox_id) {
+            self.registry.remove(&proxy_id);
+        }
+    }
+
+    /// Revoke all profiles and shut down every active per-sandbox proxy listener.
+    pub async fn shutdown_all(&self) {
+        let drained: Vec<ActiveSandboxProxy> = self
+            .active
+            .write()
+            .ok()
+            .map(|mut guard| guard.drain().map(|(_, v)| v).collect())
+            .unwrap_or_default();
+
+        for active in drained {
+            self.registry.remove(&active.proxy_id);
+            active.handle.shutdown().await;
+        }
+    }
+
+    /// Return the current [`SandboxNetworkInfo`] for `sandbox_id`, if networking is active.
+    #[must_use]
+    pub fn get_info(&self, sandbox_id: &str) -> Option<SandboxNetworkInfo> {
+        self.active
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(sandbox_id).map(|p| p.info.clone()))
+    }
+
+    /// Return the number of currently active per-sandbox proxy listeners.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.read().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Check whether `sandbox_id` currently has an active profile in [`SandboxRegistry`].
+    #[must_use]
+    pub fn is_registered(&self, sandbox_id: &str) -> bool {
+        SandboxId::try_new(sandbox_id)
+            .ok()
+            .is_some_and(|id| self.registry.get(&id).is_some())
+    }
+}
+
+fn format_proxy_url(local_addr: SocketAddr, advertise_host: Option<&str>) -> String {
+    match advertise_host {
+        Some(host) if !host.trim().is_empty() => {
+            let trimmed = host.trim();
+            let port = local_addr.port();
+            if trimmed.contains(':') && !trimmed.starts_with('[') {
+                format!("http://[{trimmed}]:{port}")
+            } else {
+                format!("http://{trimmed}:{port}")
+            }
+        }
+        _ => format!("http://{local_addr}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Write;
+
+    use tempfile::NamedTempFile;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+
+    async fn read_http_response(stream: &mut TcpStream) -> String {
+        let mut buf = Vec::new();
+        let _ = stream.read_to_end(&mut buf).await;
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn rejects_orphaned_network_fields_when_disabled() {
+        let mgr = ProxyManager::new(DEFAULT_PROXY_BIND_ADDR, None);
+        let cfg = NetworkConfig {
+            enabled: false,
+            allowed_hosts: vec!["api.openai.com".to_string()],
+            ..Default::default()
+        };
+        let err = mgr.validate_config(&cfg, None).unwrap_err();
+        assert!(matches!(err, SandboxError::InvalidArgument(_)));
+    }
+
+    #[test]
+    fn rejects_wildcard_and_caller_env_secret_collision() {
+        let mgr = ProxyManager::new(DEFAULT_PROXY_BIND_ADDR, None);
+        let bad_host = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["*".to_string()],
+            ..Default::default()
+        };
+        assert!(matches!(
+            mgr.validate_config(&bad_host, None).unwrap_err(),
+            SandboxError::InvalidArgument(_)
+        ));
+
+        let mut secret_file = NamedTempFile::new().unwrap();
+        writeln!(secret_file, "sk-super-secret-value-12345").unwrap();
+        let mut caller_env = HashMap::new();
+        caller_env.insert("API_KEY".to_string(), "should-not-collide".to_string());
+
+        let cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["api.example.com".to_string()],
+            secrets: vec![SecretPlaceholderConfig {
+                name: "API_KEY".to_string(),
+                allowed_hosts: vec!["api.example.com".to_string()],
+                host_file_path: secret_file.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = mgr.validate_config(&cfg, Some(&caller_env)).unwrap_err();
+        assert!(matches!(err, SandboxError::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn registers_injects_secret_on_allowed_host_denies_unlisted_and_revokes() {
+        let real_secret = "sk-live-host-only-credential-99999";
+        let mut secret_file = NamedTempFile::new().unwrap();
+        writeln!(secret_file, "{real_secret}").unwrap();
+
+        // Start a local mock upstream HTTP server on 127.0.0.1.
+        let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut sock, _) = upstream.accept().await.unwrap();
+            let mut req_buf = vec![0u8; 4096];
+            let n = sock.read(&mut req_buf).await.unwrap();
+            let req_text = String::from_utf8_lossy(&req_buf[..n]).into_owned();
+            // Echo back the Authorization header to verify response scrubbing too!
+            let body = format!("seen_request={req_text}");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req_text
+        });
+
+        let mgr = ProxyManager::with_options(
+            DEFAULT_PROXY_BIND_ADDR,
+            None,
+            PrivateIpPolicy::AllowLoopbackOnly,
+            ProxyLimits::default(),
+            Arc::new(SystemResolver::default()),
+        );
+
+        let cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec![format!("127.0.0.1:{}", upstream_addr.port())],
+            secrets: vec![SecretPlaceholderConfig {
+                name: "OPENAI_API_KEY".to_string(),
+                allowed_hosts: vec!["127.0.0.1".to_string()],
+                host_file_path: secret_file.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            deny_connect: false,
+        };
+
+        let spec = mgr.validate_config(&cfg, None).unwrap().unwrap();
+        let reg = mgr.register("sb-proxy-test", spec).await.unwrap();
+
+        // Guest env MUST contain proxy URLs and opaque placeholder, NEVER real secret!
+        let placeholder = reg.guest_env.get("OPENAI_API_KEY").unwrap().clone();
+        assert!(placeholder.starts_with("pumice_secret_"));
+        assert_ne!(placeholder, real_secret);
+        for val in reg.guest_env.values() {
+            assert!(
+                !val.contains(real_secret),
+                "real secret leaked into guest_env"
+            );
+        }
+        assert!(reg.info.proxy_url.starts_with("http://127.0.0.1:"));
+
+        let proxy_addr: SocketAddr = reg
+            .info
+            .proxy_url
+            .strip_prefix("http://")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 1. Default-deny: non-allowlisted host is rejected with 403.
+        let mut denied_stream = TcpStream::connect(proxy_addr).await.unwrap();
+        denied_stream
+            .write_all(
+                format!(
+                    "GET http://evil.example.com/steal HTTP/1.1\r\nHost: \
+                     evil.example.com\r\nAuthorization: Bearer {placeholder}\r\nConnection: \
+                     close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let denied_resp = read_http_response(&mut denied_stream).await;
+        assert!(
+            denied_resp.starts_with("HTTP/1.1 403"),
+            "got: {denied_resp}"
+        );
+        assert!(!denied_resp.contains(real_secret));
+
+        // 2. Allowlisted upstream receives injected real secret; echoed response is scrubbed back
+        //    to the opaque placeholder before returning to guest.
+        let mut ok_stream = TcpStream::connect(proxy_addr).await.unwrap();
+        ok_stream
+            .write_all(
+                format!(
+                    "GET http://{upstream_addr}/v1/chat HTTP/1.1\r\nHost: \
+                     {upstream_addr}\r\nAuthorization: Bearer {placeholder}\r\nConnection: \
+                     close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let ok_resp = read_http_response(&mut ok_stream).await;
+        assert!(ok_resp.starts_with("HTTP/1.1 200"), "got: {ok_resp}");
+        assert!(
+            !ok_resp.contains(real_secret),
+            "echoed secret was not scrubbed: {ok_resp}"
+        );
+        assert!(
+            ok_resp.contains(&placeholder),
+            "scrubbed response should contain placeholder"
+        );
+
+        let upstream_seen = upstream_task.await.unwrap();
+        assert!(
+            upstream_seen.contains(real_secret),
+            "upstream did not receive injected real secret: {upstream_seen}"
+        );
+
+        // 3. Unregister revokes profile and closes listener.
+        mgr.unregister("sb-proxy-test").await;
+        assert!(!mgr.is_registered("sb-proxy-test"));
+        assert_eq!(mgr.active_count(), 0);
+        let _ = TcpStream::connect(proxy_addr).await.unwrap_err();
+    }
+}

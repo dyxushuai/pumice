@@ -14,13 +14,19 @@ use pumice_proto::v1::{
     CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus, CopyFormat,
     CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
     CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse,
-    CreateSandboxRequest, CreateSandboxResponse, ForkSandboxRequest, ForkSandboxResponse,
+    CreateSandboxRequest, CreateSandboxResponse, DeleteWorkspaceBranchRequest,
+    DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
+    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
     GetCapabilitiesRequest, GetCapabilitiesResponse, GetSandboxRequest, GetSandboxResponse,
     ListCheckpointsRequest, ListCheckpointsResponse, ListSandboxesRequest, ListSandboxesResponse,
-    RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse,
-    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
-    SandboxInfo, SandboxState, copy_from_sandbox_response, copy_to_sandbox_request,
-    run_command_event,
+    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
+    MergeBackWorkspaceResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
+    RemoveSandboxRequest, RemoveSandboxResponse, RollbackSandboxRequest, RollbackSandboxResponse,
+    RunCommandEvent, RunCommandRequest, SandboxInfo, SandboxNetworkInfo, SandboxState,
+    SandboxWorkspaceInfo, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
+    SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, copy_from_sandbox_response,
+    copy_to_sandbox_request, run_command_event,
 };
 use tempfile::TempDir;
 use tokio::net::UnixListener;
@@ -187,9 +193,9 @@ impl SandboxService for MockSandboxService {
                 pure_ram_overlay: true,
                 file_copy: true,
                 mcp_server: true,
-                user_space_network: false,
+                user_space_network: true,
                 interactive_pty: false,
-                workspace_cow: false,
+                workspace_cow: true,
             }),
         }))
     }
@@ -226,6 +232,52 @@ impl SandboxService for MockSandboxService {
             serial_log_tail: String::new(),
             rollback_count: 0,
             last_rollback_us: 0,
+            network: req.network.and_then(|n| {
+                n.enabled.then(|| SandboxNetworkInfo {
+                    enabled: true,
+                    proxy_url: format!("http://127.0.0.1:{}", 30000 + db.next_sandbox_id),
+                    allowed_hosts: n.allowed_hosts,
+                    secret_names: n.secrets.iter().map(|s| s.name.clone()).collect(),
+                    secret_placeholders: n
+                        .secrets
+                        .iter()
+                        .map(|s| {
+                            let tok = if s.placeholder.is_empty() {
+                                format!("pumice_secret_mock_{}", s.name)
+                            } else {
+                                s.placeholder.clone()
+                            };
+                            (s.name.clone(), tok)
+                        })
+                        .collect(),
+                    deny_connect: n.deny_connect,
+                })
+            }),
+            workspace: req.workspace.and_then(|w| {
+                (!w.branch.is_empty() || !w.host_repo_path.is_empty()).then(|| {
+                    SandboxWorkspaceInfo {
+                        branch: if w.branch.is_empty() {
+                            format!("ws-{id}")
+                        } else {
+                            w.branch
+                        },
+                        mount_path: if w.mount_path.is_empty() {
+                            "/workspace".to_string()
+                        } else {
+                            w.mount_path
+                        },
+                        base_commit:
+                            "0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string(),
+                        head_commit:
+                            "0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string(),
+                        tree_id: "0000000000000000000000000000000000000000000000000000000000000000"
+                            .to_string(),
+                        host_repo_path: w.host_repo_path,
+                    }
+                })
+            }),
         };
         db.sandboxes.insert(
             id,
@@ -810,6 +862,52 @@ impl SandboxService for MockSandboxService {
             serial_log_tail: String::new(),
             rollback_count: 0,
             last_rollback_us: 0,
+            network: req.network.and_then(|n| {
+                n.enabled.then(|| SandboxNetworkInfo {
+                    enabled: true,
+                    proxy_url: format!("http://127.0.0.1:{}", 30000 + db.next_sandbox_id),
+                    allowed_hosts: n.allowed_hosts,
+                    secret_names: n.secrets.iter().map(|s| s.name.clone()).collect(),
+                    secret_placeholders: n
+                        .secrets
+                        .iter()
+                        .map(|s| {
+                            let tok = if s.placeholder.is_empty() {
+                                format!("pumice_secret_mock_{}", s.name)
+                            } else {
+                                s.placeholder.clone()
+                            };
+                            (s.name.clone(), tok)
+                        })
+                        .collect(),
+                    deny_connect: n.deny_connect,
+                })
+            }),
+            workspace: req.workspace.and_then(|w| {
+                (!w.branch.is_empty() || !w.host_repo_path.is_empty()).then(|| {
+                    SandboxWorkspaceInfo {
+                        branch: if w.branch.is_empty() {
+                            format!("ws-{id}")
+                        } else {
+                            w.branch
+                        },
+                        mount_path: if w.mount_path.is_empty() {
+                            "/workspace".to_string()
+                        } else {
+                            w.mount_path
+                        },
+                        base_commit:
+                            "0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string(),
+                        head_commit:
+                            "0000000000000000000000000000000000000000000000000000000000000000"
+                                .to_string(),
+                        tree_id: "0000000000000000000000000000000000000000000000000000000000000000"
+                            .to_string(),
+                        host_repo_path: w.host_repo_path,
+                    }
+                })
+            }),
         };
         db.sandboxes.insert(
             id,
@@ -862,5 +960,77 @@ impl SandboxService for MockSandboxService {
             dirty_pages_discarded: 128,
             rollback_us: 350,
         }))
+    }
+
+    async fn snapshot_workspace(
+        &self,
+        _request: Request<SnapshotWorkspaceRequest>,
+    ) -> Result<Response<SnapshotWorkspaceResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn list_workspace_branches(
+        &self,
+        _request: Request<ListWorkspaceBranchesRequest>,
+    ) -> Result<Response<ListWorkspaceBranchesResponse>, Status> {
+        Ok(Response::new(ListWorkspaceBranchesResponse {
+            branches: Vec::new(),
+        }))
+    }
+
+    async fn fork_workspace_branch(
+        &self,
+        _request: Request<ForkWorkspaceBranchRequest>,
+    ) -> Result<Response<ForkWorkspaceBranchResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn delete_workspace_branch(
+        &self,
+        _request: Request<DeleteWorkspaceBranchRequest>,
+    ) -> Result<Response<DeleteWorkspaceBranchResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn diff_workspace(
+        &self,
+        _request: Request<DiffWorkspaceRequest>,
+    ) -> Result<Response<DiffWorkspaceResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn sync_workspace_to_sandbox(
+        &self,
+        _request: Request<SyncWorkspaceToSandboxRequest>,
+    ) -> Result<Response<SyncWorkspaceToSandboxResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn sync_workspace_from_sandbox(
+        &self,
+        _request: Request<SyncWorkspaceFromSandboxRequest>,
+    ) -> Result<Response<SyncWorkspaceFromSandboxResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
+    }
+
+    async fn merge_back_workspace(
+        &self,
+        _request: Request<MergeBackWorkspaceRequest>,
+    ) -> Result<Response<MergeBackWorkspaceResponse>, Status> {
+        Err(Status::unimplemented(
+            "mock server does not emulate CAS store",
+        ))
     }
 }

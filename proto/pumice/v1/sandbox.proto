@@ -44,6 +44,30 @@ service SandboxService {
 
   // Roll back a forked sandbox in place to its parent warm baseline checkpoint.
   rpc RollbackSandbox(RollbackSandboxRequest) returns (RollbackSandboxResponse);
+
+  // Snapshot a host directory or Git worktree into the host-side CAS workspace store.
+  rpc SnapshotWorkspace(SnapshotWorkspaceRequest) returns (SnapshotWorkspaceResponse);
+
+  // List branches stored in the host-side CAS workspace store.
+  rpc ListWorkspaceBranches(ListWorkspaceBranchesRequest) returns (ListWorkspaceBranchesResponse);
+
+  // Zero-copy fork an existing CAS workspace branch.
+  rpc ForkWorkspaceBranch(ForkWorkspaceBranchRequest) returns (ForkWorkspaceBranchResponse);
+
+  // Delete a CAS workspace branch reference.
+  rpc DeleteWorkspaceBranch(DeleteWorkspaceBranchRequest) returns (DeleteWorkspaceBranchResponse);
+
+  // Compute structured diff and optional unified patch between two workspace refs.
+  rpc DiffWorkspace(DiffWorkspaceRequest) returns (DiffWorkspaceResponse);
+
+  // Incrementally sync a CAS workspace branch/commit into a READY sandbox.
+  rpc SyncWorkspaceToSandbox(SyncWorkspaceToSandboxRequest) returns (SyncWorkspaceToSandboxResponse);
+
+  // Pull a workspace directory from a READY sandbox and commit it to a CAS branch.
+  rpc SyncWorkspaceFromSandbox(SyncWorkspaceFromSandboxRequest) returns (SyncWorkspaceFromSandboxResponse);
+
+  // Drift-checked merge-back from a CAS workspace branch to a host directory or Git repo.
+  rpc MergeBackWorkspace(MergeBackWorkspaceRequest) returns (MergeBackWorkspaceResponse);
 }
 
 enum SandboxState {
@@ -74,19 +98,60 @@ enum CommandExitStatus {
   COMMAND_EXIT_STATUS_SPAWN_ERROR = 5;
 }
 
-// Forward-compatibility placeholder for MVP 2 user-space networking.
+// Host-side zero-trust secret placeholder declaration (ADR-0001).
+// Real credentials are loaded strictly on the host from `host_env_var` or `host_file_path`
+// and NEVER enter guest RAM, guest env, snapshots, or gRPC wire payloads.
+message SecretPlaceholderConfig {
+  string name = 1;
+  repeated string allowed_hosts = 2;
+  string host_env_var = 3;
+  string host_file_path = 4;
+  string placeholder = 5;
+  bool inject_query = 6;
+  bool inject_body = 7;
+  reserved 10 to 19;
+}
+
+// Host-side default-deny egress proxy and secret placeholder configuration (ADR-0001).
 message NetworkConfig {
   bool enabled = 1;
   repeated string allowed_hosts = 2;
+  repeated SecretPlaceholderConfig secrets = 3;
+  bool deny_connect = 4;
   reserved 10 to 29;
 }
 
-// Forward-compatibility placeholder for MVP 3 repo-anchored CoW workspaces.
+// Host-side CAS workspace attachment configuration (ADR-0003).
 message WorkspaceConfig {
   string host_repo_path = 1;
   string mount_path = 2;
   bool read_only_anchor = 3;
+  string branch = 4;
+  bool git_repo = 5;
   reserved 10 to 29;
+}
+
+// Effective per-sandbox proxy endpoint and guest-safe placeholder metadata.
+// Contains ONLY opaque placeholder tokens, never real host credentials.
+message SandboxNetworkInfo {
+  bool enabled = 1;
+  string proxy_url = 2;
+  repeated string allowed_hosts = 3;
+  repeated string secret_names = 4;
+  map<string, string> secret_placeholders = 5;
+  bool deny_connect = 6;
+  reserved 10 to 19;
+}
+
+// Effective per-sandbox host-side CAS workspace sync metadata.
+message SandboxWorkspaceInfo {
+  string branch = 1;
+  string mount_path = 2;
+  string base_commit = 3;
+  string head_commit = 4;
+  string tree_id = 5;
+  string host_repo_path = 6;
+  reserved 10 to 19;
 }
 
 // Forward-compatibility placeholder for MVP 2 interactive PTY sessions.
@@ -113,6 +178,8 @@ message SandboxInfo {
   string serial_log_tail = 12;
   uint64 rollback_count = 13;
   uint64 last_rollback_us = 14;
+  SandboxNetworkInfo network = 15;
+  SandboxWorkspaceInfo workspace = 16;
   reserved 20 to 39;
 }
 
@@ -351,4 +418,209 @@ message RollbackSandboxResponse {
   uint64 dirty_pages_discarded = 3;
   uint64 rollback_us = 4;
   reserved 10 to 19;
+}
+
+// --- Path B-2 / B-3: Host-side CAS Workspace RPC Messages (ADR-0003) ---
+
+enum WorkspaceDiffKind {
+  WORKSPACE_DIFF_KIND_UNSPECIFIED = 0;
+  WORKSPACE_DIFF_KIND_ADDED = 1;
+  WORKSPACE_DIFF_KIND_DELETED = 2;
+  WORKSPACE_DIFF_KIND_MODIFIED = 3;
+}
+
+enum WorkspaceDriftPolicy {
+  WORKSPACE_DRIFT_POLICY_UNSPECIFIED = 0;
+  WORKSPACE_DRIFT_POLICY_FAIL_ON_CONFLICT = 1;
+  WORKSPACE_DRIFT_POLICY_FAIL_ON_ANY_DRIFT = 2;
+  WORKSPACE_DRIFT_POLICY_FORCE_OVERWRITE = 3;
+}
+
+enum WorkspaceGitMergeMode {
+  WORKSPACE_GIT_MERGE_MODE_UNSPECIFIED = 0;
+  WORKSPACE_GIT_MERGE_MODE_NONE = 1;
+  WORKSPACE_GIT_MERGE_MODE_WORKING_TREE = 2;
+  WORKSPACE_GIT_MERGE_MODE_NEW_BRANCH = 3;
+}
+
+message WorkspaceCommitInfo {
+  string commit_id = 1;
+  string tree_id = 2;
+  repeated string parents = 3;
+  string message = 4;
+  string author = 5;
+  uint64 created_at_unix_ms = 6;
+  map<string, string> metadata = 7;
+  reserved 10 to 19;
+}
+
+message WorkspaceBranchInfo {
+  string name = 1;
+  string head_commit_id = 2;
+  string tree_id = 3;
+  string message = 4;
+  uint64 created_at_unix_ms = 5;
+  map<string, string> metadata = 6;
+  reserved 10 to 19;
+}
+
+message WorkspaceDiffEntry {
+  string path = 1;
+  WorkspaceDiffKind kind = 2;
+  string old_kind = 3;
+  string new_kind = 4;
+  uint64 old_size = 5;
+  uint64 new_size = 6;
+  reserved 10 to 19;
+}
+
+message WorkspaceDiffStats {
+  uint64 added = 1;
+  uint64 deleted = 2;
+  uint64 modified = 3;
+  uint64 bytes_added = 4;
+  uint64 bytes_deleted = 5;
+  reserved 10 to 19;
+}
+
+message WorkspaceDriftEntry {
+  string path = 1;
+  string reason = 2;
+}
+
+message SnapshotWorkspaceRequest {
+  string host_path = 1;
+  string branch = 2;
+  string message = 3;
+  string author = 4;
+  bool git_repo = 5;
+  reserved 10 to 19;
+}
+
+message SnapshotWorkspaceResponse {
+  string branch = 1;
+  WorkspaceCommitInfo commit = 2;
+  uint64 file_count = 3;
+  uint64 total_bytes = 4;
+  uint64 new_blobs = 5;
+  uint64 reused_blobs = 6;
+  string git_head_oid = 7;
+  string git_branch = 8;
+  bool git_is_clean = 9;
+  reserved 10 to 19;
+}
+
+message ListWorkspaceBranchesRequest {
+  reserved 1 to 9;
+}
+
+message ListWorkspaceBranchesResponse {
+  repeated WorkspaceBranchInfo branches = 1;
+}
+
+message ForkWorkspaceBranchRequest {
+  string source_branch = 1;
+  string new_branch = 2;
+  reserved 10 to 19;
+}
+
+message ForkWorkspaceBranchResponse {
+  WorkspaceBranchInfo branch = 1;
+}
+
+message DeleteWorkspaceBranchRequest {
+  string branch = 1;
+}
+
+message DeleteWorkspaceBranchResponse {
+  string branch = 1;
+}
+
+message DiffWorkspaceRequest {
+  string base_ref = 1;
+  string target_ref = 2;
+  bool include_patch = 3;
+  uint32 context_lines = 4;
+  reserved 10 to 19;
+}
+
+message DiffWorkspaceResponse {
+  string base_tree = 1;
+  string target_tree = 2;
+  repeated WorkspaceDiffEntry entries = 3;
+  WorkspaceDiffStats stats = 4;
+  string unified_patch = 5;
+  reserved 10 to 19;
+}
+
+message SyncWorkspaceToSandboxRequest {
+  string sandbox_id = 1;
+  string branch = 2;
+  string guest_path = 3;
+  bool full_sync = 4;
+  reserved 10 to 19;
+}
+
+message SyncWorkspaceToSandboxResponse {
+  string branch = 1;
+  string commit_id = 2;
+  string tree_id = 3;
+  string guest_path = 4;
+  bool incremental = 5;
+  uint64 written_entries = 6;
+  uint64 deleted_entries = 7;
+  uint64 unchanged_entries = 8;
+  uint64 bytes_transferred = 9;
+  reserved 10 to 19;
+}
+
+message SyncWorkspaceFromSandboxRequest {
+  string sandbox_id = 1;
+  string branch = 2;
+  string guest_path = 3;
+  string message = 4;
+  string author = 5;
+  reserved 10 to 19;
+}
+
+message SyncWorkspaceFromSandboxResponse {
+  string branch = 1;
+  WorkspaceCommitInfo commit = 2;
+  string parent_commit_id = 3;
+  uint64 file_count = 4;
+  uint64 total_bytes = 5;
+  uint64 new_blobs = 6;
+  uint64 reused_blobs = 7;
+  WorkspaceDiffStats diff_from_parent = 8;
+  reserved 10 to 19;
+}
+
+message MergeBackWorkspaceRequest {
+  string base_ref = 1;
+  string target_ref = 2;
+  string host_dir = 3;
+  bool dry_run = 4;
+  WorkspaceDriftPolicy drift_policy = 5;
+  WorkspaceGitMergeMode git_mode = 6;
+  string git_branch = 7;
+  string git_base_rev = 8;
+  bool git_allow_dirty = 9;
+  string commit_message = 20;
+  string author_name = 21;
+  string author_email = 22;
+  reserved 10 to 19;
+}
+
+message MergeBackWorkspaceResponse {
+  bool applied = 1;
+  bool dry_run = 2;
+  string base_tree = 3;
+  string target_tree = 4;
+  WorkspaceDiffStats stats = 5;
+  string unified_patch = 6;
+  repeated WorkspaceDriftEntry conflicting_drift = 7;
+  repeated WorkspaceDriftEntry non_conflicting_drift = 8;
+  string git_branch = 9;
+  string git_commit_oid = 10;
+  reserved 11 to 19;
 }

@@ -13,7 +13,9 @@ use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
 use crate::console_client::ConsoleClient;
 use crate::doctor::{VerifiedAssets, check_kvm_available, check_kvm_device_fast, verify_assets};
 use crate::sandbox::{AGENT_PING_TIMEOUT, DEFAULT_BOOT_TIMEOUT_MS, SandboxManager};
-use crate::sandbox_state::{CreateSandboxParams, SandboxError, SandboxPhase, short_uuid};
+use crate::sandbox_state::{
+    CreateSandboxParams, ForkSandboxParams, SandboxError, SandboxPhase, short_uuid,
+};
 use crate::vmm_proc::{ColdBootConfig, DEFAULT_SPIN_WINDOW_US};
 
 impl SandboxManager {
@@ -165,6 +167,17 @@ impl SandboxManager {
         self: &Arc<Self>,
         params: CreateSandboxParams,
     ) -> Result<(SandboxInfo, u64), SandboxError> {
+        // Validate Path B network/secret-placeholder and workspace configs before host KVM checks
+        // so malformed allowlists, missing secrets, or bad paths fail fast with InvalidArgument.
+        let network_spec = match params.network.as_ref() {
+            Some(cfg) => self.proxies.validate_config(cfg, Some(&params.env))?,
+            None => None,
+        };
+        let workspace_spec = match params.workspace.as_ref() {
+            Some(cfg) => self.workspaces.validate_workspace_config(cfg)?,
+            None => None,
+        };
+
         self.require_vmm_prereqs()?;
         let vcpu_count = if params.vcpu_count == 0 {
             self.config.default_vcpu_count
@@ -195,7 +208,14 @@ impl SandboxManager {
                 .ensure_default_baseline(vcpu_count, mem_size_mib)
                 .await?;
             return self
-                .fork_sandbox(&baseline.id, params.name, params.labels, false)
+                .fork_sandbox(ForkSandboxParams {
+                    checkpoint_id: baseline.id,
+                    name: params.name,
+                    labels: params.labels,
+                    prewarm_hot_pages: false,
+                    network: params.network,
+                    workspace: params.workspace,
+                })
                 .await;
         }
 
@@ -216,7 +236,12 @@ impl SandboxManager {
 
         let mut default_env = verified.default_env.clone();
         default_env.extend(params.env);
-        self.insert_starting_entry(
+        let proxy_reg = match network_spec {
+            Some(spec) => Some(self.proxies.register(&sandbox_id, spec).await?),
+            None => None,
+        };
+
+        if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
             params.name,
             String::new(),
@@ -226,7 +251,16 @@ impl SandboxManager {
             default_env,
             params.labels,
             &verified,
-        )?;
+        ) {
+            self.proxies.unregister(&sandbox_id).await;
+            return Err(err);
+        }
+        if let Some(reg) = proxy_reg
+            && let Err(err) = self.attach_proxy_registration(&sandbox_id, reg)
+        {
+            self.proxies.unregister(&sandbox_id).await;
+            return Err(err);
+        }
 
         let boot_res = async {
             let vmm = Arc::new(
@@ -268,11 +302,42 @@ impl SandboxManager {
 
         match boot_res {
             Ok(console) => {
-                let info = self.mark_ready(&sandbox_id, console)?;
+                let mut info = self.mark_ready(&sandbox_id, console)?;
+                if let Some(ws_spec) = workspace_spec {
+                    let ws_res: Result<SandboxInfo, SandboxError> = async {
+                        let (branch, _commit, host_repo) = self
+                            .workspaces
+                            .materialize_workspace_spec(&sandbox_id, &ws_spec)
+                            .await?;
+                        let host_ref = (!host_repo.is_empty()).then_some(host_repo.as_str());
+                        let _ = self
+                            .sync_workspace_to_sandbox(
+                                &sandbox_id,
+                                &branch,
+                                &ws_spec.mount_path,
+                                true,
+                                host_ref,
+                            )
+                            .await?;
+                        self.get_sandbox(&sandbox_id)
+                    }
+                    .await;
+                    match ws_res {
+                        Ok(updated) => info = updated,
+                        Err(err) => {
+                            self.proxies.unregister(&sandbox_id).await;
+                            self.workspaces.remove_sandbox(&sandbox_id);
+                            self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                            return Err(err);
+                        }
+                    }
+                }
                 let boot_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 Ok((info, boot_us))
             }
             Err(err) => {
+                self.proxies.unregister(&sandbox_id).await;
+                self.workspaces.remove_sandbox(&sandbox_id);
                 self.mark_failed_with_reason(&sandbox_id, err.to_string());
                 Err(err)
             }
@@ -283,14 +348,20 @@ impl SandboxManager {
     /// [`crate::spare_pool::SpareVmmPool`].
     pub async fn fork_sandbox(
         self: &Arc<Self>,
-        checkpoint_id: &str,
-        name: String,
-        labels: HashMap<String, String>,
-        _prewarm_hot_pages: bool,
+        params: ForkSandboxParams,
     ) -> Result<(SandboxInfo, u64), SandboxError> {
+        let network_spec = match params.network.as_ref() {
+            Some(cfg) => self.proxies.validate_config(cfg, None)?,
+            None => None,
+        };
+        let workspace_spec = match params.workspace.as_ref() {
+            Some(cfg) => self.workspaces.validate_workspace_config(cfg)?,
+            None => None,
+        };
+
         self.require_vmm_prereqs()?;
         let started = Instant::now();
-        let cp = self.checkpoints.acquire_ref(checkpoint_id)?;
+        let cp = self.checkpoints.acquire_ref(&params.checkpoint_id)?;
         let sandbox_id = format!("sb-{}", short_uuid());
         // Match the `VirtioConsole` epoch persisted in the checkpoint so guest replies are
         // accepted.
@@ -307,17 +378,36 @@ impl SandboxManager {
             default_cwd: (!cp.default_cwd.is_empty()).then(|| cp.default_cwd.clone()),
         };
 
+        let proxy_reg = match network_spec {
+            Some(spec) => match self.proxies.register(&sandbox_id, spec).await {
+                Ok(reg) => Some(reg),
+                Err(err) => {
+                    self.checkpoints.release_ref(&cp.id);
+                    return Err(err);
+                }
+            },
+            None => None,
+        };
+
         if let Err(err) = self.insert_starting_entry(
             &sandbox_id,
-            name,
+            params.name,
             cp.id.clone(),
             initial_epoch,
             cp.vcpu_count,
             cp.mem_size_mib,
             cp.default_env.clone(),
-            labels,
+            params.labels,
             &verified_stub,
         ) {
+            self.proxies.unregister(&sandbox_id).await;
+            self.checkpoints.release_ref(&cp.id);
+            return Err(err);
+        }
+        if let Some(reg) = proxy_reg
+            && let Err(err) = self.attach_proxy_registration(&sandbox_id, reg)
+        {
+            self.proxies.unregister(&sandbox_id).await;
             self.checkpoints.release_ref(&cp.id);
             return Err(err);
         }
@@ -365,11 +455,42 @@ impl SandboxManager {
 
         match fork_res {
             Ok(console) => {
-                let info = self.mark_ready(&sandbox_id, console)?;
+                let mut info = self.mark_ready(&sandbox_id, console)?;
+                if let Some(ws_spec) = workspace_spec {
+                    let ws_res: Result<SandboxInfo, SandboxError> = async {
+                        let (branch, _commit, host_repo) = self
+                            .workspaces
+                            .materialize_workspace_spec(&sandbox_id, &ws_spec)
+                            .await?;
+                        let host_ref = (!host_repo.is_empty()).then_some(host_repo.as_str());
+                        let _ = self
+                            .sync_workspace_to_sandbox(
+                                &sandbox_id,
+                                &branch,
+                                &ws_spec.mount_path,
+                                true,
+                                host_ref,
+                            )
+                            .await?;
+                        self.get_sandbox(&sandbox_id)
+                    }
+                    .await;
+                    match ws_res {
+                        Ok(updated) => info = updated,
+                        Err(err) => {
+                            self.proxies.unregister(&sandbox_id).await;
+                            self.workspaces.remove_sandbox(&sandbox_id);
+                            self.mark_failed_with_reason(&sandbox_id, err.to_string());
+                            return Err(err);
+                        }
+                    }
+                }
                 let fork_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
                 Ok((info, fork_us))
             }
             Err(err) => {
+                self.proxies.unregister(&sandbox_id).await;
+                self.workspaces.remove_sandbox(&sandbox_id);
                 self.mark_failed_with_reason(&sandbox_id, err.to_string());
                 Err(err)
             }
@@ -416,7 +537,7 @@ impl SandboxManager {
                 entry.asset_version.clone(),
                 entry.manifest_digest.clone(),
                 entry.epoch_id,
-                entry.default_env.clone(),
+                entry.checkpoint_safe_env(),
                 entry.default_cwd.clone(),
             )
         };

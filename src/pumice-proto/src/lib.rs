@@ -43,11 +43,13 @@ mod grpc_tests {
             network: Some(v1::NetworkConfig {
                 enabled: false,
                 allowed_hosts: vec![],
+                ..Default::default()
             }),
             workspace: Some(v1::WorkspaceConfig {
                 host_repo_path: String::new(),
                 mount_path: String::new(),
                 read_only_anchor: true,
+                ..Default::default()
             }),
             ..Default::default()
         };

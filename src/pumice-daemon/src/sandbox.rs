@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
-use pumice_proto::v1::SandboxInfo;
+use pumice_proto::v1::{SandboxInfo, SandboxNetworkInfo, SandboxWorkspaceInfo};
 use pumice_proto::wire::CancelReason;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::{debug, warn};
@@ -14,12 +14,14 @@ use crate::baseline::{CheckpointStore, now_unix_ms};
 use crate::config::DaemonConfig;
 use crate::console_client::ConsoleClient;
 use crate::doctor::{HostStatus, VerifiedAssets, probe_host_status};
+use crate::proxy_manager::ProxyManager;
 pub use crate::sandbox_state::{
-    CopyFromOutcome, CreateSandboxParams, RollbackOutcome, RunCommandParams, SandboxError,
-    SandboxPhase,
+    CopyFromOutcome, CreateSandboxParams, ForkSandboxParams, RollbackOutcome, RunCommandParams,
+    SandboxError, SandboxPhase,
 };
 use crate::spare_pool::SpareVmmPool;
 use crate::vmm_proc::VmmProcess;
+use crate::workspace_cas::WorkspaceCasManager;
 
 /// Default cold boot timeout if the request leaves `boot_timeout_ms == 0`.
 pub(crate) const DEFAULT_BOOT_TIMEOUT_MS: u64 = 15_000;
@@ -57,6 +59,9 @@ pub(crate) struct SandboxEntry {
     pub(crate) vmm: Option<Arc<VmmProcess>>,
     pub(crate) console: Option<Arc<ConsoleClient>>,
     pub(crate) active_run: Option<ActiveRunHandle>,
+    pub(crate) network_info: Option<SandboxNetworkInfo>,
+    pub(crate) proxy_env_keys: Vec<String>,
+    pub(crate) workspace_info: Option<SandboxWorkspaceInfo>,
 }
 
 impl SandboxEntry {
@@ -84,7 +89,19 @@ impl SandboxEntry {
             serial_log_tail: serial_tail,
             rollback_count: self.rollback_count,
             last_rollback_us: self.last_rollback_us,
+            network: self.network_info.clone(),
+            workspace: self.workspace_info.clone(),
         }
+    }
+
+    /// Return `default_env` with per-sandbox ephemeral proxy URLs and secret placeholder keys
+    /// stripped so checkpoints never persist parent-specific proxy addresses or tokens (ADR-0001).
+    pub(crate) fn checkpoint_safe_env(&self) -> HashMap<String, String> {
+        let mut env = self.default_env.clone();
+        for key in &self.proxy_env_keys {
+            env.remove(key);
+        }
+        env
     }
 }
 
@@ -95,6 +112,8 @@ pub struct SandboxManager {
     pub(crate) sandboxes: RwLock<HashMap<String, SandboxEntry>>,
     pub(crate) checkpoints: Arc<CheckpointStore>,
     pub(crate) spare_pool: Arc<SpareVmmPool>,
+    pub(crate) proxies: Arc<ProxyManager>,
+    pub(crate) workspaces: Arc<WorkspaceCasManager>,
     pub(crate) baseline_build_lock: AsyncMutex<()>,
     pub(crate) kvm_create_vm_verified: AtomicBool,
 }
@@ -102,7 +121,21 @@ pub struct SandboxManager {
 impl SandboxManager {
     /// Construct a new [`SandboxManager`] opening the checkpoint store under `config.state_dir`.
     pub fn new(config: DaemonConfig) -> anyhow::Result<Arc<Self>> {
+        let proxies = Arc::new(ProxyManager::new(
+            config.proxy_bind_addr,
+            config.proxy_advertise_host.clone(),
+        ));
+        Self::with_proxy_manager(config, proxies)
+    }
+
+    /// Construct a [`SandboxManager`] with a custom [`ProxyManager`] (useful for integration tests
+    /// that need loopback mock upstream servers).
+    pub fn with_proxy_manager(
+        config: DaemonConfig,
+        proxies: Arc<ProxyManager>,
+    ) -> anyhow::Result<Arc<Self>> {
         let checkpoints = Arc::new(CheckpointStore::open(config.checkpoints_dir())?);
+        let workspaces = Arc::new(WorkspaceCasManager::open(config.workspaces_dir())?);
         let spare_pool = Arc::new(SpareVmmPool::new(
             config.firecracker_bin.clone(),
             config.sandboxes_dir(),
@@ -113,6 +146,8 @@ impl SandboxManager {
             sandboxes: RwLock::new(HashMap::new()),
             checkpoints,
             spare_pool,
+            proxies,
+            workspaces,
             baseline_build_lock: AsyncMutex::new(()),
             kvm_create_vm_verified: AtomicBool::new(false),
         }))
@@ -134,6 +169,18 @@ impl SandboxManager {
     #[must_use]
     pub fn spare_pool(&self) -> &Arc<SpareVmmPool> {
         &self.spare_pool
+    }
+
+    /// Access the host-side [`ProxyManager`].
+    #[must_use]
+    pub fn proxies(&self) -> &Arc<ProxyManager> {
+        &self.proxies
+    }
+
+    /// Access the host-side [`WorkspaceCasManager`].
+    #[must_use]
+    pub fn workspaces(&self) -> &Arc<WorkspaceCasManager> {
+        &self.workspaces
     }
 
     /// Probe current host KVM & asset readiness.
@@ -269,6 +316,8 @@ impl SandboxManager {
             }
         }
         drop(console);
+        self.proxies.unregister(sandbox_id).await;
+        self.workspaces.remove_sandbox(sandbox_id);
         if let Some(vmm) = vmm {
             vmm.kill_and_reap().await;
         }
@@ -383,6 +432,7 @@ impl SandboxManager {
         for id in ids {
             let _ = self.remove_sandbox(&id, true).await;
         }
+        self.proxies.shutdown_all().await;
         self.spare_pool.shutdown().await;
     }
 
@@ -421,6 +471,9 @@ impl SandboxManager {
             vmm: vmm.clone(),
             console,
             active_run: None,
+            network_info: None,
+            proxy_env_keys: Vec::new(),
+            workspace_info: None,
         };
         let proto = entry.to_proto();
         self.sandboxes
@@ -477,6 +530,9 @@ impl SandboxManager {
                     vmm: None,
                     console: None,
                     active_run: None,
+                    network_info: None,
+                    proxy_env_keys: Vec::new(),
+                    workspace_info: None,
                 },
             );
         Ok(())
@@ -507,9 +563,11 @@ impl SandboxManager {
         let mut exit_rx = vmm.subscribe_exit();
         tokio::spawn(async move {
             loop {
-                if let Some(ev) = exit_rx.borrow().clone() {
+                let maybe_ev = exit_rx.borrow().clone();
+                if let Some(ev) = maybe_ev {
                     if !ev.intentional {
                         mgr.handle_unexpected_vmm_exit(&sandbox_id, ev.reason, ev.serial_log_tail);
+                        mgr.proxies.unregister(&sandbox_id).await;
                     }
                     break;
                 }
@@ -537,9 +595,48 @@ impl SandboxManager {
             entry.serial_log_tail = serial_tail;
             entry.active_run.take()
         };
+        self.proxies.revoke_profile_sync(sandbox_id);
         if let Some(run) = active {
             let _ = run.abort_tx.send(reason);
         }
+    }
+
+    /// Attach a registered [`crate::proxy_manager::ProxyRegistration`] to a managed sandbox entry
+    /// (injecting guest-safe proxy URLs & placeholder tokens into `default_env`, never real
+    /// secrets).
+    pub fn attach_proxy_registration(
+        &self,
+        sandbox_id: &str,
+        reg: crate::proxy_manager::ProxyRegistration,
+    ) -> Result<SandboxInfo, SandboxError> {
+        let mut guard = self
+            .sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        let entry = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+        entry.default_env.extend(reg.guest_env);
+        entry.proxy_env_keys = reg.env_keys;
+        entry.network_info = Some(reg.info);
+        Ok(entry.to_proto())
+    }
+
+    /// Update the attached [`SandboxWorkspaceInfo`] metadata on a sandbox entry.
+    pub(crate) fn set_workspace_info(
+        &self,
+        sandbox_id: &str,
+        info: SandboxWorkspaceInfo,
+    ) -> Result<SandboxInfo, SandboxError> {
+        let mut guard = self
+            .sandboxes
+            .write()
+            .map_err(|_| SandboxError::Internal("sandbox lock poisoned".to_string()))?;
+        let entry = guard
+            .get_mut(sandbox_id)
+            .ok_or_else(|| SandboxError::NotFound(sandbox_id.to_string()))?;
+        entry.workspace_info = Some(info);
+        Ok(entry.to_proto())
     }
 
     pub(crate) fn mark_ready(
@@ -816,5 +913,60 @@ mod tests {
         mgr.checkpoints().remove("cp-base", false).unwrap();
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_env_strips_proxy_placeholders_and_crash_revokes_proxy() {
+        use std::io::Write as _;
+        use pumice_proto::v1::{NetworkConfig, SecretPlaceholderConfig};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mgr = test_manager(&tmp);
+
+        let mut secret_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(secret_file, "sk-host-only-secret-xyz").unwrap();
+
+        mgr.register_managed_sandbox("sb-sec".into(), String::new(), None, None)
+            .unwrap();
+        {
+            let mut guard = mgr.sandboxes.write().unwrap();
+            guard
+                .get_mut("sb-sec")
+                .unwrap()
+                .default_env
+                .insert("USER_VAR".to_string(), "keep-me".to_string());
+        }
+
+        let net_cfg = NetworkConfig {
+            enabled: true,
+            allowed_hosts: vec!["api.openai.com:443".to_string()],
+            secrets: vec![SecretPlaceholderConfig {
+                name: "OPENAI_API_KEY".to_string(),
+                allowed_hosts: vec!["api.openai.com".to_string()],
+                host_file_path: secret_file.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            deny_connect: false,
+        };
+        let spec = mgr.proxies().validate_config(&net_cfg, None).unwrap().unwrap();
+        let reg = mgr.proxies().register("sb-sec", spec).await.unwrap();
+        mgr.attach_proxy_registration("sb-sec", reg).unwrap();
+        assert!(mgr.proxies().is_registered("sb-sec"));
+
+        // Checkpoint-safe env strips proxy URLs and secret placeholders while keeping user vars.
+        let cp_env = {
+            let guard = mgr.sandboxes.read().unwrap();
+            guard.get("sb-sec").unwrap().checkpoint_safe_env()
+        };
+        assert_eq!(cp_env.get("USER_VAR").map(String::as_str), Some("keep-me"));
+        assert!(!cp_env.contains_key("HTTP_PROXY"));
+        assert!(!cp_env.contains_key("HTTPS_PROXY"));
+        assert!(!cp_env.contains_key("OPENAI_API_KEY"));
+
+        // Unexpected VMM exit synchronously revokes the proxy profile from SandboxRegistry.
+        mgr.handle_unexpected_vmm_exit("sb-sec", "vmm exited unexpectedly".into(), String::new());
+        assert!(!mgr.proxies().is_registered("sb-sec"));
+        mgr.proxies().unregister("sb-sec").await;
+        assert_eq!(mgr.proxies().active_count(), 0);
     }
 }

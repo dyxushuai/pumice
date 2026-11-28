@@ -3,12 +3,15 @@
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+use std::net::SocketAddr;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use clap::Parser;
+
+use crate::proxy_manager::DEFAULT_PROXY_BIND_ADDR;
 
 /// Default daemon Unix domain socket filename.
 pub const DEFAULT_SOCKET_NAME: &str = "pumiced.sock";
@@ -80,6 +83,14 @@ pub struct CliArgs {
     /// Path to KVM device node (override for testing).
     #[arg(long, env = "PUMICE_KVM_PATH", default_value = "/dev/kvm")]
     pub kvm_path: PathBuf,
+
+    /// Bind address for per-sandbox host egress proxy listeners (default `127.0.0.1:0`).
+    #[arg(long, env = "PUMICE_PROXY_BIND_ADDR", default_value_t = DEFAULT_PROXY_BIND_ADDR)]
+    pub proxy_bind_addr: SocketAddr,
+
+    /// Optional host IP/hostname advertised in guest `HTTP_PROXY`/`HTTPS_PROXY` URLs.
+    #[arg(long, env = "PUMICE_PROXY_ADVERTISE_HOST")]
+    pub proxy_advertise_host: Option<String>,
 }
 
 /// Resolved runtime configuration for `pumiced`.
@@ -96,6 +107,8 @@ pub struct DaemonConfig {
     pub warm_create: bool,
     pub disable_prewarm: bool,
     pub kvm_path: PathBuf,
+    pub proxy_bind_addr: SocketAddr,
+    pub proxy_advertise_host: Option<String>,
 }
 
 impl DaemonConfig {
@@ -118,6 +131,8 @@ impl DaemonConfig {
             warm_create: args.warm_create,
             disable_prewarm: args.disable_prewarm,
             kvm_path: args.kvm_path,
+            proxy_bind_addr: args.proxy_bind_addr,
+            proxy_advertise_host: args.proxy_advertise_host,
         }
     }
 
@@ -131,6 +146,12 @@ impl DaemonConfig {
     #[must_use]
     pub fn checkpoints_dir(&self) -> PathBuf {
         self.state_dir.join("checkpoints")
+    }
+
+    /// Directory under `state_dir` holding the host-side content-addressed workspace store (`pumice-cas`).
+    #[must_use]
+    pub fn workspaces_dir(&self) -> PathBuf {
+        self.state_dir.join("workspaces")
     }
 }
 
