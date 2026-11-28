@@ -697,14 +697,14 @@ pub(crate) async fn run_gate4_idle_cpu(
 }
 
 #[derive(Debug, Default)]
-struct SmapsRollup {
-    rss_kib: u64,
-    pss_kib: u64,
-    shared_clean_kib: u64,
-    private_dirty_kib: u64,
+pub(crate) struct SmapsRollup {
+    pub rss_kib: u64,
+    pub pss_kib: u64,
+    pub shared_clean_kib: u64,
+    pub private_dirty_kib: u64,
 }
 
-fn read_smaps_rollup(pid: u32) -> Result<SmapsRollup> {
+pub(crate) fn read_smaps_rollup(pid: u32) -> Result<SmapsRollup> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
         .with_context(|| format!("failed reading /proc/{pid}/smaps_rollup"))?;
     let mut out = SmapsRollup::default();
