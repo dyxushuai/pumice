@@ -766,6 +766,7 @@ mod tests {
                 argv: vec!["echo".into()],
                 env: vec![],
                 initial_data_credit: 65_536,
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -795,6 +796,7 @@ mod tests {
                 argv: vec!["sleep".into(), "60".into()],
                 env: vec![],
                 initial_data_credit: 65_536,
+                ..Default::default()
             })
             .await
             .unwrap();

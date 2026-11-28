@@ -88,6 +88,7 @@ impl SandboxManager {
             argv: params.argv,
             env: merged_env.into_iter().collect(),
             initial_data_credit: 0,
+            ..Default::default()
         };
 
         let mut exec_handle = match console.start_exec(start_req).await {

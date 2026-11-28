@@ -485,6 +485,7 @@ async fn prewarm_exec_ept(vmm: &VmmProcess, console: &ConsoleClient, epoch_id: u
             ],
             env: Vec::new(),
             initial_data_credit: 0,
+            ..Default::default()
         })
         .await
     {
