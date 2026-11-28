@@ -1301,3 +1301,217 @@ async fn mcp_wave3_tls_mitm_and_disk_tools_end_to_end() {
 
     let _ = mcp.finish_and_check_clean().await;
 }
+
+#[tokio::test]
+async fn mcp_v03_image_cas_and_pty_session_tools_end_to_end() {
+    use pumice_proto::v1::sandbox_service_client::SandboxServiceClient;
+    use pumice_proto::v1::{
+        PtyConfig, RunCommandRequest, RunInteractiveRequest, run_interactive_request,
+    };
+    use tokio::sync::mpsc;
+    use tokio_stream::StreamExt;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    let server = MockServer::start().await;
+    let tmp = TempDir::new().unwrap();
+    let images_dir = tmp.path().join("images");
+    fs::create_dir_all(&images_dir).unwrap();
+
+    // Populate two CAS-backed images sharing a 4 KiB blob.
+    let cas_dir = pumice_cli::image_build::resolve_image_cas_dir(&images_dir);
+    let store = pumice_cas::ImageCasStore::open(&cas_dir).unwrap();
+    let shared = vec![0x11u8; 4096];
+    let only_v1 = vec![0x22u8; 4096];
+    let only_v2 = vec![0x33u8; 4096];
+    for (name, extra) in [("img-v1", &only_v1), ("img-v2", &only_v2)] {
+        let dir = images_dir.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("rootfs.erofs"),
+            [shared.as_slice(), extra.as_slice()].concat(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&json!({
+                "asset_version": "oci-v1",
+                "assets": {
+                    "vmlinux": { "filename": "vmlinux", "sha256": "aaa" },
+                    "rootfs": { "filename": "rootfs.erofs", "fs_type": "erofs", "size_bytes": 8192, "sha256": "bbb" }
+                },
+                "image_config": {
+                    "name": name,
+                    "source_ref": format!("demo/{name}:latest"),
+                    "working_dir": "/app"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let tree = tmp.path().join(format!("tree-{name}"));
+        fs::create_dir_all(&tree).unwrap();
+        fs::write(tree.join("shared.bin"), &shared).unwrap();
+        fs::write(tree.join("unique.bin"), extra).unwrap();
+        store
+            .import_rootfs_dir(name, "erofs", Some(&dir), &tree)
+            .unwrap();
+    }
+
+    let mut mcp = McpHarness::spawn(&server.socket_path);
+
+    // 1. tools/list advertises all 6 new v0.3 Wave 1 MCP tools.
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }))
+        .await;
+    let listed = mcp.recv().await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    let names: HashSet<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    for expected in [
+        "pumice_image_list",
+        "pumice_image_inspect",
+        "pumice_image_rm",
+        "pumice_image_gc",
+        "pumice_pty_session_list",
+        "pumice_pty_session_close",
+    ] {
+        assert!(names.contains(expected), "missing MCP tool `{expected}`");
+    }
+
+    // 2. Image list -> inspect -> rm -> gc over stdio JSON-RPC.
+    let img_ls = mcp
+        .call_tool(2, "pumice_image_list", json!({ "images_dir": images_dir }))
+        .await;
+    assert_eq!(img_ls["images"].as_array().unwrap().len(), 2);
+
+    let img_inspect = mcp
+        .call_tool(
+            3,
+            "pumice_image_inspect",
+            json!({ "name": "img-v2", "images_dir": images_dir }),
+        )
+        .await;
+    assert_eq!(img_inspect["name"], "img-v2");
+    assert_eq!(img_inspect["rootfs_fs"], "erofs");
+    assert_eq!(img_inspect["cas"]["dedup_bytes_saved"], 4096);
+
+    let img_rm = mcp
+        .call_tool(
+            4,
+            "pumice_image_rm",
+            json!({ "name": "img-v1", "images_dir": images_dir }),
+        )
+        .await;
+    assert_eq!(img_rm["removed"], true);
+
+    let img_gc = mcp
+        .call_tool(5, "pumice_image_gc", json!({ "images_dir": images_dir }))
+        .await;
+    assert_eq!(img_gc["removed_blobs"], 1);
+    assert_eq!(img_gc["reclaimed_bytes"], 4096);
+    assert_eq!(img_gc["remaining_images"], 1);
+
+    // Invalid image name returns tool error cleanly without stdout corruption.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "pumice_image_inspect",
+            "arguments": { "name": "../bad", "images_dir": images_dir }
+        }
+    }))
+    .await;
+    let bad_img = mcp.recv().await;
+    assert_eq!(bad_img["result"]["isError"], true);
+
+    // 3. Named persistent PTY session list & close via MCP against MockServer.
+    let sb = mcp
+        .call_tool(7, "sandbox_create", json!({ "name": "mcp-pty-sb" }))
+        .await;
+    let sb_id = sb["sandbox"]["id"].as_str().unwrap().to_string();
+
+    // Open a named detached PTY session directly via gRPC RunInteractive so MCP can list & close it.
+    let sock = server.socket_path.clone();
+    let endpoint = tonic::transport::Endpoint::try_from("http://[::]:50051").unwrap();
+    let channel = endpoint
+        .connect_with_connector(tower::service_fn(move |_: tonic::transport::Uri| {
+            let p = sock.clone();
+            async move {
+                Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(UnixStream::connect(p).await?))
+            }
+        }))
+        .await
+        .unwrap();
+    let mut rpc = SandboxServiceClient::new(channel);
+    let (tx, rx) = mpsc::channel::<RunInteractiveRequest>(8);
+    tx.send(RunInteractiveRequest {
+        input: Some(run_interactive_request::Input::Start(RunCommandRequest {
+            sandbox_id: sb_id.clone(),
+            argv: vec!["echo-pty".into()],
+            pty: Some(PtyConfig {
+                enabled: true,
+                cols: 80,
+                rows: 24,
+                term: "xterm-256color".into(),
+                session_id: "mcp-dev".into(),
+                detach_on_disconnect: true,
+                replay_bytes: 0,
+            }),
+            ..Default::default()
+        })),
+    })
+    .await
+    .unwrap();
+    let mut stream = rpc
+        .run_interactive(ReceiverStream::new(rx))
+        .await
+        .unwrap()
+        .into_inner();
+    let first_ev = tokio::time::timeout(Duration::from_secs(5), stream.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(first_ev.event.is_some());
+    drop(stream);
+    drop(tx);
+
+    let mut listed_sessions = Value::Null;
+    for _ in 0..30 {
+        listed_sessions = mcp
+            .call_tool(8, "pumice_pty_session_list", json!({ "sandbox_id": sb_id }))
+            .await;
+        if listed_sessions["sessions"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a[0]["state"] == "DETACHED")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let arr = listed_sessions["sessions"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["session_id"], "mcp-dev");
+    assert_eq!(arr[0]["state"], "DETACHED");
+
+    let closed = mcp
+        .call_tool(
+            9,
+            "pumice_pty_session_close",
+            json!({ "sandbox_id": sb_id, "session_id": "mcp-dev", "signal": 15 }),
+        )
+        .await;
+    assert_eq!(closed["sandbox_id"], sb_id);
+    assert_eq!(closed["session_id"], "mcp-dev");
+    assert_eq!(closed["closed"], true);
+
+    let after_close = mcp
+        .call_tool(
+            10,
+            "pumice_pty_session_list",
+            json!({ "sandbox_id": sb_id }),
+        )
+        .await;
+    assert_eq!(after_close["sessions"].as_array().unwrap().len(), 0);
+
+    let _ = mcp.finish_and_check_clean().await;
+}

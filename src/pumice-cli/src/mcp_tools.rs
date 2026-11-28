@@ -6,17 +6,18 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use pumice_proto::v1::{
-    CheckpointInfo, CloneDiskRequest, CommandExit, CommandExitStatus, CreateCheckpointRequest,
-    CreateDiskRequest, CreateSandboxRequest, DeleteDiskRequest, DeleteWorkspaceBranchRequest,
-    DiffWorkspaceRequest, ForkSandboxRequest, ForkWorkspaceBranchRequest, GetCapabilitiesRequest,
-    GetDiskRequest, GetSandboxRequest, ListCheckpointsRequest, ListDisksRequest,
-    ListSandboxesRequest, ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig,
-    PersistentDiskConfig, ProxyUpstreamTlsMode, RemoveCheckpointRequest, RemoveSandboxRequest,
-    RollbackDiskRequest, RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig,
-    SnapshotDiskRequest, SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest,
-    SyncWorkspaceToSandboxRequest, WorkspaceBranchInfo, WorkspaceCommitInfo, WorkspaceConfig,
-    WorkspaceDiffEntry, WorkspaceDiffKind, WorkspaceDiffStats, WorkspaceDriftEntry,
-    WorkspaceDriftPolicy, WorkspaceGitMergeMode, run_command_event,
+    CheckpointInfo, CloneDiskRequest, ClosePtySessionRequest, CommandExit, CommandExitStatus,
+    CreateCheckpointRequest, CreateDiskRequest, CreateSandboxRequest, DeleteDiskRequest,
+    DeleteWorkspaceBranchRequest, DiffWorkspaceRequest, ForkSandboxRequest,
+    ForkWorkspaceBranchRequest, GetCapabilitiesRequest, GetDiskRequest, GetSandboxRequest,
+    ListCheckpointsRequest, ListDisksRequest, ListPtySessionsRequest, ListSandboxesRequest,
+    ListWorkspaceBranchesRequest, MergeBackWorkspaceRequest, NetworkConfig, PersistentDiskConfig,
+    ProxyUpstreamTlsMode, RemoveCheckpointRequest, RemoveSandboxRequest, RollbackDiskRequest,
+    RollbackSandboxRequest, RunCommandRequest, SecretPlaceholderConfig, SnapshotDiskRequest,
+    SnapshotWorkspaceRequest, SyncWorkspaceFromSandboxRequest, SyncWorkspaceToSandboxRequest,
+    WorkspaceBranchInfo, WorkspaceCommitInfo, WorkspaceConfig, WorkspaceDiffEntry,
+    WorkspaceDiffKind, WorkspaceDiffStats, WorkspaceDriftEntry, WorkspaceDriftPolicy,
+    WorkspaceGitMergeMode, run_command_event,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -29,9 +30,10 @@ use crate::archive::{
 };
 use crate::client::connect_uds;
 use crate::commands::resolve_host_path_string;
+use crate::image_build::{gc_images, inspect_image, list_images, remove_image, resolve_images_dir};
 use crate::output::{
     CapabilitiesView, CheckpointView, CloneDiskView, CopyView, CreateCheckpointView,
-    CreateDiskView, CreateSandboxView, DiskView, ForkSandboxView, RollbackDiskView,
+    CreateDiskView, CreateSandboxView, DiskView, ForkSandboxView, PtySessionView, RollbackDiskView,
     RollbackSandboxView, SandboxView, SnapshotDiskView, exit_status_name,
 };
 
@@ -147,7 +149,7 @@ impl BoundedCapture {
 /// Return all MCP tool definitions exposed by `pumice mcp`.
 #[must_use]
 pub fn tool_definitions() -> Value {
-    json!([
+    let mut tools = match json!([
         {
             "name": "sandbox_capabilities",
             "description": "Query daemon capabilities, host KVM status, and offline asset readiness.",
@@ -465,7 +467,12 @@ pub fn tool_definitions() -> Value {
                 "required": ["target_ref", "host_dir"],
                 "additionalProperties": false
             }
-        },
+        }
+    ]) {
+        Value::Array(items) => items,
+        _ => unreachable!(),
+    };
+    if let Value::Array(extra) = json!([
         {
             "name": "pumice_disk_create",
             "description": "Create a new sparse CoW persistent workspace disk (`pumice-disk`).",
@@ -552,11 +559,88 @@ pub fn tool_definitions() -> Value {
                 "required": ["disk_id", "snapshot_id"],
                 "additionalProperties": false
             }
+        },
+        {
+            "name": "pumice_image_list",
+            "description": "List locally imported offline images and their multi-image CAS deduplication stats.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "images_dir": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_image_inspect",
+            "description": "Inspect metadata, digests, and CAS deduplication summary for an imported offline image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "images_dir": { "type": "string" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_image_rm",
+            "description": "Remove a locally imported image directory and its CAS manifest while keeping shared blobs intact.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "images_dir": { "type": "string" }
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_image_gc",
+            "description": "Reclaim unreferenced 4 KiB chunk blobs from the host multi-image CAS store.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "images_dir": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_pty_session_list",
+            "description": "List named persistent PTY sessions inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" }
+                },
+                "required": ["sandbox_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "pumice_pty_session_close",
+            "description": "Close (terminate and remove) a named persistent PTY session inside a sandbox.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "sandbox_id": { "type": "string" },
+                    "session_id": { "type": "string" },
+                    "signal": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["sandbox_id", "session_id"],
+                "additionalProperties": false
+            }
         }
-    ])
+    ]) {
+        tools.extend(extra);
+    }
+    Value::Array(tools)
 }
 
-/// Dispatch a single MCP `tools/call` invocation to `pumiced`.
+/// Dispatch a single MCP `tools/call` invocation to `pumiced` (or local image store).
 pub async fn dispatch_tool_call(
     socket_path: &Path,
     name: &str,
@@ -564,6 +648,13 @@ pub async fn dispatch_tool_call(
     default_max_output_bytes: usize,
     cancel_rx: oneshot::Receiver<()>,
 ) -> Result<Value> {
+    if matches!(
+        name,
+        "pumice_image_list" | "pumice_image_inspect" | "pumice_image_rm" | "pumice_image_gc"
+    ) {
+        return dispatch_image_tool(name, args).await;
+    }
+
     let mut client = connect_uds(socket_path).await?;
 
     match name {
@@ -781,6 +872,9 @@ pub async fn dispatch_tool_call(
         | "pumice_disk_snapshot"
         | "pumice_disk_clone"
         | "pumice_disk_rollback" => dispatch_disk_tool(&mut client, name, args).await,
+        "pumice_pty_session_list" | "pumice_pty_session_close" => {
+            dispatch_pty_tool(&mut client, name, args).await
+        }
         other => bail!("unknown MCP tool: {other}"),
     }
 }
@@ -1893,6 +1987,129 @@ async fn dispatch_disk_tool(
     }
 }
 
+fn resolve_images_dir_arg(args: &Value) -> Result<PathBuf> {
+    let explicit = match args.get("images_dir") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                bail!("argument `images_dir` must not be empty or whitespace-only");
+            }
+            Some(PathBuf::from(s))
+        }
+        Some(_) => bail!("argument `images_dir` must be a string"),
+    };
+    Ok(resolve_images_dir(explicit.as_deref()))
+}
+
+async fn dispatch_image_tool(name: &str, args: Value) -> Result<Value> {
+    let images_dir = resolve_images_dir_arg(&args)?;
+    let tool_name = name.to_string();
+    tokio::task::spawn_blocking(move || match tool_name.as_str() {
+        "pumice_image_list" => {
+            let images = list_images(&images_dir)?;
+            Ok(json!({
+                "images_dir": images_dir.display().to_string(),
+                "images": images,
+            }))
+        }
+        "pumice_image_inspect" => {
+            let image_name = req_string(&args, "name")?;
+            let view = inspect_image(&images_dir, &image_name)?;
+            Ok(serde_json::to_value(view)?)
+        }
+        "pumice_image_rm" => {
+            let image_name = req_string(&args, "name")?;
+            let removed_dir = remove_image(&images_dir, &image_name)?;
+            Ok(json!({
+                "name": image_name,
+                "image_dir": removed_dir.display().to_string(),
+                "removed": true,
+            }))
+        }
+        "pumice_image_gc" => {
+            let report = gc_images(&images_dir)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        other => bail!("unknown image MCP tool: {other}"),
+    })
+    .await
+    .context("image MCP tool worker panicked")?
+}
+
+fn parse_pty_session_list_request(args: &Value) -> Result<ListPtySessionsRequest> {
+    let sandbox_id = req_string(args, "sandbox_id")?;
+    if sandbox_id.trim().is_empty() {
+        bail!("argument `sandbox_id` must not be empty");
+    }
+    Ok(ListPtySessionsRequest { sandbox_id })
+}
+
+fn parse_pty_session_close_request(args: &Value) -> Result<ClosePtySessionRequest> {
+    let sandbox_id = req_string(args, "sandbox_id")?;
+    if sandbox_id.trim().is_empty() {
+        bail!("argument `sandbox_id` must not be empty");
+    }
+    let session_id = req_string(args, "session_id")?;
+    if session_id.trim().is_empty() {
+        bail!("argument `session_id` must not be empty");
+    }
+    let signal = match args.get("signal") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let raw = v
+                .as_i64()
+                .ok_or_else(|| anyhow!("argument `signal` must be a non-negative integer"))?;
+            if raw < 0 {
+                bail!("argument `signal` must be >= 0");
+            }
+            i32::try_from(raw).map_err(|_| anyhow!("argument `signal` out of i32 range: {raw}"))?
+        }
+    };
+    Ok(ClosePtySessionRequest {
+        sandbox_id,
+        session_id,
+        signal,
+    })
+}
+
+async fn dispatch_pty_tool(
+    client: &mut crate::client::RpcClient,
+    name: &str,
+    args: Value,
+) -> Result<Value> {
+    match name {
+        "pumice_pty_session_list" => {
+            let req = parse_pty_session_list_request(&args)?;
+            let sandbox_id = req.sandbox_id.clone();
+            let resp = client
+                .list_pty_sessions(req)
+                .await
+                .context("ListPtySessions RPC failed")?
+                .into_inner();
+            let views: Vec<PtySessionView> =
+                resp.sessions.iter().map(PtySessionView::from).collect();
+            Ok(json!({
+                "sandbox_id": sandbox_id,
+                "sessions": views,
+            }))
+        }
+        "pumice_pty_session_close" => {
+            let req = parse_pty_session_close_request(&args)?;
+            let resp = client
+                .close_pty_session(req)
+                .await
+                .context("ClosePtySession RPC failed")?
+                .into_inner();
+            Ok(json!({
+                "sandbox_id": resp.sandbox_id,
+                "session_id": resp.session_id,
+                "closed": resp.closed,
+            }))
+        }
+        other => bail!("unknown PTY MCP tool: {other}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2133,5 +2350,259 @@ mod tests {
             parse_disk_config(&json!({ "disk": { "disk_id": "d1", "mount_path": "relative" } }))
                 .unwrap_err();
         let _ = parse_disk_config(&json!({ "disk": { "disk_id": "../escape" } })).unwrap_err();
+    }
+
+    #[test]
+    fn tool_definitions_include_v03_image_and_pty_tools() {
+        let defs = tool_definitions();
+        let tools = defs.as_array().unwrap();
+        let by_name: HashMap<&str, &Value> = tools
+            .iter()
+            .map(|t| (t["name"].as_str().unwrap(), t))
+            .collect();
+
+        for (name, required) in [
+            ("pumice_image_list", vec![]),
+            ("pumice_image_inspect", vec!["name"]),
+            ("pumice_image_rm", vec!["name"]),
+            ("pumice_image_gc", vec![]),
+            ("pumice_pty_session_list", vec!["sandbox_id"]),
+            ("pumice_pty_session_close", vec!["sandbox_id", "session_id"]),
+        ] {
+            let tool = by_name
+                .get(name)
+                .unwrap_or_else(|| panic!("missing tool definition `{name}`"));
+            assert_eq!(tool["inputSchema"]["type"], "object");
+            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            if required.is_empty() {
+                assert!(tool["inputSchema"].get("required").is_none());
+            } else {
+                let req: Vec<&str> = tool["inputSchema"]["required"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect();
+                assert_eq!(req, required);
+            }
+        }
+    }
+
+    #[test]
+    fn pty_session_mcp_request_validation_rejects_bad_inputs() {
+        let _ = parse_pty_session_list_request(&json!({})).unwrap_err();
+        let _ = parse_pty_session_list_request(&json!({ "sandbox_id": "  " })).unwrap_err();
+        let list_req = parse_pty_session_list_request(&json!({ "sandbox_id": "sb-1" })).unwrap();
+        assert_eq!(list_req.sandbox_id, "sb-1");
+
+        let _ = parse_pty_session_close_request(&json!({ "sandbox_id": "sb-1" })).unwrap_err();
+        let _ = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "  "
+        }))
+        .unwrap_err();
+        let _ = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "signal": -1
+        }))
+        .unwrap_err();
+        let _ = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "signal": "SIGTERM"
+        }))
+        .unwrap_err();
+        let _ = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "signal": (i64::from(i32::MAX)) + 1
+        }))
+        .unwrap_err();
+
+        let close_default = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "signal": null
+        }))
+        .unwrap();
+        assert_eq!(close_default.signal, 0);
+
+        let close_sigterm = parse_pty_session_close_request(&json!({
+            "sandbox_id": "sb-1",
+            "session_id": "dev",
+            "signal": 15
+        }))
+        .unwrap();
+        assert_eq!(close_sigterm.sandbox_id, "sb-1");
+        assert_eq!(close_sigterm.session_id, "dev");
+        assert_eq!(close_sigterm.signal, 15);
+    }
+
+    #[tokio::test]
+    async fn image_mcp_tools_lifecycle_works_without_daemon_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        let unused_socket = tmp.path().join("missing.sock");
+
+        // Validation errors: empty/non-string images_dir and unsafe image names.
+        let (_tx, rx) = oneshot::channel();
+        let _ = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_list",
+            json!({ "images_dir": "   " }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap_err();
+        let (_tx, rx) = oneshot::channel();
+        let _ = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_list",
+            json!({ "images_dir": 42 }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap_err();
+        let (_tx, rx) = oneshot::channel();
+        let _ = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_inspect",
+            json!({ "name": "../escape", "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap_err();
+
+        // Empty store returns empty list & zero-op GC.
+        let (_tx, rx) = oneshot::channel();
+        let empty_ls = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_list",
+            json!({ "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_ls["images"].as_array().unwrap().len(), 0);
+
+        let (_tx, rx) = oneshot::channel();
+        let empty_gc = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_gc",
+            json!({ "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_gc["removed_blobs"], 0);
+        assert_eq!(empty_gc["remaining_images"], 0);
+
+        // Populate two CAS-backed images sharing a 4 KiB blob.
+        let cas_dir = crate::image_build::resolve_image_cas_dir(&images_dir);
+        let store = pumice_cas::ImageCasStore::open(&cas_dir).unwrap();
+        let shared = vec![0xAAu8; 4096];
+        let only_a = vec![0xBBu8; 4096];
+        let only_b = vec![0xCCu8; 4096];
+
+        for (name, extra) in [("img-a", &only_a), ("img-b", &only_b)] {
+            let dir = images_dir.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            let rootfs_file = dir.join("rootfs.erofs");
+            std::fs::write(&rootfs_file, [shared.as_slice(), extra.as_slice()].concat()).unwrap();
+            let manifest = json!({
+                "asset_version": "oci-v1",
+                "assets": {
+                    "vmlinux": { "filename": "vmlinux", "sha256": "deadbeef" },
+                    "rootfs": { "filename": "rootfs.erofs", "fs_type": "erofs", "size_bytes": 8192, "sha256": "cafebabe" }
+                },
+                "image_config": {
+                    "name": name,
+                    "source_ref": format!("demo/{name}:latest"),
+                    "working_dir": "/work",
+                    "env": { "FOO": "bar" }
+                }
+            });
+            std::fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            )
+            .unwrap();
+
+            let rootfs_tree = tmp.path().join(format!("tree-{name}"));
+            std::fs::create_dir_all(&rootfs_tree).unwrap();
+            std::fs::write(rootfs_tree.join("shared.bin"), &shared).unwrap();
+            std::fs::write(rootfs_tree.join("unique.bin"), extra).unwrap();
+
+            store
+                .import_rootfs_dir(name, "erofs", Some(&dir), &rootfs_tree)
+                .unwrap();
+        }
+
+        let (_tx, rx) = oneshot::channel();
+        let listed = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_list",
+            json!({ "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        let imgs = listed["images"].as_array().unwrap();
+        assert_eq!(imgs.len(), 2);
+        assert_eq!(imgs[0]["name"], "img-a");
+        assert_eq!(imgs[1]["name"], "img-b");
+        assert_eq!(imgs[1]["cas"]["dedup_bytes_saved"], 4096);
+
+        let (_tx, rx) = oneshot::channel();
+        let inspected = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_inspect",
+            json!({ "name": "img-b", "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(inspected["name"], "img-b");
+        assert_eq!(inspected["rootfs_fs"], "erofs");
+        assert_eq!(inspected["image_config"]["working_dir"], "/work");
+        assert_eq!(inspected["cas"]["shared_blob_count"], 1);
+        assert_eq!(inspected["cas"]["unique_blob_count"], 1);
+
+        let (_tx, rx) = oneshot::channel();
+        let removed = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_rm",
+            json!({ "name": "img-a", "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(removed["removed"], true);
+        assert_eq!(removed["name"], "img-a");
+
+        let (_tx, rx) = oneshot::channel();
+        let gc = dispatch_tool_call(
+            &unused_socket,
+            "pumice_image_gc",
+            json!({ "images_dir": images_dir }),
+            DEFAULT_MAX_OUTPUT_BYTES,
+            rx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(gc["removed_blobs"], 1);
+        assert_eq!(gc["reclaimed_bytes"], 4096);
+        assert_eq!(gc["remaining_images"], 1);
+        assert_eq!(gc["remaining_blobs"], 2);
     }
 }
