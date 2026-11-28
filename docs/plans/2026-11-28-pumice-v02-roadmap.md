@@ -80,5 +80,22 @@ Measured live on `/dev/kvm` under default production musl seccomp (`loadavg 0.20
    - **Daemon Service Lifecycle (`pumice daemon install|uninstall`)**: First-class `systemd --user` unit installation/removal matching the hardened template (`Delegate=yes` for cgroup v2 governance, `PUMICE_STRICT_DISK_CHECKPOINT=1`).
    - **CLI & MCP Hot-Reload Parity (`pumice sandbox update-network|reload-secrets`, `sandbox_update_network`, `sandbox_reload_secrets`)**: Live egress allowlist/TLS/MITM policy updates and host secret vault reloads across both CLI and stdio MCP tools without restarting running sandboxes.
    - **Reproducible Release Packaging & Zero-Root Installer (`tools/pumice-release/`)**: Added `package-release.sh` (building/packaging musl `firecracker` + `pumice-agent`, release `pumiced`/`pumice`/`pumice-bench`, `pumice-py` wheel/sdist, `systemd/pumiced.service.template`, optional `assets/`, `install.sh`, `LICENSE`, `PUMICE.md`, deterministic `SHA256SUMS`, and `--verify`), `install.sh` (checksum-verified user-local installer with `--prefix`, `--assets-dir`, `--install-systemd`, `--no-systemd`, `--dry-run`), and `tools/pumice-release/README.md`, synced into `PUMICE.md`.
-6. **Upcoming v0.3+ Priorities**:
+
+---
+
+## 5. v0.4 Wave 1 — HTTP/OpenAPI Gateway, TypeScript SDK, Live Hot-Reload E2E & Examples
+
+1. **Opt-In Loopback HTTP/OpenAPI 3.1 Gateway (`pumiced`)**:
+   - Added `--http-addr <LOOPBACK_ADDR>` and optional `--http-auth-token <TOKEN>` bearer auth on `pumiced` (disabled by default; strictly loopback-bound).
+   - Serves `GET /openapi.json` (OpenAPI 3.1 specification), `GET /v1/healthz`, and `/v1/*` JSON REST routes covering capabilities, sandboxes, command execution, rollback, network/secret hot-reload, checkpoints/forking, CAS workspaces, and persistent disks.
+2. **Zero-Runtime-Dependency TypeScript SDK (`sdk/typescript/`, `@pumice/sdk`) & CI Gate**:
+   - Implemented `@pumice/sdk` (Node `>= 22.0.0`, ESM, zero runtime dependencies) exporting `PumiceClient`, `SandboxHandle`, `RolloutPool`, and `PumiceError` with `snake_case` REST payloads matching the OpenAPI 3.1 contract.
+   - Wired TypeScript build/typecheck/lint/test CI gating into `.github/workflows/pumice.yml`.
+3. **Live CLI/MCP Hot-Reload E2E Coverage & `output.rs` `Deny CONNECT` Parity**:
+   - Added live `/dev/kvm` E2E test coverage verifying `pumice sandbox update-network` / `reload-secrets` and MCP `sandbox_update_network` / `sandbox_reload_secrets` hot-reload against running sandboxes.
+   - Added `Deny CONNECT` human-readable output parity in `src/pumice-cli/src/output.rs` alongside JSON `deny_connect`.
+4. **Realistic Agent Examples & v0.4 Docs (`examples/`, `PUMICE.md`)**:
+   - Added `examples/README.md`, `examples/swe_bench_eval_loop.py` (parallel `RolloutPool` + CAS workspace branching/push/pull/diff + `<1 ms` rollback + optional `--metrics-addr` `/metrics` Prometheus delta), and `examples/http_gateway_agent.ts` (`@pumice/sdk` HTTP gateway lifecycle, hot-reload, rollback, and `RolloutPool`).
+   - Updated `PUMICE.md` and this roadmap for v0.4 Wave 1.
+5. **Upcoming Priorities**:
    - Native `aarch64` KVM CI validation and host Btrfs/XFS `FICLONE` verification.
