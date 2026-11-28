@@ -415,6 +415,7 @@ impl DiskManager {
             read_only: spec.read_only,
             released: false,
         };
+        crate::metrics::DaemonMetrics::global().record_disk_lease_acquire();
         Ok((host_path, guard))
     }
 
@@ -425,14 +426,18 @@ impl DiskManager {
         let Some(state) = guard.get_mut(disk_id) else {
             return;
         };
+        let mut released = false;
         match &mut state.attachment {
             Some(AttachmentState::ReadWrite { sandbox_id: holder }) if !read_only => {
                 if holder == sandbox_id {
                     state.attachment = None;
+                    released = true;
                 }
             }
             Some(AttachmentState::ReadOnly { sandbox_ids }) if read_only => {
-                sandbox_ids.remove(sandbox_id);
+                if sandbox_ids.remove(sandbox_id) {
+                    released = true;
+                }
                 if sandbox_ids.is_empty() {
                     state.attachment = None;
                 }
@@ -441,6 +446,10 @@ impl DiskManager {
         }
         if state.attachment.is_none() && state.maint_op.is_none() {
             guard.remove(disk_id);
+        }
+        drop(guard);
+        if released {
+            crate::metrics::DaemonMetrics::global().record_disk_lease_release();
         }
     }
 

@@ -490,6 +490,7 @@ impl SandboxManager {
 
         match rb_res {
             Ok((epoch_id, dirty_pages, rollback_us)) => {
+                crate::metrics::DaemonMetrics::global().observe_rollback_micros(rollback_us);
                 // Guest tmpfs overlay reverted to the parent checkpoint; drop any cached CAS
                 // workspace tree so the next push computes a full sync instead of a stale delta.
                 self.workspaces.remove_sandbox(sandbox_id);

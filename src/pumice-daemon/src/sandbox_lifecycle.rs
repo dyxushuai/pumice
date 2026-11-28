@@ -731,6 +731,7 @@ impl SandboxManager {
                     }
                 }
                 let fork_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                crate::metrics::DaemonMetrics::global().observe_fork_micros(fork_us);
                 Ok((info, fork_us))
             }
             Err(err) => {

@@ -24,14 +24,15 @@ use pumice_proto::v1::{
     ListDisksRequest, ListDisksResponse, ListPtySessionsRequest, ListPtySessionsResponse,
     ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
     ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
-    NetworkConfig, PersistentDiskConfig, PtySessionInfo, PtySessionState, RemoveCheckpointRequest,
-    RemoveCheckpointResponse, RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest,
-    RollbackDiskResponse, RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent,
-    RunCommandRequest, RunInteractiveRequest, SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo,
-    SandboxState, SandboxWorkspaceInfo, SnapshotDiskRequest, SnapshotDiskResponse,
-    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
-    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
-    SyncWorkspaceToSandboxResponse, copy_from_sandbox_response, copy_to_sandbox_request,
+    NetworkConfig, PersistentDiskConfig, PtySessionInfo, PtySessionState, ReloadSecretsRequest,
+    ReloadSecretsResponse, RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest,
+    RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse, RollbackSandboxRequest,
+    RollbackSandboxResponse, RunCommandEvent, RunCommandRequest, RunInteractiveRequest,
+    SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxState, SandboxWorkspaceInfo,
+    SnapshotDiskRequest, SnapshotDiskResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
+    SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, UpdateSandboxNetworkRequest,
+    UpdateSandboxNetworkResponse, copy_from_sandbox_response, copy_to_sandbox_request,
     run_command_event, run_interactive_request,
 };
 use tempfile::TempDir;
@@ -1746,6 +1747,70 @@ impl SandboxService for MockSandboxService {
         Ok(Response::new(RollbackDiskResponse {
             disk: Some(disk),
             clone_method: DiskCloneMethod::Reflink as i32,
+        }))
+    }
+
+    async fn update_sandbox_network(
+        &self,
+        request: Request<UpdateSandboxNetworkRequest>,
+    ) -> Result<Response<UpdateSandboxNetworkResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let mut db = self.state.db.lock().unwrap();
+        let next_idx = db.next_sandbox_id.max(1);
+        let sb = db
+            .sandboxes
+            .get_mut(&req.sandbox_id)
+            .ok_or_else(|| Status::not_found(format!("sandbox {} not found", req.sandbox_id)))?;
+        let network = req.network.and_then(|n| mock_network_info(n, next_idx));
+        sb.info.network = network.clone();
+        Ok(Response::new(UpdateSandboxNetworkResponse {
+            sandbox: Some(sb.info.clone()),
+            network,
+        }))
+    }
+
+    async fn reload_secrets(
+        &self,
+        request: Request<ReloadSecretsRequest>,
+    ) -> Result<Response<ReloadSecretsResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let mut db = self.state.db.lock().unwrap();
+        let sb = db
+            .sandboxes
+            .get_mut(&req.sandbox_id)
+            .ok_or_else(|| Status::not_found(format!("sandbox {} not found", req.sandbox_id)))?;
+        let mut net = sb.info.network.clone().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "sandbox {} does not have networking enabled",
+                req.sandbox_id
+            ))
+        })?;
+        let reloaded_secret_names = if req.secrets.is_empty() {
+            net.secret_names.clone()
+        } else {
+            let names: Vec<String> = req.secrets.iter().map(|s| s.name.clone()).collect();
+            net.secret_names = names.clone();
+            net.secret_placeholders = req
+                .secrets
+                .iter()
+                .map(|s| {
+                    let tok = if s.placeholder.is_empty() {
+                        format!("pumice_secret_mock_{}", s.name)
+                    } else {
+                        s.placeholder.clone()
+                    };
+                    (s.name.clone(), tok)
+                })
+                .collect();
+            names
+        };
+        sb.info.network = Some(net.clone());
+        Ok(Response::new(ReloadSecretsResponse {
+            sandbox: Some(sb.info.clone()),
+            network: Some(net),
+            reloaded_secret_names,
         }))
     }
 }

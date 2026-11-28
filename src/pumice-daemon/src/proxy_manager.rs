@@ -16,10 +16,10 @@ use pumice_proto::v1::{
 };
 use pumice_proxy::{
     AllowRule, ConnectMode, DnsResolver, EgressPolicy, EphemeralMitmCa, HostPattern,
-    InjectionTargets, MitmCaConfig, MitmPolicy, PlaceholderMismatchAction, PlaceholderToken,
-    PrivateIpPolicy, ProxyLimits, ProxyServer, SandboxId, SandboxProfile, SandboxRegistry,
-    SandboxTlsPolicy, SecretBinding, SecretSource, SecretVault, SystemResolver, TcpProxyHandle,
-    UpstreamTlsConfig, UpstreamTlsPolicy, UpstreamTlsRule,
+    InjectionTargets, MetricsSnapshot, MitmCaConfig, MitmPolicy, PlaceholderMismatchAction,
+    PlaceholderToken, PrivateIpPolicy, ProxyLimits, ProxyServer, SandboxId, SandboxProfile,
+    SandboxRegistry, SandboxTlsPolicy, SecretBinding, SecretSource, SecretVault, SystemResolver,
+    TcpProxyHandle, UpstreamTlsConfig, UpstreamTlsPolicy, UpstreamTlsRule,
 };
 use tracing::{debug, info};
 
@@ -452,6 +452,17 @@ struct ActiveSandboxProxy {
     /// Ephemeral MITM root CA PEM bound to this listener for its lifetime (preserved across
     /// `enable_mitm: true -> false -> true` hot-reloads).
     mitm_ca_cert_pem: Option<String>,
+    last_metrics: std::sync::Mutex<MetricsSnapshot>,
+}
+
+impl ActiveSandboxProxy {
+    fn flush_metrics_delta(&self, metrics: &crate::metrics::DaemonMetrics) {
+        let curr = self.handle.metrics();
+        if let Ok(mut prev) = self.last_metrics.lock() {
+            metrics.observe_proxy_snapshot_delta(&prev, &curr);
+            *prev = curr;
+        }
+    }
 }
 
 /// Manages per-sandbox `pumice-proxy` listeners and dynamic [`SandboxRegistry`] profiles.
@@ -631,6 +642,7 @@ impl ProxyManager {
                         info: reg.info.clone(),
                         config: spec.config,
                         mitm_ca_cert_pem: listener_mitm_ca_pem,
+                        last_metrics: std::sync::Mutex::new(MetricsSnapshot::default()),
                     },
                 ))
             } else {
@@ -650,6 +662,7 @@ impl ProxyManager {
         };
 
         if let Some(prev) = previous {
+            prev.flush_metrics_delta(crate::metrics::DaemonMetrics::global());
             prev.handle.shutdown().await;
         }
 
@@ -807,6 +820,7 @@ impl ProxyManager {
                     info: reg.info.clone(),
                     config: snap.config,
                     mitm_ca_cert_pem: None,
+                    last_metrics: std::sync::Mutex::new(MetricsSnapshot::default()),
                 },
             ))
         } else {
@@ -824,6 +838,7 @@ impl ProxyManager {
             }
         };
         if let Some(prev) = previous {
+            prev.flush_metrics_delta(crate::metrics::DaemonMetrics::global());
             prev.handle.shutdown().await;
         }
         Ok(Some(reg))
@@ -1052,6 +1067,15 @@ impl ProxyManager {
 
     /// Atomically revoke `sandbox_id`'s proxy profile and shut down its listener.
     ///
+    /// Flush incremental proxy counters from all active listeners into `metrics`.
+    pub fn sync_metrics(&self, metrics: &crate::metrics::DaemonMetrics) {
+        if let Ok(guard) = self.active.read() {
+            for active in guard.values() {
+                active.flush_metrics_delta(metrics);
+            }
+        }
+    }
+
     /// Safe to call even if the sandbox had networking disabled.
     pub async fn unregister(&self, sandbox_id: &str) {
         let _guard = self.update_lock.lock().await;
@@ -1067,6 +1091,7 @@ impl ProxyManager {
         if let Some(active) = removed {
             // Revoke from registry first so any concurrent request fails closed immediately.
             self.registry.remove(&active.proxy_id);
+            active.flush_metrics_delta(crate::metrics::DaemonMetrics::global());
             active.handle.shutdown().await;
             debug!(sandbox_id, "revoked per-sandbox host egress proxy");
         } else if let Ok(proxy_id) = SandboxId::try_new(sandbox_id) {
@@ -1092,6 +1117,7 @@ impl ProxyManager {
 
         for active in drained {
             self.registry.remove(&active.proxy_id);
+            active.flush_metrics_delta(crate::metrics::DaemonMetrics::global());
             active.handle.shutdown().await;
         }
         if let Ok(mut locks) = self.sandbox_op_locks.lock() {

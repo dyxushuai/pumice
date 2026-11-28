@@ -324,7 +324,10 @@ impl DaemonMetrics {
     /// provided.
     pub async fn render_prometheus(&self, manager: Option<&SandboxManager>) -> String {
         let live = match manager {
-            Some(mgr) => LiveDaemonSnapshot::collect(mgr).await,
+            Some(mgr) => {
+                mgr.proxies().sync_metrics(self);
+                LiveDaemonSnapshot::collect(mgr).await
+            }
             None => LiveDaemonSnapshot::from_fallback(self),
         };
         self.format_prometheus(&live)

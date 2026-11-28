@@ -146,6 +146,7 @@ impl SpareVmmPool {
             let popped = self.idle.lock().await.pop_front();
             match popped {
                 Some(proc) if proc.is_alive() => {
+                    crate::metrics::DaemonMetrics::global().record_spare_pool_hit();
                     self.trigger_replenish();
                     return Ok(proc);
                 }
@@ -156,6 +157,7 @@ impl SpareVmmPool {
             }
         }
 
+        crate::metrics::DaemonMetrics::global().record_spare_pool_miss();
         let Some(ref bin) = self.firecracker_bin else {
             bail!(
                 "firecracker binary not found (configure --firecracker-bin or \
@@ -230,6 +232,7 @@ impl SpareVmmPool {
     /// replenishment), or return `None` when none is ready.
     pub async fn acquire_standby(self: &Arc<Self>, checkpoint_id: &str) -> Option<StandbyVmm> {
         if self.shutdown.load(Ordering::Acquire) {
+            crate::metrics::DaemonMetrics::global().record_standby_pool_miss();
             return None;
         }
         loop {
@@ -246,6 +249,7 @@ impl SpareVmmPool {
             };
             match popped {
                 Some(sb) if sb.vmm.is_alive() => {
+                    crate::metrics::DaemonMetrics::global().record_standby_pool_hit();
                     // Defer background replenishment briefly so spawning/prefaulting the next
                     // standby VMM never contends with the newly forked sandbox's first exec.
                     let pool = Arc::clone(self);
@@ -259,7 +263,10 @@ impl SpareVmmPool {
                     drop(dead.console);
                     dead.vmm.kill_and_reap().await;
                 }
-                None => return None,
+                None => {
+                    crate::metrics::DaemonMetrics::global().record_standby_pool_miss();
+                    return None;
+                }
             }
         }
     }
