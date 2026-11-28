@@ -31,8 +31,9 @@ use crate::connect_uds;
 use crate::gates::{LatencyStats, SmapsRollup, read_smaps_rollup, run_command_ok};
 
 const SOAK_STEP_TIMEOUT: Duration = Duration::from_secs(15);
-const FD_SETTLE_TIMEOUT: Duration = Duration::from_secs(4);
+const FD_SETTLE_TIMEOUT: Duration = Duration::from_secs(8);
 const FD_SETTLE_STEP: Duration = Duration::from_millis(150);
+const FD_SETTLE_STREAK: usize = 3;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SoakConfig {
@@ -51,6 +52,7 @@ pub(crate) struct ProcResourceSnapshot {
     pub shared_clean_kib: u64,
     pub private_dirty_kib: u64,
     pub zombie_processes: usize,
+    pub child_processes: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -100,6 +102,7 @@ pub(crate) struct SoakReport {
     pub pss_drift_kib: i64,
     pub leaked_sandboxes: usize,
     pub leaked_fd_details: Vec<LeakedFdInfo>,
+    pub bench_leaked_fd_details: Vec<LeakedFdInfo>,
     pub fd_leak_free: bool,
     pub zombie_free: bool,
     pub sandbox_cleanup_verified: bool,
@@ -202,6 +205,11 @@ pub(crate) fn parse_proc_stat_state_and_ppid(stat_line: &str) -> Result<(char, u
 
 /// Collect zombie `(pid, ppid)` pairs among descendants of `root_pids` from `/proc`.
 pub(crate) fn find_zombie_descendants(root_pids: &[u32]) -> Result<Vec<(u32, u32)>> {
+    let entries = read_proc_stat_table()?;
+    Ok(collect_zombie_descendants_from_table(root_pids, &entries))
+}
+
+fn read_proc_stat_table() -> Result<Vec<(u32, u32, char)>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir("/proc").context("failed reading /proc")? {
         let Ok(entry) = entry else {
@@ -218,7 +226,16 @@ pub(crate) fn find_zombie_descendants(root_pids: &[u32]) -> Result<Vec<(u32, u32
             entries.push((pid, ppid, state));
         }
     }
-    Ok(collect_zombie_descendants_from_table(root_pids, &entries))
+    Ok(entries)
+}
+
+/// Count direct child processes of `parent_pid` from `/proc`.
+pub(crate) fn count_direct_children(parent_pid: u32) -> Result<usize> {
+    let entries = read_proc_stat_table()?;
+    Ok(entries
+        .into_iter()
+        .filter(|&(_, ppid, _)| ppid == parent_pid)
+        .count())
 }
 
 fn collect_zombie_descendants_from_table(
@@ -274,7 +291,12 @@ fn sample_proc_resources(pumiced_pid: u32, root_pids: &[u32]) -> Result<ProcReso
         shared_clean_kib,
         private_dirty_kib,
     } = read_smaps_rollup(pumiced_pid)?;
-    let zombie_processes = find_zombie_descendants(root_pids)?.len();
+    let entries = read_proc_stat_table()?;
+    let zombie_processes = collect_zombie_descendants_from_table(root_pids, &entries).len();
+    let child_processes = entries
+        .iter()
+        .filter(|&&(_, ppid, _)| ppid == pumiced_pid)
+        .count();
     Ok(ProcResourceSnapshot {
         open_fds,
         rss_kib,
@@ -282,23 +304,30 @@ fn sample_proc_resources(pumiced_pid: u32, root_pids: &[u32]) -> Result<ProcReso
         shared_clean_kib,
         private_dirty_kib,
         zombie_processes,
+        child_processes,
     })
 }
 
-async fn wait_for_fd_settle(pid: u32, timeout: Duration) -> Result<usize> {
+async fn wait_for_proc_settle(pid: u32, timeout: Duration) -> Result<usize> {
     tokio::time::sleep(Duration::from_millis(200)).await;
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut prev = count_open_fds(pid)?;
+    let mut prev = (count_open_fds(pid)?, count_direct_children(pid)?);
+    let mut stable_streak = 0usize;
     loop {
         if tokio::time::Instant::now() >= deadline {
-            return Ok(prev);
+            return Ok(prev.0);
         }
         tokio::time::sleep(FD_SETTLE_STEP).await;
-        let cur = count_open_fds(pid)?;
+        let cur = (count_open_fds(pid)?, count_direct_children(pid)?);
         if cur == prev {
-            return Ok(cur);
+            stable_streak += 1;
+            if stable_streak >= FD_SETTLE_STREAK {
+                return Ok(cur.0);
+            }
+        } else {
+            stable_streak = 0;
+            prev = cur;
         }
-        prev = cur;
     }
 }
 
@@ -373,10 +402,11 @@ pub(crate) async fn run_soak_suite(
         bail!("warmup left {} active sandboxes", warmup_remaining.len());
     }
 
-    let _ = wait_for_fd_settle(pumiced_pid, FD_SETTLE_TIMEOUT).await?;
+    let _ = wait_for_proc_settle(pumiced_pid, FD_SETTLE_TIMEOUT).await?;
     let baseline_fd_targets = snapshot_fd_targets(pumiced_pid)?;
     let baseline_pumiced = sample_proc_resources(pumiced_pid, &root_pids)?;
-    let baseline_bench_fds = count_open_fds(bench_pid)?;
+    let baseline_bench_fd_targets = snapshot_fd_targets(bench_pid)?;
+    let baseline_bench_fds = baseline_bench_fd_targets.len();
 
     // Launch background resource sampler during the soak run.
     let stop_monitor = Arc::new(AtomicBool::new(false));
@@ -401,17 +431,28 @@ pub(crate) async fn run_soak_suite(
 
     let soak_start = Instant::now();
     let deadline = config.duration.map(|d| soak_start + d);
+    let abort_workers = Arc::new(AtomicBool::new(false));
     let mut workers = JoinSet::new();
     for w in 0..config.concurrency {
         let sock = sock_path.to_path_buf();
         let cp = checkpoint_id.to_string();
         let branch = format!("soak/worker-{w}");
         let max_iters = config.iterations_per_worker;
+        let abort_flag = Arc::clone(&abort_workers);
         workers.spawn(async move {
-            let mut client = connect_uds(&sock).await?;
+            let mut client = match connect_uds(&sock).await {
+                Ok(c) => c,
+                Err(err) => {
+                    abort_flag.store(true, Ordering::Relaxed);
+                    return Err(err);
+                }
+            };
             let mut stats = WorkerSamples::default();
             let mut iter = 1usize;
             loop {
+                if abort_flag.load(Ordering::Relaxed) {
+                    break;
+                }
                 if let Some(limit) = max_iters
                     && stats.iterations >= limit
                 {
@@ -422,8 +463,22 @@ pub(crate) async fn run_soak_suite(
                 {
                     break;
                 }
-                let sample =
-                    run_single_soak_iteration(&mut client, &cp, &branch, w, iter, false).await?;
+                let sample = match run_single_soak_iteration(
+                    &mut client,
+                    &cp,
+                    &branch,
+                    w,
+                    iter,
+                    false,
+                )
+                .await
+                {
+                    Ok(s) => s,
+                    Err(err) => {
+                        abort_flag.store(true, Ordering::Relaxed);
+                        return Err(err);
+                    }
+                };
                 stats.iterations += 1;
                 stats.fork_ms.push(sample.fork_ms);
                 stats.exec_ms.push(sample.exec_ms);
@@ -445,11 +500,13 @@ pub(crate) async fn run_soak_suite(
         match res {
             Ok(Ok(samples)) => merged.merge_from(samples),
             Ok(Err(err)) => {
+                abort_workers.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(err);
                 }
             }
             Err(join_err) => {
+                abort_workers.store(true, Ordering::Relaxed);
                 if worker_err.is_none() {
                     worker_err = Some(anyhow::anyhow!("soak worker panicked: {join_err}"));
                 }
@@ -480,10 +537,11 @@ pub(crate) async fn run_soak_suite(
         .sandboxes;
     let leaked_sandboxes = remaining_sandboxes.len();
 
-    let _ = wait_for_fd_settle(pumiced_pid, FD_SETTLE_TIMEOUT).await?;
+    let _ = wait_for_proc_settle(pumiced_pid, FD_SETTLE_TIMEOUT).await?;
     let final_fd_targets = snapshot_fd_targets(pumiced_pid)?;
     let final_pumiced = sample_proc_resources(pumiced_pid, &root_pids)?;
-    let final_bench_fds = count_open_fds(bench_pid)?;
+    let final_bench_fd_targets = snapshot_fd_targets(bench_pid)?;
+    let final_bench_fds = final_bench_fd_targets.len();
 
     peak_pumiced_fds = peak_pumiced_fds.max(final_pumiced.open_fds);
     peak_rss_kib = peak_rss_kib.max(final_pumiced.rss_kib);
@@ -500,12 +558,18 @@ pub(crate) async fn run_soak_suite(
     } else {
         Vec::new()
     };
+    let bench_leaked_fd_details = if bench_fd_delta > 0 {
+        diff_fd_targets(&baseline_bench_fd_targets, &final_bench_fd_targets)
+    } else {
+        Vec::new()
+    };
 
     let fd_leak_free = pumiced_fd_delta <= 0 && bench_fd_delta <= 0;
     // Mid-soak 500ms polls can transiently observe a child in 'Z' during the sub-ms window between
     // SIGKILL and Tokio's `child.wait()` reaping it; leaked zombies show up after settle.
     let zombie_free = final_pumiced.zombie_processes == 0;
-    let sandbox_cleanup_verified = leaked_sandboxes == 0;
+    let sandbox_cleanup_verified =
+        leaked_sandboxes == 0 && final_pumiced.child_processes <= baseline_pumiced.child_processes;
     let rss_drift_ok = config
         .max_rss_drift_kib
         .is_none_or(|max| rss_drift_kib <= max);
@@ -561,6 +625,7 @@ pub(crate) async fn run_soak_suite(
         pss_drift_kib,
         leaked_sandboxes,
         leaked_fd_details,
+        bench_leaked_fd_details,
         fd_leak_free,
         zombie_free,
         sandbox_cleanup_verified,
@@ -1017,6 +1082,16 @@ pub(crate) fn print_soak_report(r: &SoakReport) {
         status(r.zombie_free),
     );
     println!(
+        "| pumiced child processes | {} | {} | {:+} | {} |",
+        r.baseline_pumiced.child_processes,
+        r.final_pumiced.child_processes,
+        signed_delta_usize(
+            r.final_pumiced.child_processes,
+            r.baseline_pumiced.child_processes
+        ),
+        status(r.final_pumiced.child_processes <= r.baseline_pumiced.child_processes),
+    );
+    println!(
         "| Leaked sandboxes | 0 | {} | {} | {} |",
         r.leaked_sandboxes,
         r.leaked_sandboxes,
@@ -1026,6 +1101,13 @@ pub(crate) fn print_soak_report(r: &SoakReport) {
         println!();
         println!("Leaked pumiced FDs:");
         for fd in &r.leaked_fd_details {
+            println!("  fd={} -> {}", fd.fd, fd.target);
+        }
+    }
+    if !r.bench_leaked_fd_details.is_empty() {
+        println!();
+        println!("Leaked bench FDs:");
+        for fd in &r.bench_leaked_fd_details {
             println!("  fd={} -> {}", fd.fd, fd.target);
         }
     }

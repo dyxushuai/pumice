@@ -48,8 +48,11 @@ pub enum ProxyBlockReason {
 
 #[derive(Debug)]
 struct LatencyHistogram {
+    // Non-cumulative per-bucket counters plus an overflow counter (> last bound).
+    // Cumulative counts are computed during `snapshot()` so concurrent scrapes never observe
+    // non-monotonic buckets (`bucket[i] > bucket[i+1]`).
     buckets: Vec<(f64, AtomicU64)>,
-    count: AtomicU64,
+    overflow: AtomicU64,
     sum_nanos: AtomicU64,
 }
 
@@ -62,7 +65,7 @@ impl LatencyHistogram {
             .collect();
         Self {
             buckets,
-            count: AtomicU64::new(0),
+            overflow: AtomicU64::new(0),
             sum_nanos: AtomicU64::new(0),
         }
     }
@@ -70,12 +73,12 @@ impl LatencyHistogram {
     fn observe(&self, duration: Duration) {
         let secs = duration.as_secs_f64();
         let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.count.fetch_add(1, Ordering::Relaxed);
         self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
-        for (le, bucket) in &self.buckets {
-            if secs <= *le {
-                bucket.fetch_add(1, Ordering::Relaxed);
-            }
+        let idx = self.buckets.partition_point(|(le, _)| *le < secs);
+        if let Some((_, bucket)) = self.buckets.get(idx) {
+            bucket.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.overflow.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -84,12 +87,13 @@ impl LatencyHistogram {
     }
 
     fn snapshot(&self) -> HistogramSnapshot {
-        let buckets = self
-            .buckets
-            .iter()
-            .map(|(le, cnt)| (*le, cnt.load(Ordering::Relaxed)))
-            .collect();
-        let count = self.count.load(Ordering::Relaxed);
+        let mut cumulative = 0u64;
+        let mut buckets = Vec::with_capacity(self.buckets.len());
+        for (le, cnt) in &self.buckets {
+            cumulative = cumulative.saturating_add(cnt.load(Ordering::Relaxed));
+            buckets.push((*le, cumulative));
+        }
+        let count = cumulative.saturating_add(self.overflow.load(Ordering::Relaxed));
         let sum_nanos = self.sum_nanos.load(Ordering::Relaxed);
         HistogramSnapshot {
             buckets,
@@ -1145,5 +1149,57 @@ mod tests {
         validate_metrics_addr("[::1]:0".parse().unwrap()).unwrap();
         let err = validate_metrics_addr("0.0.0.0:9090".parse().unwrap()).unwrap_err();
         assert!(err.to_string().contains("loopback-bound"), "{err}");
+    }
+
+    #[test]
+    fn latency_histogram_snapshot_is_always_monotonic_under_concurrency() {
+        const WRITERS: usize = 4;
+        const PER_WRITER: usize = 25_000;
+
+        let hist = Arc::new(LatencyHistogram::new(LATENCY_BUCKETS_SECS));
+        let done_writers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let mut writers = Vec::new();
+        for t in 0..WRITERS {
+            let h = Arc::clone(&hist);
+            let done = Arc::clone(&done_writers);
+            writers.push(std::thread::spawn(move || {
+                for i in 0..PER_WRITER {
+                    let micros = match (i + t) % 5 {
+                        0 => 20,
+                        1 => 400,
+                        2 => 15_000,
+                        3 => 800_000,
+                        _ => 15_000_000,
+                    };
+                    h.observe_micros(micros);
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::Release);
+            }));
+        }
+
+        while done_writers.load(std::sync::atomic::Ordering::Acquire) < WRITERS {
+            let snap = hist.snapshot();
+            let mut prev = 0u64;
+            for (_, count) in &snap.buckets {
+                assert!(
+                    *count >= prev,
+                    "non-monotonic histogram bucket: prev={prev} cur={count}"
+                );
+                prev = *count;
+            }
+            assert!(
+                snap.count >= prev,
+                "histogram count {} < last bucket {prev}",
+                snap.count
+            );
+            std::thread::yield_now();
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        let final_snap = hist.snapshot();
+        assert_eq!(final_snap.count, (WRITERS * PER_WRITER) as u64);
     }
 }
