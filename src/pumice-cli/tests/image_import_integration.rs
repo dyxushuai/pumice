@@ -855,4 +855,259 @@ mod tests {
         }
         run_multi_image_cas_lifecycle("erofs");
     }
+
+    #[test]
+    fn import_force_preserves_ro_dir_modes_and_gc_reclaims_old_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        let cas_dir = tmp.path().join("image-cas");
+        let fake_agent = tmp.path().join("pumice-agent");
+        let fake_kernel = tmp.path().join("vmlinux");
+
+        fs::write(&fake_agent, b"\x7fELF-fake-static-pumice-agent").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&fake_kernel, b"fake-vmlinux-kernel-image").unwrap();
+
+        let shared_payload = vec![0x44u8; 4096];
+        let v1_payload = vec![0x51u8; 2048];
+        let v2_payload = vec![0x52u8; 3072];
+
+        let build_tar_with_ro_dir = |dest: &Path, unique_name: &str, unique: &[u8]| {
+            let mut raw_layer = Vec::new();
+            {
+                let mut builder = Builder::new(&mut raw_layer);
+                let mut ro_hdr = Header::new_gnu();
+                ro_hdr.set_entry_type(EntryType::Directory);
+                ro_hdr.set_size(0);
+                ro_hdr.set_mode(0o555);
+                ro_hdr.set_cksum();
+                builder
+                    .append_data(&mut ro_hdr, "opt/ro", &b""[..])
+                    .unwrap();
+
+                let mut shared_hdr = Header::new_gnu();
+                shared_hdr.set_entry_type(EntryType::Regular);
+                shared_hdr.set_size(shared_payload.len() as u64);
+                shared_hdr.set_mode(0o644);
+                shared_hdr.set_cksum();
+                builder
+                    .append_data(&mut shared_hdr, "opt/ro/shared.bin", &shared_payload[..])
+                    .unwrap();
+
+                let mut uniq_hdr = Header::new_gnu();
+                uniq_hdr.set_entry_type(EntryType::Regular);
+                uniq_hdr.set_size(unique.len() as u64);
+                uniq_hdr.set_mode(0o644);
+                uniq_hdr.set_cksum();
+                builder
+                    .append_data(&mut uniq_hdr, unique_name, unique)
+                    .unwrap();
+                builder.finish().unwrap();
+            }
+
+            let config_json = serde_json::json!({
+                "architecture": pumice_cli::oci::host_oci_arch(),
+                "os": "linux",
+                "config": { "WorkingDir": "/opt/ro" }
+            })
+            .to_string()
+            .into_bytes();
+            let manifest_json = serde_json::json!([{
+                "Config": "config.json",
+                "RepoTags": ["demo/force:latest"],
+                "Layers": ["layer.tar"]
+            }])
+            .to_string()
+            .into_bytes();
+            let outer = make_tar(
+                &[
+                    ("config.json", EntryType::Regular, &config_json, None),
+                    ("manifest.json", EntryType::Regular, &manifest_json, None),
+                    ("layer.tar", EntryType::Regular, &raw_layer, None),
+                ],
+                true,
+            );
+            fs::write(dest, outer).unwrap();
+        };
+
+        let tar_v1 = tmp.path().join("app-v1.tar.gz");
+        let tar_v2 = tmp.path().join("app-v2.tar.gz");
+        build_tar_with_ro_dir(&tar_v1, "opt/ro/v1.bin", &v1_payload);
+        build_tar_with_ro_dir(&tar_v2, "opt/ro/v2.bin", &v2_payload);
+
+        let pumice_bin = env!("CARGO_BIN_EXE_pumice");
+        let imp1 = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "import",
+                tar_v1.to_str().unwrap(),
+                "--name",
+                "app",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+                "--agent-bin",
+                fake_agent.to_str().unwrap(),
+                "--kernel",
+                fake_kernel.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(imp1.status.success());
+
+        let store = pumice_cas::ImageCasStore::open(&cas_dir).unwrap();
+        let man_v1 = store.get_image("app").unwrap();
+        let ro_entry = man_v1
+            .entries
+            .iter()
+            .find(|e| e.path.as_str() == "opt/ro")
+            .expect("opt/ro entry present in CAS manifest");
+        match ro_entry.kind {
+            pumice_cas::ImageEntryKind::Dir { mode } => {
+                assert_eq!(
+                    mode.bits(),
+                    0o555,
+                    "CAS manifest must preserve 0o555 dir mode"
+                );
+            }
+            _ => panic!("expected Dir entry for opt/ro"),
+        }
+
+        let d_v1 = pumice_cas::Digest::from_bytes(&v1_payload);
+        let d_v2 = pumice_cas::Digest::from_bytes(&v2_payload);
+        let d_shared = pumice_cas::Digest::from_bytes(&shared_payload);
+        assert_eq!(store.refcount(d_v1).unwrap(), 1);
+
+        // Overwrite with --force using v2.
+        let imp2 = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "import",
+                tar_v2.to_str().unwrap(),
+                "--name",
+                "app",
+                "--force",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+                "--agent-bin",
+                fake_agent.to_str().unwrap(),
+                "--kernel",
+                fake_kernel.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            imp2.status.success(),
+            "import --force failed: {}",
+            String::from_utf8_lossy(&imp2.stderr)
+        );
+        assert_eq!(store.refcount(d_v1).unwrap(), 0);
+        assert_eq!(store.refcount(d_v2).unwrap(), 1);
+        assert_eq!(store.refcount(d_shared).unwrap(), 1);
+
+        let gc_out = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "gc",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(gc_out.status.success());
+        let gc_val: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+        assert!(gc_val["removed_blobs"].as_u64().unwrap() >= 1);
+        assert!(!store.has_blob(d_v1));
+        assert!(store.has_blob(d_v2));
+        assert!(store.has_blob(d_shared));
+    }
+
+    #[test]
+    fn gc_prunes_orphaned_cas_manifest_and_concurrent_cli_imports_keep_exact_refcounts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let images_dir = tmp.path().join("images");
+        let cas_dir = tmp.path().join("image-cas");
+        let fake_agent = tmp.path().join("pumice-agent");
+        let fake_kernel = tmp.path().join("vmlinux");
+
+        fs::write(&fake_agent, b"\x7fELF-fake-static-pumice-agent").unwrap();
+        fs::set_permissions(&fake_agent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&fake_kernel, b"fake-vmlinux-kernel-image").unwrap();
+
+        let shared_payload = vec![0x6Au8; 4096];
+        let pumice_bin = env!("CARGO_BIN_EXE_pumice");
+
+        // Spawn 4 concurrent `pumice image import` OS processes against the same CAS store.
+        let mut children = Vec::new();
+        for idx in 0..4u8 {
+            let tar_path = tmp.path().join(format!("proc-{idx}.tar.gz"));
+            let unique_name = format!("app/proc-{idx}.bin");
+            let unique_data = vec![0x80 + idx; 1024 + usize::from(idx)];
+            build_layered_oci_tarball(
+                &tar_path,
+                &format!("demo/proc-{idx}:v1"),
+                &shared_payload,
+                &unique_name,
+                &unique_data,
+            );
+            let child = Command::new(pumice_bin)
+                .args([
+                    "--json",
+                    "image",
+                    "import",
+                    tar_path.to_str().unwrap(),
+                    "--name",
+                    &format!("proc-{idx}"),
+                    "--images-dir",
+                    images_dir.to_str().unwrap(),
+                    "--agent-bin",
+                    fake_agent.to_str().unwrap(),
+                    "--kernel",
+                    fake_kernel.to_str().unwrap(),
+                ])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            children.push(child);
+        }
+
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "concurrent import failed:\nstdout={}\nstderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let store = pumice_cas::ImageCasStore::open(&cas_dir).unwrap();
+        let d_shared = pumice_cas::Digest::from_bytes(&shared_payload);
+        assert_eq!(store.refcount(d_shared).unwrap(), 4);
+        assert_eq!(store.list_images().unwrap().len(), 4);
+
+        // Manually delete `proc-0` directory (without `pumice image rm`), then verify `image gc`
+        // prunes its orphaned CAS manifest and reclaims its unique blob while keeping `proc-1..3`.
+        fs::remove_dir_all(images_dir.join("proc-0")).unwrap();
+        let d_proc0 = pumice_cas::Digest::from_bytes(&vec![0x80u8; 1024]);
+        let gc_out = Command::new(pumice_bin)
+            .args([
+                "--json",
+                "image",
+                "gc",
+                "--images-dir",
+                images_dir.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(gc_out.status.success());
+        let gc_val: Value = serde_json::from_slice(&gc_out.stdout).unwrap();
+        assert_eq!(gc_val["remaining_images"], 3);
+        assert!(!store.has_blob(d_proc0));
+        assert!(store.has_blob(d_shared));
+        assert_eq!(store.refcount(d_shared).unwrap(), 3);
+    }
 }

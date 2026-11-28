@@ -315,12 +315,14 @@ impl ImageCasStore {
 
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         self.finalize_registration_unlocked(
-            name,
-            fs_type,
-            asset_dir,
-            counters.total_bytes,
-            chunks_map,
-            entries,
+            PendingManifest {
+                name,
+                fs_type,
+                asset_dir,
+                logical_bytes: counters.total_bytes,
+                chunks_map,
+                entries,
+            },
             &mut other_refcounts,
         )
     }
@@ -446,12 +448,14 @@ impl ImageCasStore {
         }
 
         self.finalize_registration_unlocked(
-            &input.name,
-            &input.fs_type,
-            input.asset_dir.as_deref(),
-            logical_bytes,
-            chunks_map,
-            entries,
+            PendingManifest {
+                name: &input.name,
+                fs_type: &input.fs_type,
+                asset_dir: input.asset_dir.as_deref(),
+                logical_bytes,
+                chunks_map,
+                entries,
+            },
             &mut other_refcounts,
         )
     }
@@ -542,6 +546,7 @@ impl ImageCasStore {
                     continue;
                 }
 
+                let mut shard_empty = true;
                 let items = fs::read_dir(&shard_path)
                     .map_err(|e| CasError::io(format!("read_dir {}", shard_path.display()), e))?;
                 for item_res in items {
@@ -550,14 +555,17 @@ impl ImageCasStore {
                     })?;
                     let item_path = item.path();
                     let Some(rest) = item.file_name().to_str().map(str::to_owned) else {
+                        shard_empty = false;
                         continue;
                     };
                     let full_hex = format!("{prefix}{rest}");
                     let Ok(digest) = Digest::from_hex(&full_hex) else {
+                        shard_empty = false;
                         continue;
                     };
                     if live_refcounts.contains_key(&digest) {
                         remaining_blobs = remaining_blobs.saturating_add(1);
+                        shard_empty = false;
                     } else {
                         let meta = match fs::symlink_metadata(&item_path) {
                             Ok(m) => m,
@@ -584,6 +592,9 @@ impl ImageCasStore {
                             }
                         }
                     }
+                }
+                if shard_empty {
+                    let _ = fs::remove_dir(&shard_path);
                 }
             }
         }
@@ -622,8 +633,8 @@ impl ImageCasStore {
             u64::try_from(live_refcounts.values().filter(|&&count| count > 1).count())
                 .unwrap_or(u64::MAX);
 
-        let (total_blobs, total_stored_bytes) = self.scan_disk_blobs_unlocked()?;
-        let unreferenced_blobs = total_blobs.saturating_sub(referenced_blobs);
+        let (total_blobs, total_stored_bytes, unreferenced_blobs) =
+            self.scan_disk_blobs_unlocked(&live_refcounts)?;
         let dedup_bytes_saved = total_logical_bytes.saturating_sub(referenced_stored_bytes);
 
         Ok(ImageStoreStats {
@@ -655,7 +666,7 @@ impl ImageCasStore {
         let path = self.blob_path(digest);
         let mut file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(f) => f,
@@ -669,6 +680,16 @@ impl ImageCasStore {
                 return Err(CasError::io(format!("open blob {}", path.display()), e));
             }
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| CasError::io(format!("stat blob {}", path.display()), e))?;
+        reject_special_file_type(&path, meta.file_type())?;
+        if !meta.is_file() {
+            return Err(CasError::UnsafePath(format!(
+                "blob path is not a regular file: {}",
+                path.display()
+            )));
+        }
         let mut data = Vec::new();
         file.read_to_end(&mut data)
             .map_err(|e| CasError::io(format!("read blob {}", path.display()), e))?;
@@ -751,8 +772,29 @@ impl ImageCasStore {
     fn put_blob_unlocked(&self, data: &[u8]) -> Result<Digest> {
         let digest = Digest::from_bytes(data);
         let dest = self.blob_path(digest);
-        if dest.is_file() {
-            return Ok(digest);
+        let expected_len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        match fs::symlink_metadata(&dest) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CasError::UnsafePath(format!(
+                        "refusing symlink at blob path {}",
+                        dest.display()
+                    )));
+                }
+                if meta.is_file() && meta.len() == expected_len {
+                    return Ok(digest);
+                }
+                if !meta.is_file() {
+                    return Err(CasError::UnsafePath(format!(
+                        "blob path is not a regular file: {}",
+                        dest.display()
+                    )));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(CasError::io(format!("stat blob {}", dest.display()), e));
+            }
         }
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -800,7 +842,7 @@ impl ImageCasStore {
         let path = self.manifest_path(name);
         let mut file = match OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
         {
             Ok(f) => f,
@@ -814,6 +856,16 @@ impl ImageCasStore {
                 ));
             }
         };
+        let meta = file
+            .metadata()
+            .map_err(|e| CasError::io(format!("stat image manifest {}", path.display()), e))?;
+        reject_special_file_type(&path, meta.file_type())?;
+        if !meta.is_file() {
+            return Err(CasError::UnsafePath(format!(
+                "image manifest path is not a regular file: {}",
+                path.display()
+            )));
+        }
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)
             .map_err(|e| CasError::io(format!("read image manifest {}", path.display()), e))?;
@@ -894,22 +946,16 @@ impl ImageCasStore {
         self.write_atomic_file_unlocked(&path, &encoded)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn finalize_registration_unlocked(
         &self,
-        name: &str,
-        fs_type: &str,
-        asset_dir: Option<&Path>,
-        logical_bytes: u64,
-        chunks_map: BTreeMap<Digest, u64>,
-        entries: Vec<ImageManifestEntry>,
+        pending: PendingManifest<'_>,
         other_refcounts: &mut BTreeMap<Digest, u64>,
     ) -> Result<ImageManifest> {
         let mut shared_blob_count: u64 = 0;
         let mut unique_blob_count: u64 = 0;
         let mut unique_stored_bytes: u64 = 0;
 
-        for (digest, &size) in &chunks_map {
+        for (digest, &size) in &pending.chunks_map {
             if other_refcounts.get(digest).copied().unwrap_or(0) > 0 {
                 shared_blob_count = shared_blob_count.saturating_add(1);
             } else {
@@ -917,26 +963,27 @@ impl ImageCasStore {
                 unique_stored_bytes = unique_stored_bytes.saturating_add(size);
             }
         }
-        let dedup_bytes_saved = logical_bytes.saturating_sub(unique_stored_bytes);
+        let dedup_bytes_saved = pending.logical_bytes.saturating_sub(unique_stored_bytes);
 
         let manifest = ImageManifest {
-            name: name.to_owned(),
-            fs_type: fs_type.to_owned(),
-            asset_dir: asset_dir
+            name: pending.name.to_owned(),
+            fs_type: pending.fs_type.to_owned(),
+            asset_dir: pending
+                .asset_dir
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            logical_bytes,
+            logical_bytes: pending.logical_bytes,
             unique_stored_bytes,
             shared_blob_count,
             unique_blob_count,
             dedup_bytes_saved,
-            chunks: chunks_map,
-            entries,
+            chunks: pending.chunks_map,
+            entries: pending.entries,
             created_at_unix_ms: now_unix_millis(),
         };
 
         let encoded = serde_json::to_vec_pretty(&manifest)?;
-        let manifest_path = self.manifest_path(name);
+        let manifest_path = self.manifest_path(pending.name);
         self.write_atomic_file_unlocked(&manifest_path, &encoded)?;
 
         for digest in manifest.chunks.keys() {
@@ -1102,12 +1149,16 @@ impl ImageCasStore {
         Ok(())
     }
 
-    fn scan_disk_blobs_unlocked(&self) -> Result<(u64, u64)> {
+    fn scan_disk_blobs_unlocked(
+        &self,
+        live_refcounts: &BTreeMap<Digest, u64>,
+    ) -> Result<(u64, u64, u64)> {
         let mut count: u64 = 0;
         let mut bytes: u64 = 0;
+        let mut unreferenced: u64 = 0;
         let blobs_root = self.root.join("blobs");
         if !blobs_root.is_dir() {
-            return Ok((0, 0));
+            return Ok((0, 0, 0));
         }
         let shards = fs::read_dir(&blobs_root)
             .map_err(|e| CasError::io(format!("read_dir {}", blobs_root.display()), e))?;
@@ -1134,19 +1185,31 @@ impl ImageCasStore {
                 let Some(rest) = item.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
-                if Digest::from_hex(&format!("{prefix}{rest}")).is_err() {
+                let Ok(digest) = Digest::from_hex(&format!("{prefix}{rest}")) else {
                     continue;
-                }
+                };
                 if let Ok(meta) = fs::symlink_metadata(item.path())
                     && meta.is_file()
                 {
                     count = count.saturating_add(1);
                     bytes = bytes.saturating_add(meta.len());
+                    if !live_refcounts.contains_key(&digest) {
+                        unreferenced = unreferenced.saturating_add(1);
+                    }
                 }
             }
         }
-        Ok((count, bytes))
+        Ok((count, bytes, unreferenced))
     }
+}
+
+struct PendingManifest<'a> {
+    name: &'a str,
+    fs_type: &'a str,
+    asset_dir: Option<&'a Path>,
+    logical_bytes: u64,
+    chunks_map: BTreeMap<Digest, u64>,
+    entries: Vec<ImageManifestEntry>,
 }
 
 #[derive(Debug, Default)]

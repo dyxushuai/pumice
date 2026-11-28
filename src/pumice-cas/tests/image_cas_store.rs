@@ -352,4 +352,99 @@ mod tests {
         assert_eq!(store.refcount(second_chunk_digest).unwrap(), 6);
         assert_eq!(store.list_images().unwrap().len(), 6);
     }
+
+    #[test]
+    fn stats_counts_unreferenced_blobs_accurately_and_heals_or_rejects_tampered_blobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cas_dir = tmp.path().join("image-cas");
+        let store = ImageCasStore::open(&cas_dir).unwrap();
+
+        let blob_a = b"alpha-chunk-payload".to_vec();
+        let blob_b = b"beta-chunk-payload".to_vec();
+        let digest_a = Digest::from_bytes(&blob_a);
+        let digest_b = Digest::from_bytes(&blob_b);
+
+        store
+            .register_rootfs_tree(&ImageTreeInput {
+                name: "img-a".to_owned(),
+                fs_type: "erofs".to_owned(),
+                asset_dir: None,
+                entries: vec![ImageInputEntry::File {
+                    path: RelPath::parse("a.txt").unwrap(),
+                    mode: EntryMode::regular_default(),
+                    data: blob_a.clone(),
+                }],
+            })
+            .unwrap();
+        store
+            .register_rootfs_tree(&ImageTreeInput {
+                name: "img-b".to_owned(),
+                fs_type: "erofs".to_owned(),
+                asset_dir: None,
+                entries: vec![ImageInputEntry::File {
+                    path: RelPath::parse("b.txt").unwrap(),
+                    mode: EntryMode::regular_default(),
+                    data: blob_b.clone(),
+                }],
+            })
+            .unwrap();
+
+        // Remove `img-a` so `blob_a` is unreferenced, and also delete `blob_b` from disk so
+        // `total_blobs == 1` while `referenced_blobs == 1` (must still report 1 unreferenced).
+        store.remove_image("img-a").unwrap();
+        let hex_b = digest_b.to_hex();
+        fs::remove_file(cas_dir.join("blobs").join(&hex_b[..2]).join(&hex_b[2..])).unwrap();
+
+        let st = store.stats().unwrap();
+        assert_eq!(st.unreferenced_blobs, 1);
+
+        // Truncating an existing blob on disk is healed when re-registering `img-b`.
+        let hex_a = digest_a.to_hex();
+        let path_a = cas_dir.join("blobs").join(&hex_a[..2]).join(&hex_a[2..]);
+        fs::write(&path_a, b"short").unwrap();
+        store
+            .register_rootfs_tree(&ImageTreeInput {
+                name: "img-a".to_owned(),
+                fs_type: "erofs".to_owned(),
+                asset_dir: None,
+                entries: vec![ImageInputEntry::File {
+                    path: RelPath::parse("a.txt").unwrap(),
+                    mode: EntryMode::regular_default(),
+                    data: blob_a.clone(),
+                }],
+            })
+            .unwrap();
+        assert_eq!(store.read_blob(digest_a).unwrap(), blob_a);
+
+        // Symlink placed at a blob path must be rejected rather than silently accepted.
+        let evil_target = tmp.path().join("evil-target");
+        fs::write(&evil_target, b"evil").unwrap();
+        let blob_c = b"gamma-chunk-payload".to_vec();
+        let hex_c = Digest::from_bytes(&blob_c).to_hex();
+        let path_c = cas_dir.join("blobs").join(&hex_c[..2]).join(&hex_c[2..]);
+        fs::create_dir_all(path_c.parent().unwrap()).unwrap();
+        symlink(&evil_target, &path_c).unwrap();
+        let err = store
+            .register_rootfs_tree(&ImageTreeInput {
+                name: "img-c".to_owned(),
+                fs_type: "erofs".to_owned(),
+                asset_dir: None,
+                entries: vec![ImageInputEntry::File {
+                    path: RelPath::parse("c.txt").unwrap(),
+                    mode: EntryMode::regular_default(),
+                    data: blob_c,
+                }],
+            })
+            .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)));
+
+        // Remove all images and run GC: empty shard directories under `blobs/` are pruned.
+        fs::remove_file(&path_c).unwrap();
+        store.remove_image("img-a").unwrap();
+        store.remove_image("img-b").unwrap();
+        let gc = store.gc().unwrap();
+        assert_eq!(gc.remaining_images, 0);
+        assert_eq!(gc.remaining_blobs, 0);
+        assert_eq!(fs::read_dir(cas_dir.join("blobs")).unwrap().count(), 0);
+    }
 }

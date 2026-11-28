@@ -523,33 +523,9 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
         serde_json::to_vec_pretty(&manifest_json)?,
     )?;
 
-    let backup_dir = if final_dir.exists() {
-        let backup = staging_parent.join("backup");
-        fs::rename(&final_dir, &backup).with_context(|| {
-            format!(
-                "failed to stage existing image directory {} for replacement",
-                final_dir.display()
-            )
-        })?;
-        Some(backup)
-    } else {
-        None
-    };
-    if let Err(err) = fs::rename(&out_dir, &final_dir) {
-        if let Some(backup) = backup_dir {
-            let _ = fs::rename(&backup, &final_dir);
-        }
-        return Err(err).with_context(|| {
-            format!(
-                "failed to install image directory {} -> {}",
-                out_dir.display(),
-                final_dir.display()
-            )
-        });
-    }
-
-    let canonical_dir = fs::canonicalize(&final_dir).unwrap_or(final_dir);
-    make_tree_owner_writable(&rootfs_dir);
+    let canonical_images_dir =
+        fs::canonicalize(&opts.images_dir).unwrap_or_else(|_| opts.images_dir.clone());
+    let canonical_dir = canonical_images_dir.join(&opts.name);
     let cas_dir = resolve_image_cas_dir(&opts.images_dir);
     let cas_store = ImageCasStore::open(&cas_dir)
         .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
@@ -568,6 +544,33 @@ pub fn import_oci_image(opts: &ImportOptions) -> Result<ImportedImageSummary> {
             )
         })?;
     let cas = cas_summary_from_manifest(cas_store.root(), &cas_manifest);
+
+    let backup_dir = if final_dir.exists() {
+        let backup = staging_parent.join("backup");
+        fs::rename(&final_dir, &backup).with_context(|| {
+            format!(
+                "failed to stage existing image directory {} for replacement",
+                final_dir.display()
+            )
+        })?;
+        Some(backup)
+    } else {
+        None
+    };
+    if let Err(err) = fs::rename(&out_dir, &final_dir) {
+        if let Some(backup) = backup_dir {
+            let _ = fs::rename(&backup, &final_dir);
+        } else {
+            let _ = cas_store.remove_image(&opts.name);
+        }
+        return Err(err).with_context(|| {
+            format!(
+                "failed to install image directory {} -> {}",
+                out_dir.display(),
+                final_dir.display()
+            )
+        });
+    }
 
     Ok(ImportedImageSummary {
         name: opts.name.clone(),
@@ -746,19 +749,27 @@ fn infer_stored_rootfs_fs(image_dir: &Path, rootfs: Option<&StoredManifestFile>)
 pub fn remove_image(images_dir: &Path, name: &str) -> Result<PathBuf> {
     validate_image_name(name)?;
     let dir = images_dir.join(name);
-    if !dir.exists() {
-        bail!("image '{name}' not found at {}", dir.display());
+    let dir_exists = fs::symlink_metadata(&dir).is_ok();
+    if dir_exists {
+        make_tree_owner_writable(&dir);
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("failed to remove image directory {}", dir.display()))?;
     }
-    fs::remove_dir_all(&dir)
-        .with_context(|| format!("failed to remove image directory {}", dir.display()))?;
+
     let cas_dir = resolve_image_cas_dir(images_dir);
+    let mut removed_cas = false;
     if cas_dir.join("manifests").is_dir() {
         let store = ImageCasStore::open(&cas_dir)
             .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
         match store.remove_image(name) {
-            Ok(_) | Err(CasError::ImageNotFound(_)) => {}
+            Ok(_) => removed_cas = true,
+            Err(CasError::ImageNotFound(_)) => {}
             Err(err) => return Err(err).context("failed to remove image CAS manifest"),
         }
+    }
+
+    if !dir_exists && !removed_cas {
+        bail!("image '{name}' not found at {}", dir.display());
     }
     Ok(dir)
 }
@@ -777,6 +788,32 @@ pub fn gc_images(images_dir: &Path) -> Result<ImageGcReport> {
     }
     let store = ImageCasStore::open(&cas_dir)
         .with_context(|| format!("failed to open image CAS store at {}", cas_dir.display()))?;
+
+    // Prune orphaned CAS manifests whose image directory under `images_dir` was deleted externally.
+    if images_dir.is_dir() {
+        let canonical_images_dir =
+            fs::canonicalize(images_dir).unwrap_or_else(|_| images_dir.to_path_buf());
+        for manifest in store
+            .list_images()
+            .context("failed to list image CAS manifests")?
+        {
+            if manifest.asset_dir.is_empty() {
+                continue;
+            }
+            let asset_path = Path::new(&manifest.asset_dir);
+            let belongs_to_images_dir =
+                asset_path.starts_with(&canonical_images_dir) || asset_path.starts_with(images_dir);
+            if belongs_to_images_dir && !asset_path.join("manifest.json").is_file() {
+                match store.remove_image(&manifest.name) {
+                    Ok(_) | Err(CasError::ImageNotFound(_)) => {}
+                    Err(err) => {
+                        return Err(err).context("failed to prune orphaned image CAS manifest");
+                    }
+                }
+            }
+        }
+    }
+
     let stats: ImageGcStats = store.gc().context("failed to garbage-collect image CAS")?;
     Ok(ImageGcReport {
         cas_dir: store.root().display().to_string(),
