@@ -27,6 +27,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Filter changed paths
         id: filter
@@ -36,6 +38,7 @@ jobs:
             rust:
               - 'src/pumice-*/**'
               - 'tools/pumice-bench/**'
+              - '.cargo/config.toml'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'deny.toml'
@@ -51,7 +54,7 @@ jobs:
   rust:
     name: Rust (fmt, clippy, deny, nextest)
     needs: changes
-    if: ${{ needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     env:
@@ -133,7 +136,7 @@ jobs:
   python:
     name: Python SDK (ruff, mypy, pytest, proto drift)
     needs: changes
-    if: ${{ needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' }}
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
@@ -165,6 +168,11 @@ jobs:
         run: |
           PYTHON_BIN=.venv/bin/python bash scripts/gen_proto.sh
           git diff --exit-code src/pumice/_proto
+          if [[ -n "$(git status --porcelain -- src/pumice/_proto)" ]]; then
+            echo "Untracked or uncommitted proto stub changes under src/pumice/_proto:" >&2
+            git status --short -- src/pumice/_proto >&2
+            exit 1
+          fi
 
   kvm-e2e:
     name: Live KVM E2E
@@ -204,6 +212,8 @@ jobs:
 
       - name: Run live KVM Rust E2E tests
         run: |
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+          export PUMICED_BIN="${TARGET_DIR}/debug/pumiced"
           cargo nextest run --no-fail-fast -j num-cpus \
             -p pumice-daemon \
             -p pumice-cli
@@ -212,17 +222,32 @@ jobs:
         run: |
           set -euo pipefail
           REPO_ROOT="$PWD"
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+          PUMICED_BIN="${TARGET_DIR}/debug/pumiced"
+          if [[ ! -x "${PUMICED_BIN}" ]]; then
+            echo "pumiced binary not found at ${PUMICED_BIN}" >&2
+            exit 1
+          fi
+
           TMP_DIR="$(mktemp -d)"
           DAEMON_PID=""
           CP_ID=""
 
           cleanup() {
+            local rc=$?
             set +e
+            if [[ $rc -ne 0 && -f "${TMP_DIR}/pumiced.log" ]]; then
+              echo "=== pumiced.log ===" >&2
+              cat "${TMP_DIR}/pumiced.log" >&2 || true
+            fi
             if [[ -n "${CP_ID}" && -S "${TMP_DIR}/pumiced.sock" ]]; then
-              (cd "${REPO_ROOT}/sdk/python" && PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
-                uv run python -c "import os; from pumice import PumiceClient; \
+              (cd "${REPO_ROOT}/sdk/python" && \
+                PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
+                PUMICE_CLEANUP_CP_ID="${CP_ID}" \
+                uv run --no-sync python -c "import os; from pumice import PumiceClient; \
                 c = PumiceClient(os.environ['PUMICE_LIVE_SOCKET']); \
-                c.remove_checkpoint('${CP_ID}', force=True, recursive=True); c.close()") || true
+                c.remove_checkpoint(os.environ['PUMICE_CLEANUP_CP_ID'], force=True, recursive=True); \
+                c.close()") || true
             fi
             if [[ -n "${DAEMON_PID}" ]]; then
               kill "${DAEMON_PID}" 2>/dev/null || true
@@ -232,7 +257,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          "${REPO_ROOT}/target/debug/pumiced" \
+          "${PUMICED_BIN}" \
             --socket "${TMP_DIR}/pumiced.sock" \
             --state-dir "${TMP_DIR}/state" \
             >"${TMP_DIR}/pumiced.log" 2>&1 &
@@ -241,14 +266,19 @@ jobs:
           cd "${REPO_ROOT}/sdk/python"
           uv sync --frozen --extra dev
 
-          CP_ID="$(PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" uv run python - <<'PY'
+          CP_ID="$(PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" PUMICE_DAEMON_PID="${DAEMON_PID}" uv run --no-sync python - <<'PY'
           import os
           import time
           from pumice import PumiceClient
 
           sock = os.environ["PUMICE_LIVE_SOCKET"]
+          daemon_pid = int(os.environ["PUMICE_DAEMON_PID"])
           deadline = time.monotonic() + 30.0
           while True:
+              try:
+                  os.kill(daemon_pid, 0)
+              except ProcessLookupError as exc:
+                  raise RuntimeError("pumiced exited prematurely before becoming ready") from exc
               try:
                   with PumiceClient(sock) as client:
                       caps = client.capabilities()
@@ -267,7 +297,7 @@ jobs:
 
           PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
           PUMICE_LIVE_CHECKPOINT="${CP_ID}" \
-            uv run pytest tests/test_live_kvm.py -v
+            uv run --no-sync pytest tests/test_live_kvm.py -v
 
   alls-green:
     name: CI Status
