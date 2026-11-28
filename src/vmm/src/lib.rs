@@ -541,7 +541,14 @@ impl Vmm {
             .as_kvm()
             .ok_or_else(|| VmmError::NotSupportedOnVmType(self.vm.type_name()))?;
         self.device_manager.kick_virtio_devices();
-        kvm_vm.resume_vcpus()?;
+        if self.instance_info.state == VmState::Paused {
+            // Every vCPU is already in `Vcpu::paused()` with `immediate_exit == 0`, so avoid
+            // `send_event` (`set_kvm_immediate_exit(1)` + `tgkill(SIGRTMIN)` + spurious `warn!`)
+            // and avoid blocking the VMM main thread behind vCPU thread scheduling.
+            kvm_vm.resume_vcpus_async();
+        } else {
+            kvm_vm.resume_vcpus()?;
+        }
         self.instance_info.state = VmState::Running;
         Ok(())
     }
@@ -572,7 +579,6 @@ impl Vmm {
         use crate::device_manager::{VirtioDevices, VirtioDevicesState};
         use crate::devices::virtio::transport::mmio::drain_eventfd;
         use crate::persist::{RollbackError, RollbackResult};
-        use crate::vstate::memory::GuestMemoryExtension;
 
         let start = std::time::Instant::now();
 
@@ -642,31 +648,24 @@ impl Vmm {
             };
             let bmp_us = t_bmp0.elapsed().as_micros();
 
-            // Discard private CoW pages via `MADV_DONTNEED` so dirty EPT SPTEs are zapped
-            // BEFORE `KVM_CLEAR_DIRTY_LOG`.
-            let t_rev0 = std::time::Instant::now();
-            let dirty_pages_discarded =
-                match kvm_vm.guest_memory().revert_dirty_pages(&dirty_bitmap) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        let _ = kvm_vm.finish_restore_vcpu_states();
-                        return Err(RollbackError::RevertMemory(err));
-                    }
-                };
-            let madv_us = t_rev0.elapsed().as_micros();
-            let t_clr0 = std::time::Instant::now();
-            if let Err(err) = kvm_vm.clear_dirty_log(&dirty_bitmap) {
-                let _ = kvm_vm.finish_restore_vcpu_states();
-                return Err(RollbackError::DirtyBitmap(err));
-            }
-            let clear_us = t_clr0.elapsed().as_micros();
-            let rev_us = t_rev0.elapsed().as_micros();
-
-            // Wait for overlapped vCPU state restoration (and SMP TSC sync) to complete BEFORE
-            // restoring KVM VM clock/irqchip state so KVM_SET_CLOCK preserves TSC offsets.
+            // Wait for vCPU register/MSR/XSAVE restoration (and SMP TSC sync) that overlapped
+            // with `take_dirty_bitmap_no_clear` so paused vCPU threads are free to assist with
+            // parallel file-backed memory rollback.
             let t_vcpu0 = std::time::Instant::now();
             kvm_vm.finish_restore_vcpu_states()?;
             let vcpu_us = t_vcpu0.elapsed().as_micros();
+
+            // Revert dirty CoW pages (vCPU threads + VMM thread in parallel) and zap EPT SPTEs
+            // BEFORE `KVM_CLEAR_DIRTY_LOG`.
+            let t_rev0 = std::time::Instant::now();
+            let dirty_pages_discarded = kvm_vm.revert_dirty_pages_parallel(&dirty_bitmap)?;
+            let madv_us = t_rev0.elapsed().as_micros();
+            let t_clr0 = std::time::Instant::now();
+            kvm_vm
+                .clear_dirty_log(&dirty_bitmap)
+                .map_err(RollbackError::DirtyBitmap)?;
+            let clear_us = t_clr0.elapsed().as_micros();
+            let rev_us = t_rev0.elapsed().as_micros();
 
             // Restore KVM VM state (PIT2, KVM clock, PIC master/slave, IOAPIC, allocator).
             let t_vm0 = std::time::Instant::now();

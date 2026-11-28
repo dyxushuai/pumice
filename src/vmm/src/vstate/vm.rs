@@ -459,6 +459,82 @@ impl KvmVm {
         Ok(())
     }
 
+    /// Reverts dirty guest memory pages in parallel across paused vCPU worker threads and the
+    /// calling VMM thread.
+    ///
+    /// Must only be called after [`Self::finish_restore_vcpu_states`] has confirmed every vCPU is
+    /// paused with an empty response channel.
+    pub fn revert_dirty_pages_parallel(
+        &self,
+        dirty_bitmap: &DirtyBitmap,
+    ) -> Result<u64, crate::persist::RollbackError> {
+        use crate::persist::RollbackError;
+        use crate::vstate::memory::{
+            MemoryRevertBatch, MemoryRevertSlice, revert_dirty_pages_with_workers,
+        };
+
+        let worker_count = self.vcpus_handles().len();
+        let mut wait_err: Option<RollbackError> = None;
+
+        let mem_res = revert_dirty_pages_with_workers(
+            self.guest_memory(),
+            dirty_bitmap,
+            worker_count,
+            |batch: &Arc<MemoryRevertBatch>,
+             ranges: &[(usize, usize)],
+             vmm_work: &mut dyn FnMut() -> Result<(), MemoryError>| {
+                if !ranges.is_empty() {
+                    let handles = self.vcpus_handles();
+                    for (handle, &(start, end)) in handles.iter().zip(ranges.iter()) {
+                        handle.send_event_paused(crate::VcpuEvent::RevertMemorySlice(
+                            MemoryRevertSlice {
+                                batch: Arc::clone(batch),
+                                start,
+                                end,
+                            },
+                        ));
+                    }
+                }
+
+                let vmm_res = vmm_work();
+
+                if !ranges.is_empty() {
+                    let handles = self.vcpus_handles();
+                    for handle in handles.iter().take(ranges.len()) {
+                        match handle
+                            .response_receiver()
+                            .recv_timeout(crate::RECV_TIMEOUT_SEC)
+                        {
+                            Ok(crate::VcpuResponse::RevertedMemorySlice) => {}
+                            Ok(crate::VcpuResponse::Error(err)) => {
+                                if wait_err.is_none() {
+                                    wait_err = Some(RollbackError::RestoreVcpuState(err));
+                                }
+                            }
+                            Ok(crate::VcpuResponse::NotAllowed(reason)) => {
+                                if wait_err.is_none() {
+                                    wait_err = Some(RollbackError::VcpuNotAllowed(reason));
+                                }
+                            }
+                            _ => {
+                                if wait_err.is_none() {
+                                    wait_err = Some(RollbackError::UnexpectedVcpuResponse);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                vmm_res
+            },
+        );
+
+        if let Some(err) = wait_err {
+            return Err(err);
+        }
+        mem_res.map_err(RollbackError::RevertMemory)
+    }
+
     /// Restores vCPU states in place across all paused vCPU threads.
     #[allow(dead_code)]
     pub fn restore_vcpu_states(

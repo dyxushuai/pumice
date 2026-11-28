@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, bail};
+use pumice_proto::wire::ExecStart;
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::console_client::ConsoleClient;
+use crate::console_client::{ConsoleClient, ExecWireEvent};
 use crate::vmm_proc::VmmProcess;
 
 /// A checkpoint-preloaded, paused standby Firecracker VMM with EPTs pre-faulted and `ctrl.sock`
@@ -157,7 +158,8 @@ impl SpareVmmPool {
 
         let Some(ref bin) = self.firecracker_bin else {
             bail!(
-                "firecracker binary not found (configure --firecracker-bin or PUMICE_FIRECRACKER_BIN)"
+                "firecracker binary not found (configure --firecracker-bin or \
+                 PUMICE_FIRECRACKER_BIN)"
             );
         };
         let workdir = self.alloc_workdir();
@@ -173,7 +175,8 @@ impl SpareVmmPool {
         }
         let Some(ref bin) = self.firecracker_bin else {
             bail!(
-                "firecracker binary not found (configure --firecracker-bin or PUMICE_FIRECRACKER_BIN)"
+                "firecracker binary not found (configure --firecracker-bin or \
+                 PUMICE_FIRECRACKER_BIN)"
             );
         };
         let workdir = self.sandboxes_dir.join(sandbox_id);
@@ -374,6 +377,7 @@ impl SpareVmmPool {
                 );
                 console.advance_epoch(spec.epoch_id).await;
                 console.ping(Duration::from_secs(5)).await?;
+                prewarm_exec_ept(&vmm, &console, spec.epoch_id).await?;
                 vmm.pause().await?;
                 Ok::<Arc<ConsoleClient>, anyhow::Error>(console)
             }
@@ -462,6 +466,42 @@ impl SpareVmmPool {
         self.sandboxes_dir
             .join(format!("vmm-{}", Uuid::new_v4().simple()))
     }
+}
+
+/// Best-effort guest `vfork` + `execve` warmup followed by an in-place rollback to `epoch_id`.
+///
+/// Faults read-only guest DRAM EPT entries (kernel, `pumice-agent`, libc, `/bin/sh`, `/bin/echo`)
+/// into KVM without triggering `FOLL_WRITE` CoW copies across sibling sandboxes, then reverts all
+/// dirty writes back to the exact checkpoint baseline before pausing the standby VMM.
+async fn prewarm_exec_ept(vmm: &VmmProcess, console: &ConsoleClient, epoch_id: u64) -> Result<()> {
+    if let Ok(mut exec) = console
+        .start_exec(ExecStart {
+            timeout_ms: 2_000,
+            cwd: "/".to_string(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "/bin/echo >/dev/null 2>&1 || true".to_string(),
+            ],
+            env: Vec::new(),
+            initial_data_credit: 0,
+        })
+        .await
+    {
+        let req_id = exec.req_id;
+        while let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_secs(2), exec.events.recv()).await
+        {
+            if matches!(ev, ExecWireEvent::Exit(_) | ExecWireEvent::Error(_, _)) {
+                break;
+            }
+        }
+        console.unregister_exec(req_id).await;
+    }
+    vmm.rollback(epoch_id).await?;
+    console.advance_epoch(epoch_id).await;
+    console.ping(Duration::from_secs(5)).await?;
+    Ok(())
 }
 
 #[cfg(test)]

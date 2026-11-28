@@ -844,7 +844,7 @@ impl Console {
         let mut progress = false;
         if (!self.device_ready
             || !self.pending_ctrl_events.is_empty()
-            || self.queues[CTRL_TXQ].len() > 0)
+            || !self.queues[CTRL_TXQ].is_empty())
             && (self.process_ctrl_tx()? || self.process_ctrl_rx()?)
         {
             progress = true;
@@ -1171,6 +1171,24 @@ impl VirtioDevice for Console {
 
     fn deactivate(&mut self) {
         self.device_state = DeviceState::Inactive;
+    }
+
+    fn kick(&mut self) {
+        if !self.is_activated() {
+            return;
+        }
+        // Only signal queues that actually have pending descriptors or queued host frames instead
+        // of blindly kicking all 6 queues and triggering spurious `spin_then_park` bursts.
+        match self.enable_guest_notifications_and_recheck_mask() {
+            Ok(pending_mask) => self.signal_pending_queues(pending_mask),
+            Err(_) => self.notify_queue_events(),
+        }
+        if self.queues[CTRL_RXQ].config.ready && !self.pending_ctrl_events.is_empty() {
+            let _ = self.queue_events[CTRL_RXQ].write(1);
+        }
+        if self.queues[CTRL_TXQ].config.ready && !self.queues[CTRL_TXQ].is_empty() {
+            let _ = self.queue_events[CTRL_TXQ].write(1);
+        }
     }
 
     fn _reset(&mut self) -> bool {
@@ -2047,7 +2065,7 @@ pub(crate) mod tests {
         // Signaling pending queues must kick PORT1_TXQ's eventfd (not PORT0_TXQ).
         h.console.signal_pending_queues(mask);
         assert_eq!(h.console.queue_events[PORT1_TXQ].read().unwrap(), 1);
-        assert!(h.console.queue_events[PORT0_TXQ].read().is_err());
+        h.console.queue_events[PORT0_TXQ].read().unwrap_err();
 
         // When an API request is pending, `spin_then_park` must return immediately without
         // waiting out the 50 ms spin window.
@@ -2059,5 +2077,33 @@ pub(crate) mod tests {
             start.elapsed() < Duration::from_millis(10),
             "spin_then_park should preempt immediately when API_REQUEST_PENDING is set"
         );
+    }
+
+    #[test]
+    fn test_console_kick_signals_only_pending_queues() {
+        let mem = single_region_mem_dirty_tracking(0x10_0000);
+        let mut h = TestConsoleHarness::new(&mem, true);
+
+        // Activated console with empty queues must not signal any eventfd on kick().
+        h.console.kick();
+        for (q_idx, evt) in h.console.queue_events.iter().enumerate().take(NUM_QUEUES) {
+            evt.read().expect_err(&format!(
+                "empty queue {q_idx} should not be signaled on kick"
+            ));
+        }
+
+        // Queue one pending TX descriptor on PORT0_TXQ and one pending control event on CTRL_RXQ.
+        let frame = make_wire_frame(0x02, 0, 1, b"ping");
+        h.push_tx_buf(PORT0_TXQ, 0, 0x62000, &frame);
+        h.console.pending_ctrl_events.push_back(vec![0u8; 8]);
+
+        h.console.kick();
+        assert_eq!(h.console.queue_events[PORT0_TXQ].read().unwrap(), 1);
+        assert_eq!(h.console.queue_events[CTRL_RXQ].read().unwrap(), 1);
+        for q_idx in [PORT0_RXQ, CTRL_TXQ, PORT1_RXQ, PORT1_TXQ] {
+            h.console.queue_events[q_idx]
+                .read()
+                .expect_err(&format!("idle queue {q_idx} should remain unsignaled"));
+        }
     }
 }

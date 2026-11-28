@@ -315,6 +315,13 @@ impl Vcpu {
                     )))
                     .expect("vcpu channel unexpectedly closed");
             }
+            Ok(VcpuEvent::RevertMemorySlice(_)) => {
+                self.response_sender
+                    .send(VcpuResponse::NotAllowed(String::from(
+                        "memory revert is unavailable while running",
+                    )))
+                    .expect("vcpu channel unexpectedly closed");
+            }
             Ok(VcpuEvent::Finish) => return VcpuRunState::Finished,
             // Unhandled exit of the other end.
             Err(TryRecvError::Disconnected) => {
@@ -430,6 +437,15 @@ impl Vcpu {
                         .expect("vcpu channel unexpectedly closed");
                 }
 
+                VcpuRunState::Paused
+            }
+            Ok(VcpuEvent::RevertMemorySlice(slice)) => {
+                crate::vstate::memory::execute_revert_copy_tasks(
+                    &slice.batch.tasks[slice.start..slice.end],
+                );
+                self.response_sender
+                    .send(VcpuResponse::RevertedMemorySlice)
+                    .expect("vcpu channel unexpectedly closed");
                 VcpuRunState::Paused
             }
             Ok(VcpuEvent::Finish) => VcpuRunState::Finished,
@@ -605,6 +621,9 @@ pub enum VcpuEvent {
     DumpCpuConfig,
     /// Event to restore the state of a paused Vcpu in place (skipping CPUID setup).
     RestoreState(Arc<crate::persist::MicrovmState>, usize),
+    /// Event to execute a disjoint slice of in-place file-backed copy/zero revert tasks on a
+    /// paused vCPU thread in parallel with the VMM thread during rollback.
+    RevertMemorySlice(crate::vstate::memory::MemoryRevertSlice),
 }
 
 /// List of responses that the Vcpu reports.
@@ -623,6 +642,8 @@ pub enum VcpuResponse {
     SavedState(Box<VcpuState>),
     /// Vcpu state was restored in place.
     RestoredState,
+    /// Paused vCPU finished its assigned slice of a parallel memory revert batch.
+    RevertedMemorySlice,
     /// Vcpu is in the state where CPU config is dumped.
     DumpedCpuConfig(Box<CpuConfiguration>),
 }
@@ -636,6 +657,7 @@ impl fmt::Debug for VcpuResponse {
             Exited(code) => write!(f, "VcpuResponse::Exited({:?})", code),
             SavedState(_) => write!(f, "VcpuResponse::SavedState"),
             RestoredState => write!(f, "VcpuResponse::RestoredState"),
+            RevertedMemorySlice => write!(f, "VcpuResponse::RevertedMemorySlice"),
             Error(err) => write!(f, "VcpuResponse::Error({:?})", err),
             NotAllowed(reason) => write!(f, "VcpuResponse::NotAllowed({})", reason),
             DumpedCpuConfig(_) => write!(f, "VcpuResponse::DumpedCpuConfig"),
@@ -918,11 +940,14 @@ pub(crate) mod tests {
             use crate::VcpuResponse::*;
             // Guard match with no wildcard to make sure we catch new enum variants.
             match self {
-                Paused | Resumed | RestoredState | Exited(_) => (),
+                Paused | Resumed | RestoredState | RevertedMemorySlice | Exited(_) => (),
                 Error(_) | NotAllowed(_) | SavedState(_) | DumpedCpuConfig(_) => (),
             };
             match (self, other) {
-                (Paused, Paused) | (Resumed, Resumed) | (RestoredState, RestoredState) => true,
+                (Paused, Paused)
+                | (Resumed, Resumed)
+                | (RestoredState, RestoredState)
+                | (RevertedMemorySlice, RevertedMemorySlice) => true,
                 (Exited(code), Exited(other_code)) => code == other_code,
                 (NotAllowed(_), NotAllowed(_))
                 | (SavedState(_), SavedState(_))
@@ -1290,6 +1315,57 @@ pub(crate) mod tests {
         let err = vcpu_exit_evt.read().unwrap_err();
         assert_eq!(err.raw_os_error().unwrap(), libc::EAGAIN);
 
+        vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
+    }
+
+    #[test]
+    fn test_vcpu_revert_memory_slice_paused_and_running() {
+        let (_vm, mut vcpu_handle, _exit_evt) = vcpu_configured_for_boot();
+        let mut src = vec![0x3au8; 8192];
+        let mut dst_copy = vec![0xffu8; 8192];
+        let mut dst_zero = vec![0xeeu8; 4096];
+
+        let batch = Arc::new(crate::vstate::memory::MemoryRevertBatch {
+            tasks: vec![
+                crate::vstate::memory::MemoryRevertCopyTask {
+                    src_ptr: src.as_ptr(),
+                    dst_ptr: dst_copy.as_mut_ptr(),
+                    len: dst_copy.len(),
+                },
+                crate::vstate::memory::MemoryRevertCopyTask {
+                    src_ptr: std::ptr::null(),
+                    dst_ptr: dst_zero.as_mut_ptr(),
+                    len: dst_zero.len(),
+                },
+            ],
+        });
+        let slice = crate::vstate::memory::MemoryRevertSlice {
+            batch: Arc::clone(&batch),
+            start: 0,
+            end: 2,
+        };
+
+        // While paused, RevertMemorySlice executes copy/zero tasks and acknowledges cleanly.
+        vcpu_handle.send_event_paused(VcpuEvent::RevertMemorySlice(slice.clone()));
+        assert_eq!(
+            vcpu_handle
+                .response_receiver()
+                .recv_timeout(RECV_TIMEOUT_SEC)
+                .unwrap(),
+            VcpuResponse::RevertedMemorySlice
+        );
+        assert_eq!(dst_copy, src);
+        assert!(dst_zero.iter().all(|&b| b == 0));
+
+        // While running, RevertMemorySlice is rejected with NotAllowed.
+        queue_event_expect_response(&mut vcpu_handle, VcpuEvent::Resume, VcpuResponse::Resumed);
+        queue_event_expect_response(
+            &mut vcpu_handle,
+            VcpuEvent::RevertMemorySlice(slice),
+            VcpuResponse::NotAllowed(String::new()),
+        );
+
+        let _ = &mut src;
         vcpu_handle.send_event(VcpuEvent::Finish).unwrap();
     }
 
