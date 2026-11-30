@@ -1,0 +1,537 @@
+name: Pumice CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      run_kvm_e2e:
+        description: "Run Live KVM E2E on self-hosted x64/kvm runner"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: pumice-ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      python: ${{ steps.filter.outputs.python }}
+      typescript: ${{ steps.filter.outputs.typescript }}
+      proto: ${{ steps.filter.outputs.proto }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed paths
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            rust:
+              - 'src/pumice-*/**'
+              - 'src/vmm/**'
+              - 'src/utils/**'
+              - 'src/seccompiler/**'
+              - 'src/acpi-tables/**'
+              - 'resources/seccomp/**'
+              - 'tools/pumice-bench/**'
+              - 'tools/pumice-assets/build-assets.sh'
+              - 'tools/pumice-assets/kernel*.fragment'
+              - '.cargo/config.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'deny.toml'
+              - 'rust-toolchain.toml'
+              - 'rustfmt.toml'
+              - '.github/workflows/pumice.yml'
+            python:
+              - 'sdk/python/**'
+              - '.github/workflows/pumice.yml'
+            typescript:
+              - 'sdk/typescript/**'
+              - '.github/workflows/pumice.yml'
+            proto:
+              - 'proto/**'
+
+  rust:
+    name: Rust (fmt, clippy, deny, nextest)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protoc and libseccomp
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: |
+          cargo fmt \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            -- --check
+
+      - name: Run clippy
+        run: |
+          cargo clippy \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            --all-targets -- -D warnings
+
+      - name: Check embedded VMM crate
+        run: cargo check -p pumice-vmm
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@cargo-deny
+
+      - name: Check advisories, bans, and licenses
+        run: cargo deny check advisories bans licenses
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Run tests with cargo-nextest
+        run: |
+          cargo nextest run --no-fail-fast -j num-cpus \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench
+
+  host-matrix:
+    name: Host Matrix (Btrfs/XFS FICLONE, Cgroup v2)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protoc and filesystem tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler btrfs-progs xfsprogs
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup mold linker
+        uses: rui314/setup-mold@v1
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify real Btrfs and XFS FICLONE reflink disks
+        run: |
+          set -euo pipefail
+          sudo modprobe btrfs || true
+          sudo modprobe xfs || true
+
+          WORK_IMG_DIR="${RUNNER_TEMP}/pumice-reflink-imgs"
+          BTRFS_MNT="${RUNNER_TEMP}/mnt-btrfs"
+          XFS_MNT="${RUNNER_TEMP}/mnt-xfs"
+          mkdir -p "${WORK_IMG_DIR}" "${BTRFS_MNT}" "${XFS_MNT}"
+
+          cleanup() {
+            set +e
+            sudo umount "${BTRFS_MNT}" 2>/dev/null || true
+            sudo umount "${XFS_MNT}" 2>/dev/null || true
+            rm -rf "${WORK_IMG_DIR}" "${BTRFS_MNT}" "${XFS_MNT}"
+          }
+          trap cleanup EXIT
+
+          truncate -s 256M "${WORK_IMG_DIR}/btrfs.img"
+          mkfs.btrfs -q "${WORK_IMG_DIR}/btrfs.img"
+          sudo mount -o loop "${WORK_IMG_DIR}/btrfs.img" "${BTRFS_MNT}"
+          sudo chown "$(id -u):$(id -g)" "${BTRFS_MNT}"
+          PUMICE_DISK_REFLINK_TEST_DIR="${BTRFS_MNT}" \
+            cargo test -p pumice-disk --test reflink_fs -- --nocapture
+
+          truncate -s 512M "${WORK_IMG_DIR}/xfs.img"
+          mkfs.xfs -q -m reflink=1,crc=1 "${WORK_IMG_DIR}/xfs.img"
+          sudo mount -o loop "${WORK_IMG_DIR}/xfs.img" "${XFS_MNT}"
+          sudo chown "$(id -u):$(id -g)" "${XFS_MNT}"
+          PUMICE_DISK_REFLINK_TEST_DIR="${XFS_MNT}" \
+            cargo test -p pumice-disk --test reflink_fs -- --nocapture
+
+      - name: Verify live delegated cgroup v2 governance (cpu, memory, optional io)
+        run: |
+          set -euo pipefail
+          CG_PARENT="/sys/fs/cgroup/pumice-ci"
+          CG_RUNNER="${CG_PARENT}/runner-leaf"
+          CG_SANDBOXES="${CG_PARENT}/sandboxes"
+          PROBE_FILE="${RUNNER_TEMP}/pumice-io-probe.bin"
+          : > "${PROBE_FILE}"
+
+          cleanup_cg() {
+            set +e
+            rm -f "${PROBE_FILE}"
+            sudo rmdir "${CG_RUNNER}" "${CG_SANDBOXES}" "${CG_PARENT}" 2>/dev/null || true
+          }
+          trap cleanup_cg EXIT
+
+          sudo mkdir -p "${CG_PARENT}" "${CG_RUNNER}" "${CG_SANDBOXES}"
+          for ctrl in cpu memory io; do
+            if grep -qw "${ctrl}" /sys/fs/cgroup/cgroup.controllers; then
+              echo "+${ctrl}" | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null || true
+              echo "+${ctrl}" | sudo tee "${CG_PARENT}/cgroup.subtree_control" >/dev/null || true
+            fi
+          done
+          sudo chown -R "$(id -u):$(id -g)" "${CG_PARENT}"
+
+          cargo test -p pumice-daemon --test cgroup_live_io --no-run
+          (
+            sudo sh -c 'echo "$1" > "$2"' _ "${BASHPID}" "${CG_RUNNER}/cgroup.procs"
+            PUMICE_CGROUP_ROOT="${CG_SANDBOXES}" \
+            PUMICE_REQUIRE_LIVE_CGROUP=1 \
+            PUMICE_CGROUP_IO_TEST_PATH="${PROBE_FILE}" \
+              cargo test -p pumice-daemon --test cgroup_live_io -- --nocapture
+          )
+
+  aarch64-cross:
+    name: ARM64 Cross-Check & Static Agent
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
+      CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protoc and ARM64 cross toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross cmake
+
+      - name: Setup Rust toolchain (ARM64 gnu + musl)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cross-check all Pumice crates for aarch64-unknown-linux-gnu
+        run: |
+          cargo check --target aarch64-unknown-linux-gnu \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            -p pumice-vmm
+
+      - name: Build & verify static musl pumice-agent (aarch64)
+        run: |
+          cargo build --release --target aarch64-unknown-linux-musl -p pumice-agent
+          bash -n tools/pumice-assets/build-assets.sh
+          python3 - <<'PY'
+          import pathlib, struct
+
+          path = pathlib.Path("build/cargo_target/aarch64-unknown-linux-musl/release/pumice-agent")
+          assert path.is_file(), f"missing built binary: {path}"
+          data = path.read_bytes()
+          assert len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1, "not ELF64-LE"
+          e_machine = struct.unpack_from("<H", data, 18)[0]
+          assert e_machine == 183, f"expected EM_AARCH64 (183), got {e_machine}"
+          e_phoff = struct.unpack_from("<Q", data, 32)[0]
+          e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+          for i in range(e_phnum):
+              p_type = struct.unpack_from("<I", data, e_phoff + i * e_phentsize)[0]
+              assert p_type != 3, "unexpected PT_INTERP in static musl pumice-agent"
+          print(f"Verified static ELF64 aarch64 pumice-agent ({len(data)} bytes)")
+          PY
+
+  python:
+    name: Python SDK (ruff, mypy, pytest, proto drift)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: sdk/python
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Install Python SDK dependencies
+        run: uv sync --frozen --extra dev
+
+      - name: Lint with ruff
+        run: uv run ruff check .
+
+      - name: Type-check with mypy
+        run: uv run mypy src tests
+
+      - name: Run pytest
+        run: uv run pytest
+
+      - name: Check Python proto stub drift
+        run: |
+          PYTHON_BIN=.venv/bin/python bash scripts/gen_proto.sh
+          git diff --exit-code src/pumice/_proto
+          if [[ -n "$(git status --porcelain -- src/pumice/_proto)" ]]; then
+            echo "Untracked or uncommitted proto stub changes under src/pumice/_proto:" >&2
+            git status --short -- src/pumice/_proto >&2
+            exit 1
+          fi
+
+  typescript:
+    name: TypeScript SDK (biome, tsc, node --test)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+
+      - name: Install TypeScript SDK dependencies
+        run: npm ci
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Type-check
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Run tests
+        run: npm test
+
+  kvm-e2e:
+    name: Live KVM E2E
+    needs: changes
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.run_kvm_e2e == true) ||
+      (vars.PUMICE_ENABLE_KVM_CI == 'true' &&
+       (needs.changes.outputs.rust == 'true' ||
+        needs.changes.outputs.python == 'true' ||
+        needs.changes.outputs.proto == 'true'))
+    runs-on: [self-hosted, linux, x64, kvm]
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@nextest
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          enable-cache: true
+          cache-dependency-glob: sdk/python/uv.lock
+
+      - name: Smoke-boot offline assets (ext4 and EROFS)
+        run: bash tools/pumice-assets/smoke-boot.sh --rootfs-fs both
+
+      - name: Build pumiced and pumice binaries
+        run: cargo build -p pumice-daemon -p pumice-cli
+
+      - name: Run live KVM Rust E2E tests
+        run: |
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+          export PUMICED_BIN="${TARGET_DIR}/debug/pumiced"
+          cargo nextest run --no-fail-fast -j num-cpus \
+            -p pumice-daemon \
+            -p pumice-cli
+
+      - name: Run live KVM Python SDK E2E tests
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])")"
+          PUMICED_BIN="${TARGET_DIR}/debug/pumiced"
+          if [[ ! -x "${PUMICED_BIN}" ]]; then
+            echo "pumiced binary not found at ${PUMICED_BIN}" >&2
+            exit 1
+          fi
+
+          TMP_DIR="$(mktemp -d)"
+          DAEMON_PID=""
+          CP_ID=""
+
+          cleanup() {
+            local rc=$?
+            set +e
+            if [[ $rc -ne 0 && -f "${TMP_DIR}/pumiced.log" ]]; then
+              echo "=== pumiced.log ===" >&2
+              cat "${TMP_DIR}/pumiced.log" >&2 || true
+            fi
+            if [[ -n "${CP_ID}" && -S "${TMP_DIR}/pumiced.sock" ]]; then
+              (cd "${REPO_ROOT}/sdk/python" && \
+                PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
+                PUMICE_CLEANUP_CP_ID="${CP_ID}" \
+                uv run --no-sync python -c "import os; from pumice import PumiceClient; \
+                c = PumiceClient(os.environ['PUMICE_LIVE_SOCKET']); \
+                c.remove_checkpoint(os.environ['PUMICE_CLEANUP_CP_ID'], force=True, recursive=True); \
+                c.close()") || true
+            fi
+            if [[ -n "${DAEMON_PID}" ]]; then
+              kill "${DAEMON_PID}" 2>/dev/null || true
+              wait "${DAEMON_PID}" 2>/dev/null || true
+            fi
+            rm -rf "${TMP_DIR}"
+          }
+          trap cleanup EXIT
+
+          "${PUMICED_BIN}" \
+            --socket "${TMP_DIR}/pumiced.sock" \
+            --state-dir "${TMP_DIR}/state" \
+            >"${TMP_DIR}/pumiced.log" 2>&1 &
+          DAEMON_PID=$!
+
+          cd "${REPO_ROOT}/sdk/python"
+          uv sync --frozen --extra dev
+
+          CP_ID="$(PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" PUMICE_DAEMON_PID="${DAEMON_PID}" uv run --no-sync python - <<'PY'
+          import os
+          import time
+          from pumice import PumiceClient
+
+          sock = os.environ["PUMICE_LIVE_SOCKET"]
+          daemon_pid = int(os.environ["PUMICE_DAEMON_PID"])
+          deadline = time.monotonic() + 30.0
+          while True:
+              try:
+                  os.kill(daemon_pid, 0)
+              except ProcessLookupError as exc:
+                  raise RuntimeError("pumiced exited prematurely before becoming ready") from exc
+              try:
+                  with PumiceClient(sock) as client:
+                      caps = client.capabilities()
+                      if not caps.kvm_available:
+                          raise RuntimeError("KVM unavailable in pumiced capabilities")
+                      with client.create(name="ci-live-base") as sb:
+                          cp = sb.checkpoint(name="ci-live-c0")
+                          print(cp.id)
+                      break
+              except Exception:
+                  if time.monotonic() >= deadline:
+                      raise
+                  time.sleep(0.25)
+          PY
+          )"
+
+          PUMICE_LIVE_SOCKET="${TMP_DIR}/pumiced.sock" \
+          PUMICE_LIVE_CHECKPOINT="${CP_ID}" \
+            uv run --no-sync pytest tests/test_live_kvm.py -v
+
+  alls-green:
+    name: CI Status
+    needs: [changes, rust, host-matrix, aarch64-cross, python, typescript]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check all required jobs succeeded
+        uses: re-actors/alls-green@release/v1
+        with:
+          allowed-skips: rust,host-matrix,aarch64-cross,python,typescript
+          jobs: ${{ toJSON(needs) }}

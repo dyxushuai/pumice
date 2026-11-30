@@ -1,0 +1,17 @@
+/build/
+target
+node_modules/
+sdk/typescript/dist/
+sdk/python/.venv/
+*.rs.bk
+*.iml
+.idea
+__pycache__
+*.pyc
+.vscode
+test_results/*
+tags
+*.core
+*.profraw
+.DS_Store
+*.bin

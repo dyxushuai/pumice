@@ -1,0 +1,47 @@
+[package]
+name = "pumice-vmm"
+version = "0.4.0"
+authors = ["Pumice Contributors", "Amazon Firecracker team <firecracker-devel@amazon.com>"]
+edition = "2024"
+build = "build.rs"
+description = "Embedded Linux/KVM microVM engine for Pumice, based on Firecracker with coalesced MADV_DONTNEED in-place rollback and epoch-fenced dual-port VirtioConsole."
+homepage = "https://github.com/dyxushuai/pumice"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+
+[[bin]]
+name = "pumice-vmm"
+bench = false
+
+[features]
+fuzzing = ["vmm/fuzzing"]
+gdb = ["vmm/gdb"]
+
+[dependencies]
+displaydoc = "0.2.6"
+event-manager = "0.4.2"
+libc = "0.2.186"
+micro_http = { git = "https://github.com/firecracker-microvm/micro-http" }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_derive = "1.0.136"
+serde_json = "1.0.150"
+thiserror = "2.0.18"
+utils = { path = "../utils" }
+vmm = { path = "../vmm" }
+vmm-sys-util = { version = "0.15.0", features = ["with-serde"] }
+
+[build-dependencies]
+seccompiler = { path = "../seccompiler" }
+serde = { version = "1.0.228" }
+serde_json = "1.0.150"
+
+[dev-dependencies]
+cargo_toml = "1.0.0"
+libc = "0.2.186"
+semver = "1.0.28"
+serde = { version = "1.0.228", features = ["derive"] }
+
+[lints]
+workspace = true

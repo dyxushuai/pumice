@@ -1,0 +1,92 @@
+[package]
+name = "vmm"
+version = "0.1.0"
+authors = ["Amazon Firecracker team <firecracker-devel@amazon.com>"]
+edition = "2024"
+license = "Apache-2.0"
+
+[lib]
+bench = false
+
+[features]
+default = []
+gdb = ["gdbstub", "gdbstub_arch"]
+fuzzing = []
+
+[dependencies]
+
+acpi_tables = { path = "../acpi-tables" }
+arrayvec = { version = "0.7.6" }
+aws-lc-rs = "1.17.0"
+base64 = "0.23.0"
+bitcode = { version = "0.6.9", features = ["serde"] }
+bitflags = "2.12.1"
+bitvec = { version = "1.0.1", features = ["atomic", "serde"] }
+byteorder = "1.5.0"
+crc32fast = "1.4.0"
+crc64 = "2.0.0"
+derive_more = { version = "2.1.1", default-features = false, features = [
+    "from",
+    "display",
+] }
+displaydoc = "0.2.6"
+event-manager = "0.4.2"
+gdbstub = { version = "0.7.10", optional = true }
+gdbstub_arch = { version = "0.3.3", optional = true }
+imago = { version = "0.2.6", default-features = false, features = ["sync"] }
+kvm-bindings = { version = "0.14.0", features = ["fam-wrappers", "serde"] }
+kvm-ioctls = "0.25.0"
+libc = "0.2.186"
+linux-loader = { version = "0.14.0", features = ["bzimage"] }
+log = { version = "0.4.31", features = ["std", "serde"] }
+memfd = "0.6.5"
+micro_http = { git = "https://github.com/firecracker-microvm/micro-http" }
+serde = { version = "1.0.228", features = ["derive", "rc"] }
+serde_json = "1.0.150"
+slab = "0.4.12"
+thiserror = "2.0.18"
+userfaultfd = "0.9.0"
+utils = { path = "../utils" }
+vfio-bindings = "0.6.2"
+vfio-ioctls = { version = "0.8.0", default-features = false, features = ["kvm"] }
+vhost = { version = "0.17.0", features = ["vhost-user-frontend"] }
+vm-allocator = { version = "0.1.4", features = ["serde"] }
+vm-memory = { version = "0.18.0", features = [
+    "backend-mmap",
+    "backend-bitmap",
+] }
+vm-superio = "0.8.2"
+vmm-sys-util = { version = "0.15.0", features = ["with-serde"] }
+zerocopy = { version = "0.8.50" }
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+vm-fdt = "0.3.0"
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false }
+device_tree = "1.1.0"
+itertools = "0.15.0"
+proptest = { version = "1.11.0", default-features = false, features = ["std"] }
+utils = { path = "../utils", features = ["test-utils"] }
+
+[target.'cfg(not(target_env = "musl"))'.dev-dependencies]
+seccompiler = { path = "../seccompiler" }
+
+[[bench]]
+name = "cpu_templates"
+harness = false
+
+[[bench]]
+name = "queue"
+harness = false
+
+[[bench]]
+name = "block_request"
+harness = false
+
+[[bench]]
+name = "memory_access"
+harness = false
+
+[lints]
+workspace = true

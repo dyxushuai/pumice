@@ -1,0 +1,304 @@
+//! Persistent disk and CAS workspace HTTP handlers.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use pumice_proto::v1::sandbox_service_server::SandboxService;
+use pumice_proto::v1::{
+    CloneDiskRequest, CreateDiskRequest, DeleteDiskRequest, DeleteWorkspaceBranchRequest,
+    GetDiskRequest, ListDisksRequest, ListWorkspaceBranchesRequest, RollbackDiskRequest,
+    SnapshotDiskRequest,
+};
+use tonic::Request as TonicRequest;
+
+use super::GatewayState;
+use super::convert::disk_clone_method_from_i32;
+use super::types::{
+    CloneDiskRequestJson, CreateDiskRequestJson, DeletedResponseJson, DiffWorkspaceRequestJson,
+    DiffWorkspaceResponseJson, DiskCloneResponseJson, DiskEnvelopeJson,
+    ForkWorkspaceBranchRequestJson, ForkWorkspaceBranchResponseJson, HttpGatewayError, JsonBody,
+    JsonResponse, ListDisksResponseJson, ListWorkspaceBranchesResponseJson,
+    MergeBackWorkspaceRequestJson, MergeBackWorkspaceResponseJson, OptionalJsonBody,
+    RollbackDiskRequestJson, SnapshotDiskRequestJson, SnapshotDiskResponseJson,
+    SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson,
+    SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson,
+};
+
+pub(super) async fn handle_list_disks(
+    State(state): State<GatewayState>,
+) -> Result<JsonResponse<ListDisksResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .list_disks(TonicRequest::new(ListDisksRequest {}))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(ListDisksResponseJson {
+        disks: resp.disks.into_iter().map(Into::into).collect(),
+    }))
+}
+
+pub(super) async fn handle_create_disk(
+    State(state): State<GatewayState>,
+    OptionalJsonBody(body): OptionalJsonBody<CreateDiskRequestJson>,
+) -> Result<(StatusCode, JsonResponse<DiskEnvelopeJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .create_disk(TonicRequest::new(CreateDiskRequest {
+            id: body.id,
+            size_bytes: body.size_bytes,
+            label: body.label,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk = resp.disk.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "CreateDisk response omitted disk metadata",
+        )
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        JsonResponse(DiskEnvelopeJson { disk: disk.into() }),
+    ))
+}
+
+pub(super) async fn handle_get_disk(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Result<JsonResponse<DiskEnvelopeJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .get_disk(TonicRequest::new(GetDiskRequest { disk_id: id }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk = resp.disk.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "GetDisk response omitted disk metadata",
+        )
+    })?;
+    Ok(JsonResponse(DiskEnvelopeJson { disk: disk.into() }))
+}
+
+pub(super) async fn handle_delete_disk(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+) -> Result<JsonResponse<DeletedResponseJson>, HttpGatewayError> {
+    state
+        .service
+        .delete_disk(TonicRequest::new(DeleteDiskRequest { disk_id: id }))
+        .await
+        .map_err(HttpGatewayError::from)?;
+    Ok(JsonResponse(DeletedResponseJson { deleted: true }))
+}
+
+pub(super) async fn handle_snapshot_disk(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    OptionalJsonBody(body): OptionalJsonBody<SnapshotDiskRequestJson>,
+) -> Result<(StatusCode, JsonResponse<SnapshotDiskResponseJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .snapshot_disk(TonicRequest::new(SnapshotDiskRequest {
+            disk_id: id,
+            snapshot_id: body.snapshot_id,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk_resp = state
+        .service
+        .get_disk(TonicRequest::new(GetDiskRequest {
+            disk_id: resp.disk_id,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk = disk_resp.disk.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "GetDisk response omitted disk metadata",
+        )
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        JsonResponse(SnapshotDiskResponseJson {
+            disk: disk.into(),
+            snapshot_id: resp.snapshot_id,
+            clone_method: disk_clone_method_from_i32(resp.clone_method),
+        }),
+    ))
+}
+
+pub(super) async fn handle_clone_disk(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    OptionalJsonBody(body): OptionalJsonBody<CloneDiskRequestJson>,
+) -> Result<(StatusCode, JsonResponse<DiskCloneResponseJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .clone_disk(TonicRequest::new(CloneDiskRequest {
+            source_disk_id: id,
+            source_snapshot_id: body.source_snapshot_id,
+            new_disk_id: body.new_disk_id,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk = resp.disk.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "CloneDisk response omitted disk metadata",
+        )
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        JsonResponse(DiskCloneResponseJson {
+            disk: disk.into(),
+            clone_method: disk_clone_method_from_i32(resp.clone_method),
+        }),
+    ))
+}
+
+pub(super) async fn handle_rollback_disk(
+    State(state): State<GatewayState>,
+    Path(id): Path<String>,
+    JsonBody(body): JsonBody<RollbackDiskRequestJson>,
+) -> Result<JsonResponse<DiskCloneResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .rollback_disk(TonicRequest::new(RollbackDiskRequest {
+            disk_id: id,
+            snapshot_id: body.snapshot_id,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let disk = resp.disk.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "RollbackDisk response omitted disk metadata",
+        )
+    })?;
+    Ok(JsonResponse(DiskCloneResponseJson {
+        disk: disk.into(),
+        clone_method: disk_clone_method_from_i32(resp.clone_method),
+    }))
+}
+
+pub(super) async fn handle_list_workspace_branches(
+    State(state): State<GatewayState>,
+) -> Result<JsonResponse<ListWorkspaceBranchesResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .list_workspace_branches(TonicRequest::new(ListWorkspaceBranchesRequest {}))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(ListWorkspaceBranchesResponseJson {
+        branches: resp.branches.into_iter().map(Into::into).collect(),
+    }))
+}
+
+pub(super) async fn handle_snapshot_workspace(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<SnapshotWorkspaceRequestJson>,
+) -> Result<(StatusCode, JsonResponse<SnapshotWorkspaceResponseJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .snapshot_workspace(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok((StatusCode::CREATED, JsonResponse(resp.into())))
+}
+
+pub(super) async fn handle_fork_workspace_branch(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<ForkWorkspaceBranchRequestJson>,
+) -> Result<(StatusCode, JsonResponse<ForkWorkspaceBranchResponseJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .fork_workspace_branch(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok((
+        StatusCode::CREATED,
+        JsonResponse(ForkWorkspaceBranchResponseJson {
+            branch: resp.branch.map(Into::into),
+        }),
+    ))
+}
+
+pub(super) async fn handle_delete_workspace_branch(
+    State(state): State<GatewayState>,
+    Path(branch): Path<String>,
+) -> Result<JsonResponse<DeletedResponseJson>, HttpGatewayError> {
+    let branch = branch.strip_prefix('/').unwrap_or(&branch).to_string();
+    state
+        .service
+        .delete_workspace_branch(TonicRequest::new(DeleteWorkspaceBranchRequest { branch }))
+        .await
+        .map_err(HttpGatewayError::from)?;
+    Ok(JsonResponse(DeletedResponseJson { deleted: true }))
+}
+
+pub(super) async fn handle_diff_workspace(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<DiffWorkspaceRequestJson>,
+) -> Result<JsonResponse<DiffWorkspaceResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .diff_workspace(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(resp.into()))
+}
+
+pub(super) async fn handle_sync_workspace_to(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<SyncWorkspaceToRequestJson>,
+) -> Result<JsonResponse<SyncWorkspaceToResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .sync_workspace_to_sandbox(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(resp.into()))
+}
+
+pub(super) async fn handle_sync_workspace_from(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<SyncWorkspaceFromRequestJson>,
+) -> Result<JsonResponse<SyncWorkspaceFromResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .sync_workspace_from_sandbox(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(resp.into()))
+}
+
+pub(super) async fn handle_merge_back_workspace(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<MergeBackWorkspaceRequestJson>,
+) -> Result<JsonResponse<MergeBackWorkspaceResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .merge_back_workspace(TonicRequest::new(body.into()))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(resp.into()))
+}

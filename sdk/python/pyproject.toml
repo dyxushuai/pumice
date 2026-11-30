@@ -1,0 +1,51 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pumice-py"
+version = "0.4.0"
+description = "Thin sync & async Python gRPC SDK for the Pumice microVM fork/rollback sandbox engine."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = [
+    "grpcio>=1.62.0",
+    "protobuf>=5.26.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "grpcio-tools>=1.62.0",
+    "mypy>=1.14.0",
+    "pytest>=8.0.0",
+    "pytest-asyncio>=0.23.0",
+    "ruff>=0.9.0",
+    "types-protobuf>=5.26.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pumice"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["src/pumice/_proto"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+exclude = ["^src/pumice/_proto/"]
+
+[[tool.mypy.overrides]]
+module = ["pumice._proto.*", "grpc", "grpc.*"]
+ignore_missing_imports = true
