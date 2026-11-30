@@ -4,9 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::delta::{SyncOptions, SyncStats, diff_affected_paths};
-use crate::diff::TreeDiff;
+use crate::diff::{DiffEntry, TreeDiff};
 use crate::error::{CasError, DriftReason, HostDriftConflict, Result};
 use crate::host_fs::{canonicalize_root, walk_host_dir_safe};
+use crate::merge_guard::{
+    MergeSecurityWarning, classify_high_risk_diff, ensure_no_unsafe_git_paths,
+};
 use crate::object::FlatEntry;
 use crate::patch::UnifiedDiffOptions;
 use crate::path_guard::validate_complete_tree;
@@ -115,6 +118,8 @@ pub struct MergeBackOptions {
     pub diff_options: UnifiedDiffOptions,
     /// Directory/file names ignored when scanning the host directory for drift (default: `.git`).
     pub ignore_names: BTreeSet<String>,
+    /// Allow merge-back changes touching high-risk host auto-execution surfaces (default: `false`).
+    pub allow_high_risk_paths: bool,
 }
 
 impl Default for MergeBackOptions {
@@ -127,6 +132,7 @@ impl Default for MergeBackOptions {
             limits: CasLimits::default(),
             diff_options: UnifiedDiffOptions::default(),
             ignore_names,
+            allow_high_risk_paths: false,
         }
     }
 }
@@ -146,6 +152,8 @@ pub struct MergeBackPlan {
     pub drift_conflicts: Vec<HostDriftConflict>,
     /// Host modifications disjoint from `diff` (preserved under `FailOnConflict`).
     pub non_conflicting_drift: Vec<HostDriftConflict>,
+    /// High-risk host auto-execution path warnings detected in `diff`.
+    pub security_warnings: Vec<MergeSecurityWarning>,
 }
 
 /// Result returned after safely applying a merge-back plan to a host directory.
@@ -153,6 +161,8 @@ pub struct MergeBackPlan {
 pub struct MergeBackResult {
     /// Review plan that was executed.
     pub plan: MergeBackPlan,
+    /// High-risk host auto-execution path warnings from `plan`.
+    pub security_warnings: Vec<MergeSecurityWarning>,
     /// Filesystem sync statistics.
     pub sync: SyncStats,
 }
@@ -383,6 +393,7 @@ impl WorkspaceStore {
         BTreeMap<RelPath, FlatEntry>,
     )> {
         let target_entries = self.objects().flatten_tree(target_tree)?;
+        ensure_no_unsafe_git_paths(target_entries.keys())?;
         validate_complete_tree(&target_entries, &options.limits, options.git_dir_policy)?;
 
         let canonical_host = canonicalize_root(host_dir)?;
@@ -390,6 +401,8 @@ impl WorkspaceStore {
         let base_entries = self.objects().flatten_tree(base_tree)?;
 
         let diff = self.diff_trees(base_tree, target_tree)?;
+        ensure_no_unsafe_git_paths(diff.entries.iter().map(DiffEntry::path))?;
+        let security_warnings = classify_high_risk_diff(&diff.entries);
         let patch = self.render_unified_diff(&diff, &options.diff_options)?;
         let target_paths = diff_affected_paths(&diff.entries);
 
@@ -434,6 +447,7 @@ impl WorkspaceStore {
             patch,
             drift_conflicts,
             non_conflicting_drift,
+            security_warnings,
         };
         Ok((plan, canonical_host, host_entries))
     }
@@ -446,8 +460,10 @@ impl WorkspaceStore {
     ///
     /// # Errors
     ///
-    /// Returns [`CasError::HostDrift`] if host drift violates `options.drift_policy`, or
-    /// security/I/O errors on invalid paths or symlinks.
+    /// Returns [`CasError::UnsafeMergePath`] for `.git` paths,
+    /// [`CasError::HighRiskMergeBlocked`] if high-risk paths are touched without
+    /// `options.allow_high_risk_paths`, [`CasError::HostDrift`] if host drift violates
+    /// `options.drift_policy`, or security/I/O errors on invalid paths or symlinks.
     pub fn merge_back_to_directory(
         &self,
         base_tree: Digest,
@@ -457,6 +473,12 @@ impl WorkspaceStore {
     ) -> Result<MergeBackResult> {
         let (plan, canonical_host, host_entries) =
             self.plan_merge_back_with_host(base_tree, target_tree, host_dir.as_ref(), options)?;
+
+        if !options.allow_high_risk_paths && !plan.security_warnings.is_empty() {
+            return Err(CasError::HighRiskMergeBlocked {
+                warnings: plan.security_warnings,
+            });
+        }
 
         match options.drift_policy {
             DriftPolicy::FailOnConflict => {
@@ -487,7 +509,12 @@ impl WorkspaceStore {
         let sync =
             self.apply_delta_plan_to_dir(&canonical_host, &delta_plan, &sync_opts, host_overrides)?;
 
-        Ok(MergeBackResult { plan, sync })
+        let security_warnings = plan.security_warnings.clone();
+        Ok(MergeBackResult {
+            plan,
+            security_warnings,
+            sync,
+        })
     }
 }
 

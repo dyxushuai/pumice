@@ -2,6 +2,7 @@
 
 use std::io;
 
+use crate::merge_guard::MergeSecurityWarning;
 use crate::types::RelPath;
 
 /// Convenience result alias for `pumice-cas` operations.
@@ -70,6 +71,22 @@ pub enum CasError {
     /// A path attempted to access or overwrite a protected directory such as `.git`.
     #[error("protected path rejected: {0}")]
     ProtectedPath(String),
+
+    /// A merge-back path violated mandatory safety protections (such as targeting `.git`).
+    #[error("unsafe merge-back path `{path}`: {reason}")]
+    UnsafeMergePath {
+        /// Workspace-relative path that was rejected.
+        path: RelPath,
+        /// Human-readable reason the path was rejected.
+        reason: String,
+    },
+
+    /// Merge-back was blocked because target changes touch high-risk host auto-execution surfaces.
+    #[error("merge-back blocked on {} high-risk path(s)", warnings.len())]
+    HighRiskMergeBlocked {
+        /// Security warnings for the high-risk paths in the merge-back diff.
+        warnings: Vec<MergeSecurityWarning>,
+    },
 
     /// An ingest or delta operation exceeded configured byte, file, or depth limits.
     #[error("resource limit exceeded: {0}")]

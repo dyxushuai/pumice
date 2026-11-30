@@ -248,6 +248,32 @@ impl ObjectStore {
         self.object_path("blobs", digest).is_file()
     }
 
+    /// Verify a blob exists on disk as a non-symlink regular file and return its byte size.
+    ///
+    /// Caller must hold at least a shared store lock.
+    pub(crate) fn blob_size_unlocked(&self, digest: Digest) -> Result<u64> {
+        let path = self.object_path("blobs", digest);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(CasError::UnsafePath(format!(
+                        "blob object {} is not a regular file",
+                        path.display()
+                    )));
+                }
+                Ok(meta.len())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(CasError::ObjectNotFound {
+                kind: "blob",
+                digest: digest.to_hex(),
+            }),
+            Err(e) => Err(CasError::io(
+                format!("stat blob object {}", path.display()),
+                e,
+            )),
+        }
+    }
+
     /// Read and SHA-256 verify a blob from disk.
     ///
     /// # Errors

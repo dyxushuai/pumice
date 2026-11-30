@@ -727,7 +727,7 @@ impl WorkspaceStore {
         self.objects.gc_unlocked(&commit_roots, extra_trees)
     }
 
-    fn optional_branch_parent(&self, branch: &BranchName) -> Result<Vec<Digest>> {
+    pub(crate) fn optional_branch_parent(&self, branch: &BranchName) -> Result<Vec<Digest>> {
         match self.branch_head(branch) {
             Ok(head) => Ok(vec![head]),
             Err(CasError::BranchNotFound(_)) => Ok(Vec::new()),
@@ -778,7 +778,7 @@ impl WorkspaceStore {
         res
     }
 
-    fn write_branch_ref(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
+    pub(crate) fn write_branch_ref(&self, name: &BranchName, commit_id: Digest) -> Result<()> {
         let dest = self.branch_path(name);
         let seq = REF_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let tmp = self
