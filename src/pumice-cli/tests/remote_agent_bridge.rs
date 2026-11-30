@@ -1,0 +1,1449 @@
+#![allow(clippy::tests_outside_test_module)]
+
+//! Integration tests for Wave 3 Remote Agent CLI & Stdio-to-HTTP MCP Bridge:
+//! - `pumice mcp --remote-url ... --token ...` against an in-process `HttpGatewayServer`
+//! - `pumice mcp --profile agent` local UDS 7-tool surface
+//! - `pumice workspace push --remote ...` / `pull --remote ...` / `merge-back --remote ...`
+//!   incremental sync, `--dry-run`, `.git` hard block, and Host-RCE `--allow-high-risk` gating.
+
+mod common;
+
+use std::collections::{BTreeSet, HashMap};
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::Parser;
+use common::MockServer;
+use pumice_cas::{BranchName, Digest, IngestOptions};
+use pumice_daemon::config::{CliArgs, DaemonConfig};
+use pumice_daemon::console_client::ConsoleClient;
+use pumice_daemon::http_gateway::HttpGatewayServer;
+use pumice_daemon::server::DaemonServer;
+use pumice_proto::wire::{
+    CopyAck, CopyDirection, CopyDone, CopyStart, ErrorCode, ErrorPayload, ExecExit, ExecExitStatus,
+    ExecStart, FLAG_EOF, FLAG_NONE, Frame, MsgType,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{Mutex, oneshot};
+
+fn pumice_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_pumice")
+}
+
+fn make_daemon_config(tmp: &TempDir) -> DaemonConfig {
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state = tmp.path().join("state");
+    let assets = tmp.path().join("assets");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--assets-dir",
+        assets.to_str().unwrap(),
+        "--spare-pool-size",
+        "0",
+        "--disable-prewarm",
+    ]);
+    DaemonConfig::from_cli(cli)
+}
+
+async fn spawn_gateway(
+    tmp: &TempDir,
+    operator_token: &str,
+) -> (
+    SocketAddr,
+    Arc<pumice_daemon::sandbox::SandboxManager>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let bound = DaemonServer::bind(make_daemon_config(tmp)).unwrap();
+    let mgr = Arc::clone(bound.manager());
+    let server = HttpGatewayServer::bind_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&mgr),
+        Some(operator_token.to_owned()),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let (tx, rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        drop(bound);
+        server
+            .serve_with_shutdown(async move {
+                let _ = rx.await;
+            })
+            .await
+            .unwrap();
+    });
+    (addr, mgr, tx, join)
+}
+
+async fn send_gateway_json(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (u16, Value) {
+    let payload = body.map(|v| serde_json::to_vec(&v).unwrap());
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if let Some(ref bytes) = payload {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", bytes.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if let Some(ref bytes) = payload {
+        stream.write_all(bytes).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let hdr_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let hdr_str = std::str::from_utf8(&raw[..hdr_end]).unwrap();
+    let status = hdr_str
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    let body_bytes = &raw[hdr_end + 4..];
+    let val = serde_json::from_slice(body_bytes).unwrap_or(Value::Null);
+    (status, val)
+}
+
+async fn read_wire_frame(conn: &mut UnixStream, buf: &mut Vec<u8>) -> Option<Frame> {
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some((frame, consumed)) = Frame::decode_stream(buf).unwrap() {
+            buf.drain(..consumed);
+            return Some(frame);
+        }
+        let n = conn.read(&mut tmp).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+async fn write_wire_frame(conn: &mut UnixStream, frame: Frame) {
+    conn.write_all(&frame.encode().unwrap()).await.unwrap();
+}
+
+#[derive(Clone)]
+struct StoredFile {
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+async fn spawn_mock_guest_console(sock_path: &Path) -> tokio::task::JoinHandle<()> {
+    let listener = UnixListener::bind(sock_path).unwrap();
+    let files: Arc<Mutex<HashMap<String, StoredFile>>> = Arc::new(Mutex::new(HashMap::new()));
+    tokio::spawn(async move {
+        let Ok((mut conn, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = Vec::new();
+        let mut uploads: HashMap<u64, (CopyStart, Vec<u8>)> = HashMap::new();
+        while let Some(frame) = read_wire_frame(&mut conn, &mut buf).await {
+            let ep = frame.header.epoch_id;
+            let req_id = frame.header.req_id;
+            match frame.header.msg_type {
+                MsgType::ExecStart => {
+                    let req = ExecStart::decode(&frame.payload).unwrap();
+                    let out = format!("exec:{}", req.argv.join(" "));
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_NONE, ep, req_id, out.into_bytes())
+                            .unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStdout, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                    )
+                    .await;
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(MsgType::ExecStderr, FLAG_EOF, ep, req_id, vec![]).unwrap(),
+                    )
+                    .await;
+                    let exit = ExecExit {
+                        exit_code: 0,
+                        signal: 0,
+                        status: ExecExitStatus::Exited,
+                        duration_ms: 4,
+                        error_message: String::new(),
+                    };
+                    write_wire_frame(
+                        &mut conn,
+                        Frame::new(
+                            MsgType::ExecExit,
+                            FLAG_NONE,
+                            ep,
+                            req_id,
+                            exit.encode().unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .await;
+                }
+                MsgType::CopyStart => {
+                    let start = CopyStart::decode(&frame.payload).unwrap();
+                    match start.direction {
+                        CopyDirection::HostToGuest => {
+                            let ack = CopyAck {
+                                initial_credit: 256 * 1024,
+                                accepted_size: 0,
+                                mode: 0,
+                            };
+                            uploads.insert(req_id, (start, Vec::new()));
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                        CopyDirection::GuestToHost => {
+                            let found = files.lock().await.get(&start.guest_path).cloned();
+                            let Some(entry) = found else {
+                                let err = ErrorPayload {
+                                    code: ErrorCode::NotFound,
+                                    message: "not found".to_owned(),
+                                };
+                                write_wire_frame(
+                                    &mut conn,
+                                    Frame::new(
+                                        MsgType::Error,
+                                        FLAG_NONE,
+                                        ep,
+                                        req_id,
+                                        err.encode().unwrap(),
+                                    )
+                                    .unwrap(),
+                                )
+                                .await;
+                                continue;
+                            };
+                            let ack = CopyAck {
+                                initial_credit: 0,
+                                accepted_size: entry.bytes.len() as u64,
+                                mode: entry.mode,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyAck, FLAG_NONE, ep, req_id, ack.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(
+                                    MsgType::CopyChunk,
+                                    FLAG_NONE,
+                                    ep,
+                                    req_id,
+                                    entry.bytes.clone(),
+                                )
+                                .unwrap(),
+                            )
+                            .await;
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyChunk, FLAG_EOF, ep, req_id, vec![])
+                                    .unwrap(),
+                            )
+                            .await;
+                            let done = CopyDone {
+                                bytes_transferred: entry.bytes.len() as u64,
+                                files_transferred: 1,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                MsgType::CopyChunk => {
+                    if let Some((_start, data)) = uploads.get_mut(&req_id) {
+                        data.extend_from_slice(&frame.payload);
+                        if (frame.header.flags & FLAG_EOF) != 0 {
+                            let (start, data) = uploads.remove(&req_id).unwrap();
+                            let bytes_len = data.len() as u64;
+                            files.lock().await.insert(
+                                start.guest_path,
+                                StoredFile {
+                                    bytes: data,
+                                    mode: if start.mode == 0 { 0o644 } else { start.mode },
+                                },
+                            );
+                            let done = CopyDone {
+                                bytes_transferred: bytes_len,
+                                files_transferred: 1,
+                            };
+                            write_wire_frame(
+                                &mut conn,
+                                Frame::new(MsgType::CopyDone, FLAG_NONE, ep, req_id, done.encode())
+                                    .unwrap(),
+                            )
+                            .await;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+}
+
+struct McpProcess {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout_lines: tokio::io::Lines<BufReader<ChildStdout>>,
+    stderr: tokio::process::ChildStderr,
+}
+
+impl McpProcess {
+    fn spawn(args: &[&str]) -> Self {
+        let mut child = Command::new(pumice_bin())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn pumice mcp");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout_lines: BufReader::new(stdout).lines(),
+            stderr,
+        }
+    }
+
+    async fn send(&mut self, msg: &Value) {
+        let line = serde_json::to_string(msg).unwrap();
+        self.send_raw_line(&line).await;
+    }
+
+    async fn send_raw_line(&mut self, raw: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin still open");
+        stdin.write_all(raw.as_bytes()).await.unwrap();
+        stdin.write_all(b"\n").await.unwrap();
+        stdin.flush().await.unwrap();
+    }
+
+    async fn recv(&mut self) -> Value {
+        let line = tokio::time::timeout(Duration::from_secs(10), self.stdout_lines.next_line())
+            .await
+            .expect("timed out waiting for MCP stdout frame")
+            .expect("stdout read failed")
+            .expect("unexpected stdout EOF");
+        serde_json::from_str(&line)
+            .unwrap_or_else(|err| panic!("stdout emitted non-JSON line ({err}): {line}"))
+    }
+
+    async fn finish(mut self) -> (i32, String) {
+        drop(self.stdin.take());
+        let rem = self.stdout_lines.next_line().await.unwrap();
+        assert!(rem.is_none(), "unexpected trailing stdout frame: {rem:?}");
+        let mut stderr_buf = String::new();
+        self.stderr.read_to_string(&mut stderr_buf).await.unwrap();
+        let status = tokio::time::timeout(Duration::from_secs(10), self.child.wait())
+            .await
+            .expect("pumice mcp did not exit after stdin EOF")
+            .unwrap();
+        (status.code().unwrap_or(-1), stderr_buf)
+    }
+}
+
+async fn run_pumice_cli(args: &[&str]) -> std::process::Output {
+    Command::new(pumice_bin())
+        .args(args)
+        .output()
+        .await
+        .expect("spawn pumice CLI")
+}
+
+#[tokio::test]
+async fn remote_mcp_stdio_bridge_enforces_7_tools_agent_scope_and_stdout_hygiene() {
+    let tmp = TempDir::new().unwrap();
+    let op_token = "operator-token-32-chars-minimum!!";
+    let (addr, mgr, shutdown_tx, gw_join) = spawn_gateway(&tmp, op_token).await;
+
+    // Populate two CAS branches (`main` and `agent/sb-1`) so `workspace_diff` works.
+    let ws = tmp.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("main").unwrap(),
+            &ws,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("base"),
+        )
+        .unwrap();
+    fs::write(ws.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("agent/sb-1").unwrap(),
+            &ws,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("agent"),
+        )
+        .unwrap();
+
+    let ctrl_sock = tmp.path().join("ctrl-bridge.sock");
+    let _guest = spawn_mock_guest_console(&ctrl_sock).await;
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox("sb-1".into(), String::new(), None, Some(console))
+        .unwrap();
+
+    // Mint a scoped Agent token bound to `sb-1` and `agent/sb-1`.
+    let (mint_status, mint_json) = send_gateway_json(
+        addr,
+        "POST",
+        "/v1/agent-tokens",
+        Some(op_token),
+        Some(json!({
+            "sandbox_id": "sb-1",
+            "workspace_branch": "agent/sb-1"
+        })),
+    )
+    .await;
+    assert_eq!(mint_status, 201);
+    let agent_tok = mint_json["token"].as_str().unwrap().to_owned();
+
+    // Also verify trailing `/mcp/` URL normalization works seamlessly.
+    let remote_url = format!("http://{addr}/mcp/");
+    let mut mcp = McpProcess::spawn(&["mcp", "--remote-url", &remote_url, "--token", &agent_tok]);
+
+    // 1. initialize
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05" }
+    }))
+    .await;
+    let init_resp = mcp.recv().await;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+
+    // 2. notifications/initialized -> 202 Accepted -> ZERO stdout output.
+    mcp.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+        .await;
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }))
+        .await;
+    let ping_resp = mcp.recv().await;
+    assert_eq!(ping_resp["id"], 2);
+    assert_eq!(ping_resp["result"], json!({}));
+
+    // 3. tools/list returns strictly the 7 policy-safe tools.
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }))
+        .await;
+    let list_resp = mcp.recv().await;
+    assert_eq!(list_resp["id"], 3);
+    let tool_names: BTreeSet<String> = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    let expected_7: BTreeSet<String> = [
+        "sandbox_exec",
+        "sandbox_read_file",
+        "sandbox_write_file",
+        "sandbox_checkpoint",
+        "sandbox_rollback",
+        "sandbox_fork",
+        "workspace_diff",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(tool_names, expected_7);
+
+    // 4. Write + read + exec + diff within agent scope succeed.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_write_file",
+            "arguments": { "path": "/workspace/hello.txt", "content": "hi remote" }
+        }
+    }))
+    .await;
+    let write_resp = mcp.recv().await;
+    assert_eq!(write_resp["result"]["isError"], false);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_read_file",
+            "arguments": { "path": "/workspace/hello.txt" }
+        }
+    }))
+    .await;
+    let read_resp = mcp.recv().await;
+    assert_eq!(read_resp["result"]["isError"], false);
+    let read_body: Value =
+        serde_json::from_str(read_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(read_body["content"], "hi remote");
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 6,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_exec",
+            "arguments": { "argv": ["echo", "ok"] }
+        }
+    }))
+    .await;
+    let exec_resp = mcp.recv().await;
+    assert_eq!(exec_resp["result"]["isError"], false);
+    let exec_body: Value =
+        serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exec_body["stdout"], "exec:echo ok");
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": {
+            "name": "workspace_diff",
+            "arguments": { "base_branch": "main", "include_patch": true }
+        }
+    }))
+    .await;
+    let diff_resp = mcp.recv().await;
+    assert_eq!(diff_resp["result"]["isError"], false);
+
+    // 5. Scope enforcement: mismatched sandbox_id or workspace_branch yields -32003.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 8,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_exec",
+            "arguments": { "sandbox_id": "sb-other", "argv": ["id"] }
+        }
+    }))
+    .await;
+    let bad_sb = mcp.recv().await;
+    assert_eq!(bad_sb["id"], 8);
+    assert_eq!(bad_sb["error"]["code"], -32003);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 9,
+        "method": "tools/call",
+        "params": {
+            "name": "workspace_diff",
+            "arguments": { "base_branch": "main", "target_branch": "other-branch" }
+        }
+    }))
+    .await;
+    let bad_branch = mcp.recv().await;
+    assert_eq!(bad_branch["id"], 9);
+    assert_eq!(bad_branch["error"]["code"], -32003);
+
+    // 6. Disallowed operator tool & malformed JSON frame yield clean JSON-RPC error frames.
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "tools/call",
+        "params": { "name": "sandbox_create", "arguments": {} }
+    }))
+    .await;
+    let disallowed = mcp.recv().await;
+    assert_eq!(disallowed["id"], 10);
+    assert_eq!(disallowed["error"]["code"], -32601);
+
+    mcp.send_raw_line("{not-valid-json").await;
+    let parse_err = mcp.recv().await;
+    assert_eq!(parse_err["error"]["code"], -32700);
+
+    let (code, stderr) = mcp.finish().await;
+    assert_eq!(code, 0);
+    assert!(
+        !stderr.contains(&agent_tok) && !stderr.contains(op_token),
+        "token leaked to stderr: {stderr}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = gw_join.await;
+}
+
+#[tokio::test]
+async fn remote_mcp_stdio_bridge_auth_errors_and_non_loopback_token_guard() {
+    // 1. Non-loopback remote URL without `--token` must fail fast before network I/O.
+    let no_tok = run_pumice_cli(&["mcp", "--remote-url", "https://198.51.100.10:8443"]).await;
+    assert!(!no_tok.status.success());
+    assert!(
+        no_tok.stdout.is_empty(),
+        "stdout must stay empty on startup failure"
+    );
+    let err_txt = String::from_utf8_lossy(&no_tok.stderr);
+    assert!(
+        err_txt.contains("non-loopback") && err_txt.contains("--token"),
+        "unexpected stderr: {err_txt}"
+    );
+
+    // 2. HTTP 401/403 from remote gateway emits clean JSON-RPC error frame and never leaks token.
+    let tmp = TempDir::new().unwrap();
+    let (addr, _mgr, shutdown_tx, gw_join) =
+        spawn_gateway(&tmp, "expected-operator-token-32-bytes!!").await;
+    let bad_tok = "wrong-secret-bearer-token-do-not-leak";
+    let url = format!("http://{addr}");
+    let mut mcp = McpProcess::spawn(&["mcp", "--remote-url", &url, "--token", bad_tok]);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05" }
+    }))
+    .await;
+    let resp = mcp.recv().await;
+    assert_eq!(resp["id"], 1);
+    assert_eq!(resp["error"]["code"], -32001);
+    let resp_str = resp.to_string();
+    assert!(!resp_str.contains(bad_tok), "token leaked to stdout");
+
+    let (code, stderr) = mcp.finish().await;
+    assert_eq!(code, 0);
+    assert!(
+        !stderr.contains(bad_tok),
+        "token leaked to stderr: {stderr}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = gw_join.await;
+}
+
+#[tokio::test]
+async fn local_mcp_agent_profile_exposes_only_7_tools_and_rejects_full_tools() {
+    let server = MockServer::start().await;
+    let sock = server.socket_path.to_str().unwrap().to_owned();
+    let mut mcp = McpProcess::spawn(&["--socket", &sock, "mcp", "--profile", "agent"]);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": { "protocolVersion": "2024-11-05" }
+    }))
+    .await;
+    let init = mcp.recv().await;
+    assert_eq!(init["id"], 1);
+
+    mcp.send(&json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }))
+        .await;
+    let listed = mcp.recv().await;
+    let names: BTreeSet<String> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    let expected: BTreeSet<String> = [
+        "sandbox_exec",
+        "sandbox_read_file",
+        "sandbox_write_file",
+        "sandbox_checkpoint",
+        "sandbox_rollback",
+        "sandbox_fork",
+        "workspace_diff",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(names, expected);
+
+    // Non-agent tools (`sandbox_create`, `sandbox_run`, `workspace_snapshot`) must be rejected.
+    for (idx, forbidden) in ["sandbox_create", "sandbox_run", "workspace_snapshot"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = 10 + i64::try_from(idx).unwrap();
+        mcp.send(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": { "name": forbidden, "arguments": {} }
+        }))
+        .await;
+        let err = mcp.recv().await;
+        assert_eq!(err["id"], id);
+        assert_eq!(err["error"]["code"], -32601);
+    }
+
+    // Create sandbox via full local client so we can exercise agent-profile tools over UDS.
+    let created_out = run_pumice_cli(&[
+        "--socket",
+        &sock,
+        "--json",
+        "sandbox",
+        "create",
+        "--name",
+        "agent-prof-sb",
+    ])
+    .await;
+    assert!(created_out.status.success());
+    let created: Value = serde_json::from_slice(&created_out.stdout).unwrap();
+    let sb_id = created["sandbox"]["id"].as_str().unwrap().to_owned();
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_write_file",
+            "arguments": {
+                "sandbox_id": sb_id,
+                "path": "/workspace/note.txt",
+                "content": "agent-local-ok"
+            }
+        }
+    }))
+    .await;
+    let wr = mcp.recv().await;
+    assert_eq!(wr["result"]["isError"], false);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 21,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_read_file",
+            "arguments": {
+                "sandbox_id": sb_id,
+                "path": "/workspace/note.txt"
+            }
+        }
+    }))
+    .await;
+    let rd = mcp.recv().await;
+    assert_eq!(rd["result"]["isError"], false);
+    assert_eq!(
+        rd["result"]["structuredContent"]["content"],
+        "agent-local-ok"
+    );
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 22,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_exec",
+            "arguments": {
+                "sandbox_id": sb_id,
+                "argv": ["echo", "hello"]
+            }
+        }
+    }))
+    .await;
+    let ex = mcp.recv().await;
+    assert_eq!(ex["result"]["isError"], false);
+    assert_eq!(ex["result"]["structuredContent"]["exit_code"], 0);
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 23,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_checkpoint",
+            "arguments": { "sandbox_id": sb_id, "name": "cp-agent" }
+        }
+    }))
+    .await;
+    let cp = mcp.recv().await;
+    assert_eq!(cp["result"]["isError"], false);
+    let cp_id = cp["result"]["structuredContent"]["checkpoint"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 24,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_fork",
+            "arguments": { "checkpoint_id": cp_id, "name": "forked" }
+        }
+    }))
+    .await;
+    let fk = mcp.recv().await;
+    assert_eq!(fk["result"]["isError"], false);
+    let fork_sb_id = fk["result"]["structuredContent"]["sandbox"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    mcp.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 25,
+        "method": "tools/call",
+        "params": {
+            "name": "sandbox_rollback",
+            "arguments": { "sandbox_id": fork_sb_id }
+        }
+    }))
+    .await;
+    let rb = mcp.recv().await;
+    assert_eq!(rb["result"]["isError"], false);
+
+    let (code, _) = mcp.finish().await;
+    assert_eq!(code, 0);
+}
+
+#[tokio::test]
+async fn remote_workspace_push_pull_round_trip_and_merge_guard_enforcement() {
+    let tmp = TempDir::new().unwrap();
+    let op_token = "operator-token-32-chars-minimum!!";
+    let (addr, mgr, shutdown_tx, gw_join) = spawn_gateway(&tmp, op_token).await;
+    let remote_url = format!("http://{addr}");
+
+    // 1. Prepare local Git worktree with duplicate content and `.git` metadata.
+    let local_dir = tmp.path().join("local_repo");
+    fs::create_dir_all(local_dir.join(".git")).unwrap();
+    fs::write(local_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::create_dir_all(local_dir.join("src")).unwrap();
+    fs::write(local_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(local_dir.join("old.txt"), "remove me\n").unwrap();
+    fs::write(local_dir.join("dup_a.txt"), "identical payload\n").unwrap();
+    fs::write(local_dir.join("dup_b.txt"), "identical payload\n").unwrap();
+
+    // 2. Push to `remote/base` -> 4 files, 3 unique blobs uploaded.
+    let push_out = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "remote/base",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        push_out.status.success(),
+        "remote push failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+    let push_json: Value = serde_json::from_slice(&push_out.stdout).unwrap();
+    assert_eq!(push_json["branch"], "remote/base");
+    assert_eq!(push_json["file_count"], 4);
+    assert_eq!(push_json["uploaded_blobs"], 3);
+
+    // 3. Second push to `remote/base2` is incremental (0 missing blobs!).
+    let push2_out = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "remote/base2",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(push2_out.status.success());
+    let push2_json: Value = serde_json::from_slice(&push2_out.stdout).unwrap();
+    assert_eq!(push2_json["missing_blobs"], 0);
+    assert_eq!(push2_json["uploaded_blobs"], 0);
+
+    // 4. Simulate remote edits committed on `remote/agent`.
+    let remote_stage = tmp.path().join("remote_stage");
+    fs::create_dir_all(remote_stage.join("src")).unwrap();
+    fs::write(
+        remote_stage.join("src/main.rs"),
+        "fn main() { println!(\"agent\"); }\n",
+    )
+    .unwrap();
+    fs::write(remote_stage.join("src/extra.rs"), "pub fn added() {}\n").unwrap();
+    fs::write(remote_stage.join("dup_a.txt"), "identical payload\n").unwrap();
+    fs::write(remote_stage.join("dup_b.txt"), "identical payload\n").unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("remote/agent").unwrap(),
+            &remote_stage,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("agent edit"),
+        )
+        .unwrap();
+
+    // 5. `pull --dry-run` previews diff without mutating `local_dir`.
+    let pull_dry = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/base",
+        "--branch",
+        "remote/agent",
+        "--dry-run",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        pull_dry.status.success(),
+        "remote pull dry-run failed: {}",
+        String::from_utf8_lossy(&pull_dry.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&pull_dry.stdout).unwrap();
+    assert_eq!(dry_json["dry_run"], true);
+    assert_eq!(dry_json["applied"], false);
+    assert_eq!(dry_json["base_matched_local"], true);
+    assert_eq!(dry_json["stats"]["added"], 1);
+    assert_eq!(dry_json["stats"]["deleted"], 1);
+    assert_eq!(dry_json["stats"]["modified"], 1);
+    assert!(local_dir.join("old.txt").exists());
+    assert!(!local_dir.join("src/extra.rs").exists());
+
+    // 6. Real `pull` applies changes and preserves `.git/HEAD`.
+    let pull_real = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/base",
+        "--branch",
+        "remote/agent",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        pull_real.status.success(),
+        "remote pull failed: {}",
+        String::from_utf8_lossy(&pull_real.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("src/main.rs")).unwrap(),
+        "fn main() { println!(\"agent\"); }\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("src/extra.rs")).unwrap(),
+        "pub fn added() {}\n"
+    );
+    assert!(!local_dir.join("old.txt").exists());
+    assert_eq!(
+        fs::read_to_string(local_dir.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+
+    // 7. High-risk surface `.vscode/tasks.json` is blocked by default, warns in dry-run, succeeds with `--allow-high-risk`.
+    let risky_stage = tmp.path().join("risky_stage");
+    fs::create_dir_all(risky_stage.join("src")).unwrap();
+    fs::create_dir_all(risky_stage.join(".vscode")).unwrap();
+    fs::write(
+        risky_stage.join("src/main.rs"),
+        "fn main() { println!(\"agent\"); }\n",
+    )
+    .unwrap();
+    fs::write(risky_stage.join("src/extra.rs"), "pub fn added() {}\n").unwrap();
+    fs::write(risky_stage.join("dup_a.txt"), "identical payload\n").unwrap();
+    fs::write(risky_stage.join("dup_b.txt"), "identical payload\n").unwrap();
+    fs::write(
+        risky_stage.join(".vscode/tasks.json"),
+        "{\"version\": \"2.0.0\"}\n",
+    )
+    .unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("remote/risky").unwrap(),
+            &risky_stage,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("risky"),
+        )
+        .unwrap();
+
+    let risky_dry = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--branch",
+        "remote/risky",
+        "--dry-run",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(risky_dry.status.success());
+    let dry_stderr = String::from_utf8_lossy(&risky_dry.stderr);
+    let dry_stdout = String::from_utf8_lossy(&risky_dry.stdout);
+    assert!(dry_stderr.contains(".vscode/tasks.json"), "{dry_stderr}");
+    assert!(dry_stdout.contains(".vscode/tasks.json"), "{dry_stdout}");
+    assert!(!local_dir.join(".vscode/tasks.json").exists());
+
+    let risky_blocked = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--branch",
+        "remote/risky",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!risky_blocked.status.success());
+    let blocked_err = String::from_utf8_lossy(&risky_blocked.stderr);
+    assert!(
+        blocked_err.contains(".vscode/tasks.json") && blocked_err.contains("--allow-high-risk"),
+        "unexpected blocked stderr: {blocked_err}"
+    );
+    assert!(!local_dir.join(".vscode/tasks.json").exists());
+
+    let risky_allowed = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--branch",
+        "remote/risky",
+        "--allow-high-risk",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        risky_allowed.status.success(),
+        "risky allow failed: {}",
+        String::from_utf8_lossy(&risky_allowed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&risky_allowed.stderr).contains(".vscode/tasks.json"));
+    assert!(local_dir.join(".vscode/tasks.json").exists());
+
+    // 8. `.git/hooks/pre-commit` inside remote delta is UNCONDITIONALLY blocked even with `--allow-high-risk`.
+    let git_poison = tmp.path().join("git_poison");
+    fs::create_dir_all(git_poison.join(".git/hooks")).unwrap();
+    fs::write(
+        git_poison.join(".git/hooks/pre-commit"),
+        "#!/bin/sh\necho pwn\n",
+    )
+    .unwrap();
+    fs::write(git_poison.join("src.txt"), "safe\n").unwrap();
+    let allow_git = IngestOptions {
+        git_dir_policy: pumice_cas::GitDirPolicy::Allow,
+        ..IngestOptions::default()
+    };
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("remote/git-poison").unwrap(),
+            &git_poison,
+            &allow_git,
+            pumice_cas::CommitOptions::new("git poison"),
+        )
+        .unwrap();
+
+    let git_blocked = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--branch",
+        "remote/git-poison",
+        "--allow-high-risk",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!git_blocked.status.success());
+    let git_err = String::from_utf8_lossy(&git_blocked.stderr);
+    assert!(
+        git_err.contains(".git"),
+        "expected .git block message, got: {git_err}"
+    );
+    assert!(!local_dir.join(".git/hooks/pre-commit").exists());
+
+    // 9. `pumice workspace merge-back --remote ...` respects `--allow-high-risk` & prints warnings,
+    //    while `--allow-high-risk` without `--remote` fails clearly.
+    let no_remote_allow = run_pumice_cli(&[
+        "workspace",
+        "merge-back",
+        "--target",
+        "remote/risky",
+        "--host-dir",
+        local_dir.to_str().unwrap(),
+        "--allow-high-risk",
+    ])
+    .await;
+    assert!(!no_remote_allow.status.success());
+    assert!(String::from_utf8_lossy(&no_remote_allow.stderr).contains("--remote"));
+
+    let merge_host = tmp.path().join("merge_host");
+    fs::create_dir_all(merge_host.join("src")).unwrap();
+    fs::write(
+        merge_host.join("src/main.rs"),
+        "fn main() { println!(\"agent\"); }\n",
+    )
+    .unwrap();
+    fs::write(merge_host.join("src/extra.rs"), "pub fn added() {}\n").unwrap();
+    fs::write(merge_host.join("dup_a.txt"), "identical payload\n").unwrap();
+    fs::write(merge_host.join("dup_b.txt"), "identical payload\n").unwrap();
+
+    let mb_blocked = run_pumice_cli(&[
+        "workspace",
+        "merge-back",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--target",
+        "remote/risky",
+        "--host-dir",
+        merge_host.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!mb_blocked.status.success());
+    assert!(!merge_host.join(".vscode/tasks.json").exists());
+
+    let mb_allowed = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "merge-back",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "remote/agent",
+        "--target",
+        "remote/risky",
+        "--host-dir",
+        merge_host.to_str().unwrap(),
+        "--allow-high-risk",
+    ])
+    .await;
+    assert!(
+        mb_allowed.status.success(),
+        "remote merge-back failed: {}",
+        String::from_utf8_lossy(&mb_allowed.stderr)
+    );
+    let mb_json: Value = serde_json::from_slice(&mb_allowed.stdout).unwrap();
+    assert_eq!(mb_json["applied"], true);
+    assert!(
+        mb_json["security_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["path"] == ".vscode/tasks.json")
+    );
+    assert!(String::from_utf8_lossy(&mb_allowed.stderr).contains(".vscode/tasks.json"));
+    assert!(merge_host.join(".vscode/tasks.json").exists());
+
+    // Guard against unused import warning if Digest helper isn't otherwise referenced directly.
+    let _ = Digest::from_bytes(b"");
+
+    let _ = shutdown_tx.send(());
+    let _ = gw_join.await;
+}
+
+#[tokio::test]
+async fn remote_workspace_push_dry_run_and_pull_drift_detection() {
+    let tmp = TempDir::new().unwrap();
+    let op_token = "operator-token-32-chars-minimum!!";
+    let (addr, mgr, shutdown_tx, gw_join) = spawn_gateway(&tmp, op_token).await;
+    let remote_url = format!("http://{addr}");
+
+    // 1. Non-existent directory and symlink root are rejected cleanly on push.
+    let missing_dir = tmp.path().join("does_not_exist");
+    let missing_out = run_pumice_cli(&[
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "remote/bad",
+        missing_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!missing_out.status.success());
+
+    let real_dir = tmp.path().join("real_src");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("a.txt"), "base a\n").unwrap();
+    let symlink_dir = tmp.path().join("symlink_src");
+    std::os::unix::fs::symlink(&real_dir, &symlink_dir).unwrap();
+    let sym_out = run_pumice_cli(&[
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "remote/sym",
+        symlink_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(!sym_out.status.success());
+    assert!(String::from_utf8_lossy(&sym_out.stderr).contains("symlink"));
+
+    // 2. `push --dry-run` reports missing blobs without mutating remote store.
+    let local_dir = tmp.path().join("drift_repo");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("a.txt"), "base-a\n").unwrap();
+    fs::write(local_dir.join("b.txt"), "base-b\n").unwrap();
+    fs::write(local_dir.join("c.txt"), "base-c\n").unwrap();
+
+    let dry_push = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "drift/base",
+        "--dry-run",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        dry_push.status.success(),
+        "dry push failed: {}",
+        String::from_utf8_lossy(&dry_push.stderr)
+    );
+    let dry_push_json: Value = serde_json::from_slice(&dry_push.stdout).unwrap();
+    assert_eq!(dry_push_json["dry_run"], true);
+    assert_eq!(dry_push_json["missing_blobs"], 3);
+    assert_eq!(dry_push_json["uploaded_blobs"], 0);
+    assert!(
+        mgr.workspaces()
+            .store()
+            .branch_head(&BranchName::parse("drift/base").unwrap())
+            .is_err(),
+        "dry-run push must not create branch on remote"
+    );
+
+    // Real push creates `drift/base`.
+    let real_push = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "drift/base",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(real_push.status.success());
+
+    // Remote agent updates `a.txt`, deletes `b.txt`, adds `d.txt`, leaves `c.txt` untouched.
+    let agent_stage = tmp.path().join("agent_stage");
+    fs::create_dir_all(&agent_stage).unwrap();
+    fs::write(agent_stage.join("a.txt"), "remote-updated-a\n").unwrap();
+    fs::write(agent_stage.join("c.txt"), "base-c\n").unwrap();
+    fs::write(agent_stage.join("d.txt"), "remote-added-d\n").unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("drift/agent").unwrap(),
+            &agent_stage,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("agent changes"),
+        )
+        .unwrap();
+
+    // 3. Conflicting local drift on `a.txt` (modified locally + remotely) and `d.txt` (added locally + remotely)
+    //    and `b.txt` (modified locally while deleted remotely) must be detected on `--dry-run` and blocked on real pull!
+    fs::write(local_dir.join("a.txt"), "host-local-conflict-a\n").unwrap();
+    fs::write(local_dir.join("b.txt"), "host-local-modified-b\n").unwrap();
+    fs::write(local_dir.join("d.txt"), "host-local-added-d\n").unwrap();
+
+    let conflict_dry = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "drift/base",
+        "--branch",
+        "drift/agent",
+        "--dry-run",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        conflict_dry.status.success(),
+        "conflict dry-run failed: {}",
+        String::from_utf8_lossy(&conflict_dry.stderr)
+    );
+    let conflict_dry_json: Value = serde_json::from_slice(&conflict_dry.stdout).unwrap();
+    assert_eq!(conflict_dry_json["base_matched_local"], false);
+    assert_eq!(conflict_dry_json["applied"], false);
+    let conflict_paths: BTreeSet<String> = conflict_dry_json["conflicting_drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(conflict_paths.contains("a.txt"), "{conflict_paths:?}");
+    assert!(conflict_paths.contains("b.txt"), "{conflict_paths:?}");
+    assert!(conflict_paths.contains("d.txt"), "{conflict_paths:?}");
+
+    let conflict_real = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "drift/base",
+        "--branch",
+        "drift/agent",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        !conflict_real.status.success(),
+        "pull must fail on conflicting host drift"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("a.txt")).unwrap(),
+        "host-local-conflict-a\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("b.txt")).unwrap(),
+        "host-local-modified-b\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("d.txt")).unwrap(),
+        "host-local-added-d\n"
+    );
+
+    // 4. Non-conflicting local drift (`c.txt` edited locally + `local_note.txt` added locally)
+    //    succeeds and preserves local edits!
+    fs::write(local_dir.join("a.txt"), "base-a\n").unwrap();
+    fs::write(local_dir.join("b.txt"), "base-b\n").unwrap();
+    fs::remove_file(local_dir.join("d.txt")).unwrap();
+    fs::write(local_dir.join("c.txt"), "local-nonconflicting-edit-c\n").unwrap();
+    fs::write(local_dir.join("local_note.txt"), "keep me\n").unwrap();
+
+    let nonconflict_pull = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "drift/base",
+        "--branch",
+        "drift/agent",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        nonconflict_pull.status.success(),
+        "non-conflicting pull failed: {}",
+        String::from_utf8_lossy(&nonconflict_pull.stderr)
+    );
+    let nc_json: Value = serde_json::from_slice(&nonconflict_pull.stdout).unwrap();
+    assert_eq!(nc_json["base_matched_local"], false);
+    assert_eq!(nc_json["applied"], true);
+    assert_eq!(
+        fs::read_to_string(local_dir.join("a.txt")).unwrap(),
+        "remote-updated-a\n"
+    );
+    assert!(!local_dir.join("b.txt").exists());
+    assert_eq!(
+        fs::read_to_string(local_dir.join("d.txt")).unwrap(),
+        "remote-added-d\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("c.txt")).unwrap(),
+        "local-nonconflicting-edit-c\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("local_note.txt")).unwrap(),
+        "keep me\n"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = gw_join.await;
+}

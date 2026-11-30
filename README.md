@@ -169,9 +169,43 @@ curl -fsS http://127.0.0.1:8080/v1/healthz
 
 ### 4. MCP Server (`pumice mcp`)
 
-`pumice mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (64 KiB output bounds, zero non-JSON stdout noise), exposing 36 tools across sandboxes, checkpoints, CAS workspaces, `pumice-disk` persistent disks, `pumice-cas` images, and named PTY sessions.
+`pumice mcp` speaks newline-delimited JSON-RPC 2.0 over `stdin`/`stdout` (64 KiB output bounds, zero non-JSON stdout noise), exposing 36 tools across sandboxes, checkpoints, CAS workspaces, `pumice-disk` persistent disks, `pumice-cas` images, and named PTY sessions (or `--profile agent` for the slim 7-tool policy-safe surface).
 
-### 5. Offline Assets & Release Packaging
+### 5. Remote Agent Out of Sandbox (macOS/Local Agent ↔ Remote Linux KVM)
+
+Keep the LLM coding agent on your local workstation (for example macOS) while running hardware-isolated Firecracker microVMs on a remote Linux `/dev/kvm` host across three isolated planes:
+
+1. **Execution plane (`pumiced` HTTP/MCP gateway + dual-role RBAC)**:
+   - Start `pumiced` behind TLS/VPN/SSH tunnel with `--http-allow-remote` and a >= 32-char operator `--http-auth-token` (`PUMICE_HTTP_AUTH_TOKEN`):
+     ```bash
+     pumiced --http-addr 0.0.0.0:8443 --http-allow-remote \
+       --http-auth-token "$PUMICE_OPERATOR_TOKEN"
+     ```
+   - Mint short-lived, sandbox- and branch-scoped **Agent** tokens via `POST /v1/agent-tokens` (or set static `--http-agent-token`). Agent tokens can only call `POST /mcp` (`403` on `/v1/**`, `-32003` on sandbox/branch scope mismatch) and expose strictly 7 zero-`host_path` tools (`sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`, `sandbox_checkpoint`, `sandbox_rollback`, `sandbox_fork`, `workspace_diff`).
+   - Connect any local stdio MCP client (Claude Desktop, Cursor, Claude Code) via the stdout-clean stdio-to-HTTP bridge:
+     ```bash
+     pumice mcp --remote-url https://kvm-host:8443 --token "$PUMICE_AGENT_TOKEN"
+     ```
+2. **Storage plane (incremental CAS delta sync)**:
+   - Push a local repo to the remote CAS store (queries `POST /v1/cas/missing-blobs`, uploads only missing blobs via `PUT /v1/cas/blobs/{digest}`, commits via `POST /v1/cas/commits`; `.git` is ignored locally):
+     ```bash
+     pumice workspace push --remote https://kvm-host:8443 \
+       --token "$PUMICE_OPERATOR_TOKEN" --branch feature/base ./my-repo
+     ```
+   - Pull remote agent changes back as a compressed delta (`POST /v1/cas/export-delta`) and preview/apply with drift checks:
+     ```bash
+     pumice workspace pull --remote https://kvm-host:8443 \
+       --token "$PUMICE_OPERATOR_TOKEN" --base feature/base --branch feature/agent \
+       ./my-repo --dry-run
+     pumice workspace pull --remote https://kvm-host:8443 \
+       --token "$PUMICE_OPERATOR_TOKEN" --base feature/base --branch feature/agent \
+       ./my-repo
+     ```
+3. **Host-RCE merge-back guards (`merge_guard`)**:
+   - Any delta or `pumice workspace merge-back --remote ...` touching `.git` / `.git/**` is unconditionally rejected.
+   - Changes touching host auto-execution surfaces (`.vscode/**`, `.cursor/**`, `.claude/**`, `.github/workflows/**`, `.envrc`, `Makefile`, `GNUmakefile`, `build.rs`, `package.json`, `pyproject.toml`, `Cargo.toml`) emit security warnings and are blocked by default until reviewed with `--dry-run` and explicitly permitted with `--allow-high-risk`.
+
+### 6. Offline Assets & Release Packaging
 
 ```bash
 # Build rootfs.ext4 + rootfs.erofs + kernel and smoke-boot both on /dev/kvm

@@ -22,6 +22,10 @@ use crate::output::{
     WorkspaceDiffEntryView as DiffEntryView, WorkspaceDiffStatsView as DiffStatsView,
     WorkspaceDriftEntryView as DriftEntryView, print_json,
 };
+use crate::remote_http::RemoteHttpClient;
+use crate::remote_sync::{
+    RemoteMergeBackRequest, RemoteMergeSecurityWarning, remote_merge_back, remote_pull, remote_push,
+};
 
 #[derive(Debug, Args)]
 pub struct WorkspaceArgs {
@@ -109,42 +113,84 @@ pub struct DiffArgs {
 
 #[derive(Debug, Args)]
 pub struct PushArgs {
-    /// Target READY sandbox ID.
-    pub sandbox_id: String,
+    /// Target READY sandbox ID (local UDS mode) or local workspace directory (`--remote` mode).
+    #[arg(value_name = "SANDBOX_OR_DIR")]
+    pub target: String,
 
-    /// CAS workspace branch to push into the sandbox.
+    /// CAS workspace branch to push.
     #[arg(long)]
     pub branch: String,
 
-    /// Guest destination directory (defaults to `/workspace`).
+    /// Guest destination directory (local UDS mode, defaults to `/workspace`).
     #[arg(long, default_value = "/workspace")]
     pub guest_path: String,
 
-    /// Force a full archive sync instead of incremental content-hash delta transfer.
+    /// Force a full archive sync instead of incremental content-hash delta transfer (local UDS mode).
     #[arg(long)]
     pub full: bool,
+
+    /// Remote `pumiced` HTTP/HTTPS gateway URL (e.g. `https://kvm-host:8443`).
+    #[arg(long, env = "PUMICE_REMOTE_URL")]
+    pub remote: Option<String>,
+
+    /// Operator bearer token for `--remote` authentication.
+    #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
+    pub token: Option<String>,
+
+    /// Optional commit message (`--remote` mode).
+    #[arg(long)]
+    pub message: Option<String>,
+
+    /// Optional commit author (`--remote` mode).
+    #[arg(long)]
+    pub author: Option<String>,
+
+    /// Preview missing blobs and upload size without mutating the remote store (`--remote` mode).
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
 pub struct PullArgs {
-    /// Source READY sandbox ID.
-    pub sandbox_id: String,
+    /// Source READY sandbox ID (local UDS mode) or local workspace directory (`--remote` mode).
+    #[arg(value_name = "SANDBOX_OR_DIR")]
+    pub target: String,
 
-    /// CAS workspace branch to commit pulled changes onto.
+    /// CAS workspace branch to commit onto (local UDS mode) or pull from (`--remote` mode).
     #[arg(long)]
     pub branch: String,
 
-    /// Guest workspace directory to pull (defaults to `/workspace`).
+    /// Guest workspace directory to pull (local UDS mode, defaults to `/workspace`).
     #[arg(long, default_value = "/workspace")]
     pub guest_path: String,
 
-    /// Optional commit message.
+    /// Optional commit message (local UDS mode).
     #[arg(long)]
     pub message: Option<String>,
 
-    /// Optional commit author.
+    /// Optional commit author (local UDS mode).
     #[arg(long)]
     pub author: Option<String>,
+
+    /// Remote `pumiced` HTTP/HTTPS gateway URL (e.g. `https://kvm-host:8443`).
+    #[arg(long, env = "PUMICE_REMOTE_URL")]
+    pub remote: Option<String>,
+
+    /// Operator bearer token for `--remote` authentication.
+    #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
+    pub token: Option<String>,
+
+    /// Base branch or commit digest for remote delta export (`--remote` mode).
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Permit applying changes touching high-risk host auto-execution surfaces (`--remote` mode).
+    #[arg(long)]
+    pub allow_high_risk: bool,
+
+    /// Preview delta diff, unified patch, and security warnings without modifying local files (`--remote` mode).
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -210,6 +256,18 @@ pub struct MergeBackArgs {
     /// Author email for `--git-mode new-branch`.
     #[arg(long)]
     pub author_email: Option<String>,
+
+    /// Remote `pumiced` HTTP/HTTPS gateway URL (e.g. `http://127.0.0.1:8080`).
+    #[arg(long, env = "PUMICE_REMOTE_URL")]
+    pub remote: Option<String>,
+
+    /// Operator bearer token for `--remote` authentication.
+    #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
+    pub token: Option<String>,
+
+    /// Permit merging back changes touching high-risk host auto-execution surfaces (`--remote` only).
+    #[arg(long)]
+    pub allow_high_risk: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -541,10 +599,55 @@ async fn run_diff(ctx: &CommandContext, args: DiffArgs) -> Result<ExitCode> {
 }
 
 async fn run_push(ctx: &CommandContext, args: PushArgs) -> Result<ExitCode> {
+    if let Some(remote_url) = args.remote {
+        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let report = remote_push(
+            &client,
+            std::path::Path::new(&args.target),
+            &args.branch,
+            args.message.as_deref(),
+            args.author.as_deref(),
+            args.dry_run,
+        )
+        .await?;
+
+        if ctx.json {
+            print_json(&report)?;
+        } else if report.dry_run {
+            println!(
+                "Remote push [DRY-RUN] {} -> branch {} ({} files, {} bytes; {} missing blobs / {} bytes to upload, {} deduplicated)",
+                args.target,
+                report.branch,
+                report.file_count,
+                report.total_bytes,
+                report.missing_blobs,
+                report.uploaded_bytes,
+                report.deduplicated_blobs
+            );
+        } else {
+            println!(
+                "Pushed {} -> remote branch {} @ {} ({} files, {} bytes; {} uploaded blobs / {} bytes, {} deduplicated)",
+                args.target,
+                report.branch,
+                short_hex(&report.commit_id),
+                report.file_count,
+                report.total_bytes,
+                report.uploaded_blobs,
+                report.uploaded_bytes,
+                report.deduplicated_blobs
+            );
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if args.dry_run {
+        bail!("--dry-run on `workspace push` is only supported with --remote <URL>");
+    }
+
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .sync_workspace_to_sandbox(SyncWorkspaceToSandboxRequest {
-            sandbox_id: args.sandbox_id,
+            sandbox_id: args.target,
             branch: args.branch,
             guest_path: args.guest_path,
             full_sync: args.full,
@@ -576,10 +679,88 @@ async fn run_push(ctx: &CommandContext, args: PushArgs) -> Result<ExitCode> {
 }
 
 async fn run_pull(ctx: &CommandContext, args: PullArgs) -> Result<ExitCode> {
+    if let Some(remote_url) = args.remote {
+        let base_ref = args
+            .base
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .context("--base <BASE_BRANCH_OR_COMMIT> is required when using --remote")?;
+        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let report = remote_pull(
+            &client,
+            std::path::Path::new(&args.target),
+            base_ref,
+            &args.branch,
+            args.allow_high_risk,
+            args.dry_run,
+        )
+        .await?;
+
+        print_security_warnings(&report.security_warnings, !ctx.json);
+        if !report.base_matched_local {
+            let action = if report.dry_run {
+                "previewed delta against"
+            } else {
+                "applied delta onto"
+            };
+            eprintln!(
+                "note: local directory state differed from remote base tree {}; {action} current local snapshot",
+                short_hex(&report.base_tree)
+            );
+        }
+
+        if ctx.json {
+            print_json(&report)?;
+        } else {
+            let status = if report.dry_run {
+                "DRY-RUN"
+            } else if report.applied {
+                "APPLIED"
+            } else {
+                "NO-OP"
+            };
+            println!(
+                "Remote pull [{status}] {} ({} -> {}) into {}: +{} -{} ~{} ({} unchanged entries, {} transfer bytes)",
+                report.branch,
+                short_hex(&report.base_tree),
+                short_hex(&report.target_tree),
+                args.target,
+                report.stats.added,
+                report.stats.deleted,
+                report.stats.modified,
+                report.unchanged_entries,
+                report.transfer_bytes
+            );
+            if !report.conflicting_drift.is_empty() {
+                println!(
+                    "Conflicting host drift ({}):",
+                    report.conflicting_drift.len()
+                );
+                for d in &report.conflicting_drift {
+                    println!("  ! {} ({})", d.path, d.reason);
+                }
+            }
+            if !report.unified_patch.is_empty() {
+                print!("{}", report.unified_patch);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if args.base.is_some() {
+        bail!("--base on `workspace pull` is only supported with --remote <URL>");
+    }
+    if args.allow_high_risk {
+        bail!("--allow-high-risk on `workspace pull` is only supported with --remote <URL>");
+    }
+    if args.dry_run {
+        bail!("--dry-run on `workspace pull` is only supported with --remote <URL>");
+    }
+
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .sync_workspace_from_sandbox(SyncWorkspaceFromSandboxRequest {
-            sandbox_id: args.sandbox_id,
+            sandbox_id: args.target,
             branch: args.branch,
             guest_path: args.guest_path,
             message: args.message.unwrap_or_default(),
@@ -610,15 +791,95 @@ async fn run_pull(ctx: &CommandContext, args: PullArgs) -> Result<ExitCode> {
 }
 
 async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<ExitCode> {
+    if args.git_mode_is_new_branch() && args.git_branch.as_deref().unwrap_or("").is_empty() {
+        bail!("--git-branch is required when --git-mode is new-branch");
+    }
+
+    let host_dir = resolve_host_path_string(&args.host_dir)?;
+
+    if let Some(remote_url) = args.remote {
+        let drift_policy_str = match args.drift_policy {
+            DriftPolicyArg::FailOnConflict => "FAIL_ON_CONFLICT",
+            DriftPolicyArg::FailOnAny => "FAIL_ON_ANY_DRIFT",
+            DriftPolicyArg::Force => "FORCE_OVERWRITE",
+        };
+        let git_mode_str = match args.git_mode {
+            GitMergeModeArg::None => "NONE",
+            GitMergeModeArg::WorkingTree => "WORKING_TREE",
+            GitMergeModeArg::NewBranch => "NEW_BRANCH",
+        };
+        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let resp = remote_merge_back(
+            &client,
+            &RemoteMergeBackRequest {
+                base_ref: args.base.unwrap_or_default(),
+                target_ref: args.target,
+                host_dir,
+                dry_run: args.dry_run,
+                drift_policy: drift_policy_str,
+                git_mode: git_mode_str,
+                git_branch: args.git_branch.unwrap_or_default(),
+                git_base_rev: args.git_base_rev.unwrap_or_default(),
+                git_allow_dirty: args.allow_dirty,
+                commit_message: args.message.unwrap_or_default(),
+                author_name: args.author_name.unwrap_or_default(),
+                author_email: args.author_email.unwrap_or_default(),
+                allow_high_risk_paths: args.allow_high_risk,
+            },
+        )
+        .await?;
+
+        print_security_warnings(&resp.security_warnings, !ctx.json);
+
+        if ctx.json {
+            print_json(&resp)?;
+        } else {
+            let status = if resp.dry_run {
+                "DRY-RUN"
+            } else if resp.applied {
+                "APPLIED"
+            } else {
+                "NO-OP"
+            };
+            println!(
+                "Merge-back [{status}] {} -> {}",
+                short_hex(&resp.base_tree),
+                short_hex(&resp.target_tree)
+            );
+            if !resp.git_branch.is_empty() {
+                println!(
+                    "Git branch: {} (commit: {})",
+                    resp.git_branch,
+                    if resp.git_commit_oid.is_empty() {
+                        "-"
+                    } else {
+                        short_hex(&resp.git_commit_oid)
+                    }
+                );
+            }
+            if !resp.conflicting_drift.is_empty() {
+                println!("Conflicting host drift ({}):", resp.conflicting_drift.len());
+                for d in &resp.conflicting_drift {
+                    println!("  ! {} ({})", d.path, d.reason);
+                }
+            }
+            if !resp.unified_patch.is_empty() {
+                print!("{}", resp.unified_patch);
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    if args.allow_high_risk {
+        bail!(
+            "--allow-high-risk requires --remote <URL> (e.g. --remote http://127.0.0.1:8080) because UDS gRPC does not carry allow_high_risk_paths"
+        );
+    }
+
     let git_mode = match args.git_mode {
         GitMergeModeArg::None => WorkspaceGitMergeMode::None,
         GitMergeModeArg::WorkingTree => WorkspaceGitMergeMode::WorkingTree,
-        GitMergeModeArg::NewBranch => {
-            if args.git_branch.as_deref().unwrap_or("").is_empty() {
-                bail!("--git-branch is required when --git-mode is new-branch");
-            }
-            WorkspaceGitMergeMode::NewBranch
-        }
+        GitMergeModeArg::NewBranch => WorkspaceGitMergeMode::NewBranch,
     };
     let drift_policy = match args.drift_policy {
         DriftPolicyArg::FailOnConflict => WorkspaceDriftPolicy::FailOnConflict,
@@ -626,7 +887,6 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
         DriftPolicyArg::Force => WorkspaceDriftPolicy::ForceOverwrite,
     };
 
-    let host_dir = resolve_host_path_string(&args.host_dir)?;
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .merge_back_workspace(MergeBackWorkspaceRequest {
@@ -684,6 +944,31 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+impl MergeBackArgs {
+    const fn git_mode_is_new_branch(&self) -> bool {
+        matches!(self.git_mode, GitMergeModeArg::NewBranch)
+    }
+}
+
+fn print_security_warnings(warnings: &[RemoteMergeSecurityWarning], emit_stdout: bool) {
+    if warnings.is_empty() {
+        return;
+    }
+    eprintln!(
+        "SECURITY WARNING: {} high-risk host auto-execution path(s) touched:",
+        warnings.len()
+    );
+    for w in warnings {
+        eprintln!("  [HIGH-RISK] {}: {}", w.path, w.reason);
+    }
+    if emit_stdout {
+        println!("Security warnings ({}):", warnings.len());
+        for w in warnings {
+            println!("  [HIGH-RISK] {}: {}", w.path, w.reason);
+        }
+    }
 }
 
 fn short_hex(hex: &str) -> &str {
