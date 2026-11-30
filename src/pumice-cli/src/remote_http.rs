@@ -81,6 +81,102 @@ impl fmt::Debug for RemoteHttpClient {
     }
 }
 
+/// Validated URL components extracted from a remote gateway base URL.
+struct ParsedRemoteUrl {
+    scheme: String,
+    host: String,
+    port: u16,
+    authority: String,
+    base_path: String,
+}
+
+/// Validate a remote `pumiced` HTTP/HTTPS base URL without establishing a connection or reading
+/// TLS trust files.
+///
+/// # Errors
+/// Returns an error if `base_url` is empty, uses an unsupported scheme, includes query parameters,
+/// embeds credentials, or lacks a host.
+pub fn validate_remote_url(base_url: &str) -> Result<()> {
+    parse_remote_url(base_url).map(|_| ())
+}
+
+/// Normalize and validate an optional HTTP bearer token without echoing secret material in errors.
+///
+/// # Errors
+/// Returns an error if an explicitly provided token is empty/whitespace-only or contains invalid
+/// HTTP header characters.
+pub fn normalize_bearer_token(token: Option<String>) -> Result<Option<String>> {
+    match token {
+        Some(t) => {
+            let trimmed = t.trim().to_owned();
+            if trimmed.is_empty() {
+                bail!("bearer token must not be empty");
+            }
+            // Validate header value upfront without ever echoing the token in error messages.
+            let auth_str = format!("Bearer {trimmed}");
+            if HeaderValue::from_str(&auth_str).is_err() {
+                bail!("bearer token contains invalid HTTP header characters");
+            }
+            Ok(Some(trimmed))
+        }
+        None => Ok(None),
+    }
+}
+
+fn parse_remote_url(base_url: &str) -> Result<ParsedRemoteUrl> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        bail!("remote URL must not be empty");
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .with_context(|| format!("invalid remote URL `{trimmed}`"))?;
+    let scheme = uri
+        .scheme_str()
+        .ok_or_else(|| anyhow!("remote URL `{trimmed}` must specify http:// or https://"))?
+        .to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "http" => 80_u16,
+        "https" => 443_u16,
+        other => bail!("unsupported remote URL scheme `{other}` (expected http or https)"),
+    };
+    if uri.query().is_some() {
+        bail!("remote base URL must not contain a query string");
+    }
+
+    let authority_part = uri
+        .authority()
+        .ok_or_else(|| anyhow!("remote URL `{trimmed}` is missing host authority"))?;
+    if authority_part.as_str().contains('@') {
+        bail!("remote URL must not embed credentials in authority");
+    }
+    let raw_host = authority_part.host();
+    if raw_host.is_empty() {
+        bail!("remote URL `{trimmed}` has an empty host");
+    }
+    let host = raw_host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let port = authority_part.port_u16().unwrap_or(default_port);
+    let authority = authority_part.as_str().to_owned();
+
+    let raw_path = uri.path();
+    let base_path = if raw_path == "/" {
+        String::new()
+    } else {
+        raw_path.trim_end_matches('/').to_owned()
+    };
+
+    Ok(ParsedRemoteUrl {
+        scheme,
+        host,
+        port,
+        authority,
+        base_path,
+    })
+}
+
 impl RemoteHttpClient {
     /// Construct a new [`RemoteHttpClient`] from a base URL (`http://...` or `https://...`) and an
     /// optional bearer token.
@@ -103,74 +199,16 @@ impl RemoteHttpClient {
         token: Option<String>,
         ca_cert_pem: Option<PathBuf>,
     ) -> Result<Self> {
-        let trimmed = base_url.trim();
-        if trimmed.is_empty() {
-            bail!("remote URL must not be empty");
-        }
-        let uri: Uri = trimmed
-            .parse()
-            .with_context(|| format!("invalid remote URL `{trimmed}`"))?;
-        let scheme = uri
-            .scheme_str()
-            .ok_or_else(|| anyhow!("remote URL `{trimmed}` must specify http:// or https://"))?
-            .to_ascii_lowercase();
-        let default_port = match scheme.as_str() {
-            "http" => 80_u16,
-            "https" => 443_u16,
-            other => bail!("unsupported remote URL scheme `{other}` (expected http or https)"),
-        };
-        if uri.query().is_some() {
-            bail!("remote base URL must not contain a query string");
-        }
-
-        let authority_part = uri
-            .authority()
-            .ok_or_else(|| anyhow!("remote URL `{trimmed}` is missing host authority"))?;
-        if authority_part.as_str().contains('@') {
-            bail!("remote URL must not embed credentials in authority");
-        }
-        let raw_host = authority_part.host();
-        if raw_host.is_empty() {
-            bail!("remote URL `{trimmed}` has an empty host");
-        }
-        let host = raw_host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned();
-        let port = authority_part.port_u16().unwrap_or(default_port);
-        let authority = authority_part.as_str().to_owned();
-
-        let raw_path = uri.path();
-        let base_path = if raw_path == "/" {
-            String::new()
-        } else {
-            raw_path.trim_end_matches('/').to_owned()
-        };
-
-        let normalized_token = match token {
-            Some(t) => {
-                let t_trimmed = t.trim().to_owned();
-                if t_trimmed.is_empty() {
-                    bail!("bearer token must not be empty");
-                }
-                // Validate header value upfront without ever echoing the token in error messages.
-                let auth_str = format!("Bearer {t_trimmed}");
-                if HeaderValue::from_str(&auth_str).is_err() {
-                    bail!("bearer token contains invalid HTTP header characters");
-                }
-                Some(t_trimmed)
-            }
-            None => None,
-        };
-
+        let parsed = parse_remote_url(base_url)?;
+        let normalized_token = normalize_bearer_token(token)?;
         let tls_config = build_tls_client_config(ca_cert_pem.as_deref())?;
 
         Ok(Self {
-            scheme,
-            host,
-            port,
-            authority,
-            base_path,
+            scheme: parsed.scheme,
+            host: parsed.host,
+            port: parsed.port,
+            authority: parsed.authority,
+            base_path: parsed.base_path,
             token: normalized_token,
             ca_cert_pem,
             tls_config,
@@ -345,6 +383,32 @@ impl RemoteHttpClient {
         result
     }
 
+    /// Send a `GET` request to `endpoint` and deserialize the 2xx JSON response.
+    ///
+    /// # Errors
+    /// Returns an error if transport, HTTP status (non-2xx), or JSON decoding fails.
+    pub async fn get_json<Resp: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        max_response_bytes: usize,
+    ) -> Result<Resp> {
+        self.request_json(Method::GET, endpoint, None, None, max_response_bytes)
+            .await
+    }
+
+    /// Send a `DELETE` request to `endpoint` and deserialize the 2xx JSON response.
+    ///
+    /// # Errors
+    /// Returns an error if transport, HTTP status (non-2xx), or JSON decoding fails.
+    pub async fn delete_json<Resp: DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        max_response_bytes: usize,
+    ) -> Result<Resp> {
+        self.request_json(Method::DELETE, endpoint, None, None, max_response_bytes)
+            .await
+    }
+
     /// Send a JSON `POST` request to `endpoint` and deserialize the 2xx JSON response.
     ///
     /// # Errors
@@ -355,23 +419,15 @@ impl RemoteHttpClient {
         payload: &Req,
         max_response_bytes: usize,
     ) -> Result<Resp> {
-        let uri = self.resolve_endpoint(endpoint)?;
         let raw = serde_json::to_vec(payload).context("failed to serialize JSON request")?;
-        let resp = self
-            .send_raw(
-                Method::POST,
-                uri,
-                Some("application/json"),
-                Some(Bytes::from(raw)),
-                max_response_bytes,
-            )
-            .await?;
-
-        if !resp.status.is_success() {
-            return Err(format_gateway_http_error(endpoint, resp.status, &resp.body));
-        }
-        serde_json::from_slice(&resp.body)
-            .with_context(|| format!("failed to decode JSON response from {endpoint}"))
+        self.request_json(
+            Method::POST,
+            endpoint,
+            Some("application/json"),
+            Some(Bytes::from(raw)),
+            max_response_bytes,
+        )
+        .await
     }
 
     /// Send a binary `PUT` request to `endpoint` and deserialize the 2xx JSON response.
@@ -385,15 +441,27 @@ impl RemoteHttpClient {
         body: Bytes,
         max_response_bytes: usize,
     ) -> Result<Resp> {
+        self.request_json(
+            Method::PUT,
+            endpoint,
+            Some(content_type),
+            Some(body),
+            max_response_bytes,
+        )
+        .await
+    }
+
+    async fn request_json<Resp: DeserializeOwned>(
+        &self,
+        method: Method,
+        endpoint: &str,
+        content_type: Option<&str>,
+        body: Option<Bytes>,
+        max_response_bytes: usize,
+    ) -> Result<Resp> {
         let uri = self.resolve_endpoint(endpoint)?;
         let resp = self
-            .send_raw(
-                Method::PUT,
-                uri,
-                Some(content_type),
-                Some(body),
-                max_response_bytes,
-            )
+            .send_raw(method, uri, content_type, body, max_response_bytes)
             .await?;
 
         if !resp.status.is_success() {

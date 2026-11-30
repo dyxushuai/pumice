@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use bytes::Bytes;
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use http::{Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
@@ -24,8 +24,14 @@ use crate::mcp_tools::{
     DEFAULT_MAX_OUTPUT_BYTES, agent_tool_definitions, dispatch_agent_tool_call, dispatch_tool_call,
     is_agent_tool, tool_definitions,
 };
+use crate::output::print_json;
+use crate::profile::{
+    ca_cert_value_parser, ignore_empty_env_path, ignore_empty_env_str, require_remote_connection,
+    resolve_remote_connection,
+};
 use crate::remote_http::{
     DEFAULT_MAX_RESPONSE_BYTES, RemoteHttpClient, extract_gateway_error_detail,
+    normalize_bearer_token, validate_remote_url,
 };
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -43,6 +49,9 @@ pub enum McpProfile {
 
 #[derive(Debug, Args)]
 pub struct McpArgs {
+    #[command(subcommand)]
+    pub action: Option<McpAction>,
+
     /// Automatically start `pumiced` if it is not yet running (local UDS mode only).
     #[arg(long)]
     pub auto_start_daemon: bool,
@@ -52,20 +61,54 @@ pub struct McpArgs {
     pub max_output_bytes: usize,
 
     /// Remote `pumiced` HTTP/HTTPS gateway URL for stdio-to-HTTP MCP bridging (e.g. `https://kvm-host:8443`).
-    #[arg(long, env = "PUMICE_REMOTE_URL")]
+    #[arg(long, env = "PUMICE_REMOTE_URL", global = true)]
     pub remote_url: Option<String>,
 
     /// Bearer token for remote `/mcp` authentication (Agent or Operator token). Never logged.
-    #[arg(long, env = "PUMICE_AGENT_TOKEN")]
+    #[arg(long, env = "PUMICE_AGENT_TOKEN", global = true)]
     pub token: Option<String>,
 
     /// Custom PEM root CA certificate file for `https://` `--remote-url` TLS verification.
-    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH", global = true, value_parser = ca_cert_value_parser())]
     pub ca_cert: Option<PathBuf>,
 
     /// Tool surface profile in local UDS mode (`full` or `agent`).
     #[arg(long, value_enum, default_value_t = McpProfile::Full)]
     pub profile: McpProfile,
+
+    /// Named remote profile from `pumice remote` config (or `PUMICE_PROFILE`) for remote MCP bridging.
+    #[arg(long, env = "PUMICE_PROFILE", global = true)]
+    pub remote_profile: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum McpAction {
+    /// Generate ready-to-paste MCP client configuration snippets (`claude-code`, `cursor`, `codex`, `generic`).
+    Config(McpConfigArgs),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpClientKind {
+    /// Claude Code `.mcp.json` (`mcpServers.pumice`).
+    #[default]
+    ClaudeCode,
+    /// Cursor `mcp.json` (`mcpServers.pumice`).
+    Cursor,
+    /// OpenAI Codex CLI `config.toml` (`[mcp_servers.pumice]`).
+    Codex,
+    /// Generic JSON MCP client (`mcpServers.pumice`).
+    Generic,
+}
+
+#[derive(Debug, Args)]
+pub struct McpConfigArgs {
+    /// Target MCP client format.
+    #[arg(long, value_enum, default_value_t = McpClientKind::ClaudeCode)]
+    pub client: McpClientKind,
+
+    /// Inline the plaintext token instead of referencing `${PUMICE_AGENT_TOKEN}` (insecure; not recommended).
+    #[arg(long)]
+    pub inline_token: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,8 +173,19 @@ fn id_key(id: &Value) -> String {
 }
 
 pub async fn execute(ctx: &CommandContext, args: McpArgs) -> Result<ExitCode> {
-    if let Some(remote_url) = args.remote_url {
-        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
+    let remote_url = ignore_empty_env_str(args.remote_url, "PUMICE_REMOTE_URL");
+    let token = ignore_empty_env_str(args.token, "PUMICE_AGENT_TOKEN");
+    let ca_cert = ignore_empty_env_path(args.ca_cert, "PUMICE_CA_CERT");
+    let remote_profile = ignore_empty_env_str(args.remote_profile, "PUMICE_PROFILE");
+
+    if let Some(McpAction::Config(cfg)) = args.action {
+        return execute_config(ctx, cfg, remote_url, token, ca_cert, remote_profile);
+    }
+
+    if let Some(conn) =
+        resolve_remote_connection(remote_url, token, ca_cert, remote_profile, false)?
+    {
+        let client = RemoteHttpClient::new_with_ca_cert(&conn.url, conn.token, conn.ca_cert)?;
         if !client.is_loopback() && !client.has_token() {
             bail!(
                 "refusing unauthenticated remote MCP bridge to non-loopback host `{}`: pass --token or set PUMICE_AGENT_TOKEN",
@@ -623,4 +677,250 @@ fn jsonrpc_error(id: Value, code: i64, message: String) -> Value {
             "message": message
         }
     })
+}
+
+#[derive(Debug, Serialize)]
+struct McpServerEntry {
+    command: &'static str,
+    args: Vec<String>,
+    env: std::collections::BTreeMap<&'static str, String>,
+}
+
+fn execute_config(
+    ctx: &CommandContext,
+    args: McpConfigArgs,
+    remote_url: Option<String>,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+    remote_profile: Option<String>,
+) -> Result<ExitCode> {
+    let conn = require_remote_connection(remote_url, token, ca_cert, remote_profile)?;
+    let url = conn.url.trim().to_owned();
+    validate_remote_url(&url)?;
+
+    let token_value = if args.inline_token {
+        let raw = normalize_bearer_token(conn.token)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "--inline-token requires a bearer token (pass --token, set PUMICE_AGENT_TOKEN, or store a token in the remote profile)"
+            )
+        })?;
+        eprintln!(
+            "warning: --inline-token embedded a plaintext bearer token in generated MCP config; prefer env var reference `${{PUMICE_AGENT_TOKEN}}` instead"
+        );
+        raw
+    } else {
+        "${PUMICE_AGENT_TOKEN}".to_owned()
+    };
+
+    let mut mcp_args = vec!["mcp".to_owned(), "--remote-url".to_owned(), url];
+    if let Some(ca_cert) = conn.ca_cert {
+        mcp_args.push("--ca-cert".to_owned());
+        mcp_args.push(ca_cert.display().to_string());
+    }
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert("PUMICE_AGENT_TOKEN", token_value);
+
+    let entry = McpServerEntry {
+        command: "pumice",
+        args: mcp_args,
+        env,
+    };
+
+    match args.client {
+        McpClientKind::ClaudeCode | McpClientKind::Cursor | McpClientKind::Generic => {
+            let payload = json!({
+                "mcpServers": {
+                    "pumice": entry,
+                }
+            });
+            print_json(&payload)?;
+        }
+        McpClientKind::Codex => {
+            let toml = render_codex_toml(&entry);
+            if ctx.json {
+                let payload = json!({
+                    "client": "codex",
+                    "format": "toml",
+                    "toml": toml,
+                    "mcp_servers": {
+                        "pumice": entry,
+                    }
+                });
+                print_json(&payload)?;
+            } else {
+                print!("{toml}");
+            }
+        }
+    }
+
+    Ok(ExitCode::SUCCESS)
+}
+
+fn render_codex_toml(entry: &McpServerEntry) -> String {
+    let args_list: Vec<String> = entry.args.iter().map(|a| toml_basic_string(a)).collect();
+    let mut out = String::new();
+    out.push_str("[mcp_servers.pumice]\n");
+    out.push_str(&format!("command = {}\n", toml_basic_string(entry.command)));
+    out.push_str(&format!("args = [{}]\n", args_list.join(", ")));
+    out.push('\n');
+    out.push_str("[mcp_servers.pumice.env]\n");
+    for (k, v) in &entry.env {
+        out.push_str(&format!("{k} = {}\n", toml_basic_string(v)));
+    }
+    out
+}
+
+fn toml_basic_string(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                out.push_str(&format!("\\u{:04X}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::*;
+    use crate::commands::{Cli, Command};
+
+    #[test]
+    fn clap_tree_has_no_flag_conflicts() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn mcp_existing_flags_and_subcommand_parse_without_collision() {
+        let local_agent =
+            Cli::try_parse_from(["pumice", "mcp", "--profile", "agent", "--auto-start-daemon"])
+                .unwrap();
+        match local_agent.command {
+            Command::Mcp(m) => {
+                assert!(m.action.is_none());
+                assert_eq!(m.profile, McpProfile::Agent);
+                assert!(m.auto_start_daemon);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let remote_bridge = Cli::try_parse_from([
+            "pumice",
+            "mcp",
+            "--remote-url",
+            "https://kvm-host:8443",
+            "--token",
+            "tok",
+            "--remote-profile",
+            "home",
+        ])
+        .unwrap();
+        match remote_bridge.command {
+            Command::Mcp(m) => {
+                assert!(m.action.is_none());
+                assert_eq!(m.remote_url.as_deref(), Some("https://kvm-host:8443"));
+                assert_eq!(m.token.as_deref(), Some("tok"));
+                assert_eq!(m.remote_profile.as_deref(), Some("home"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let config_cmd = Cli::try_parse_from([
+            "pumice",
+            "mcp",
+            "config",
+            "--client",
+            "codex",
+            "--remote-url",
+            "https://kvm-host:8443",
+            "--ca-cert",
+            "/etc/pumice/ca.pem",
+            "--remote-profile",
+            "home",
+            "--inline-token",
+        ])
+        .unwrap();
+        match config_cmd.command {
+            Command::Mcp(m) => {
+                assert_eq!(m.remote_url.as_deref(), Some("https://kvm-host:8443"));
+                assert_eq!(m.ca_cert, Some(PathBuf::from("/etc/pumice/ca.pem")));
+                assert_eq!(m.remote_profile.as_deref(), Some("home"));
+                match m.action {
+                    Some(McpAction::Config(c)) => {
+                        assert_eq!(c.client, McpClientKind::Codex);
+                        assert!(c.inline_token);
+                    }
+                    other => panic!("unexpected mcp action: {other:?}"),
+                }
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Flag before `config` also parses identically, and `--profile` stays local to `mcp`
+        // (never colliding on `mcp config`).
+        let before_subcmd = Cli::try_parse_from([
+            "pumice",
+            "mcp",
+            "--remote-url",
+            "https://before.example:8443",
+            "config",
+            "--client",
+            "cursor",
+        ])
+        .unwrap();
+        match before_subcmd.command {
+            Command::Mcp(m) => {
+                assert_eq!(m.remote_url.as_deref(), Some("https://before.example:8443"));
+                assert!(matches!(
+                    m.action,
+                    Some(McpAction::Config(McpConfigArgs {
+                        client: McpClientKind::Cursor,
+                        inline_token: false
+                    }))
+                ));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from(["pumice", "mcp", "config", "--profile", "agent"]).is_err(),
+            "`--profile` must not leak into `mcp config`"
+        );
+    }
+
+    #[test]
+    fn renders_codex_toml_with_proper_escaping() {
+        let mut env = std::collections::BTreeMap::new();
+        env.insert("PUMICE_AGENT_TOKEN", "${PUMICE_AGENT_TOKEN}".to_owned());
+        let entry = McpServerEntry {
+            command: "pumice",
+            args: vec![
+                "mcp".to_owned(),
+                "--remote-url".to_owned(),
+                "https://kvm-host:8443".to_owned(),
+                "--ca-cert".to_owned(),
+                r#"C:\certs\"ca".pem"#.to_owned(),
+            ],
+            env,
+        };
+        let toml = render_codex_toml(&entry);
+        assert!(toml.contains("[mcp_servers.pumice]\n"));
+        assert!(toml.contains("command = \"pumice\"\n"));
+        assert!(toml.contains(r#""C:\\certs\\\"ca\".pem""#));
+        assert!(toml.contains("[mcp_servers.pumice.env]\n"));
+        assert!(toml.contains("PUMICE_AGENT_TOKEN = \"${PUMICE_AGENT_TOKEN}\"\n"));
+    }
 }

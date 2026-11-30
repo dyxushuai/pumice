@@ -22,6 +22,9 @@ use crate::output::{
     WorkspaceDiffEntryView as DiffEntryView, WorkspaceDiffStatsView as DiffStatsView,
     WorkspaceDriftEntryView as DriftEntryView, print_json,
 };
+use crate::profile::{
+    ca_cert_value_parser, ignore_empty_env_path, ignore_empty_env_str, resolve_remote_connection,
+};
 use crate::remote_http::RemoteHttpClient;
 use crate::remote_sync::{
     RemoteMergeBackRequest, RemoteMergeSecurityWarning, remote_merge_back, remote_pull, remote_push,
@@ -138,8 +141,12 @@ pub struct PushArgs {
     pub token: Option<String>,
 
     /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
-    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH", value_parser = ca_cert_value_parser())]
     pub ca_cert: Option<PathBuf>,
+
+    /// Named remote profile from `pumice remote` config (or `PUMICE_PROFILE`) for `--remote` mode.
+    #[arg(long, env = "PUMICE_PROFILE")]
+    pub profile: Option<String>,
 
     /// Optional commit message (`--remote` mode).
     #[arg(long)]
@@ -185,8 +192,12 @@ pub struct PullArgs {
     pub token: Option<String>,
 
     /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
-    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH", value_parser = ca_cert_value_parser())]
     pub ca_cert: Option<PathBuf>,
+
+    /// Named remote profile from `pumice remote` config (or `PUMICE_PROFILE`) for `--remote` mode.
+    #[arg(long, env = "PUMICE_PROFILE")]
+    pub profile: Option<String>,
 
     /// Base branch or commit digest for remote delta export (`--remote` mode).
     #[arg(long)]
@@ -274,8 +285,12 @@ pub struct MergeBackArgs {
     pub token: Option<String>,
 
     /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
-    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH", value_parser = ca_cert_value_parser())]
     pub ca_cert: Option<PathBuf>,
+
+    /// Named remote profile from `pumice remote` config (or `PUMICE_PROFILE`) for `--remote` mode.
+    #[arg(long, env = "PUMICE_PROFILE")]
+    pub profile: Option<String>,
 
     /// Permit merging back changes touching high-risk host auto-execution surfaces (`--remote` only).
     #[arg(long)]
@@ -611,8 +626,12 @@ async fn run_diff(ctx: &CommandContext, args: DiffArgs) -> Result<ExitCode> {
 }
 
 async fn run_push(ctx: &CommandContext, args: PushArgs) -> Result<ExitCode> {
-    if let Some(remote_url) = args.remote {
-        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
+    let remote = ignore_empty_env_str(args.remote, "PUMICE_REMOTE_URL");
+    let token = ignore_empty_env_str(args.token, "PUMICE_REMOTE_TOKEN");
+    let ca_cert = ignore_empty_env_path(args.ca_cert, "PUMICE_CA_CERT");
+    let profile = ignore_empty_env_str(args.profile, "PUMICE_PROFILE");
+    if let Some(conn) = resolve_remote_connection(remote, token, ca_cert, profile, false)? {
+        let client = RemoteHttpClient::new_with_ca_cert(&conn.url, conn.token, conn.ca_cert)?;
         let report = remote_push(
             &client,
             std::path::Path::new(&args.target),
@@ -691,13 +710,19 @@ async fn run_push(ctx: &CommandContext, args: PushArgs) -> Result<ExitCode> {
 }
 
 async fn run_pull(ctx: &CommandContext, args: PullArgs) -> Result<ExitCode> {
-    if let Some(remote_url) = args.remote {
+    let remote = ignore_empty_env_str(args.remote, "PUMICE_REMOTE_URL");
+    let token = ignore_empty_env_str(args.token, "PUMICE_REMOTE_TOKEN");
+    let ca_cert = ignore_empty_env_path(args.ca_cert, "PUMICE_CA_CERT");
+    let profile = ignore_empty_env_str(args.profile, "PUMICE_PROFILE");
+    if let Some(conn) = resolve_remote_connection(remote, token, ca_cert, profile, false)? {
         let base_ref = args
             .base
             .as_deref()
             .filter(|s| !s.trim().is_empty())
-            .context("--base <BASE_BRANCH_OR_COMMIT> is required when using --remote")?;
-        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
+            .context(
+                "--base <BASE_BRANCH_OR_COMMIT> is required when using --remote or --profile",
+            )?;
+        let client = RemoteHttpClient::new_with_ca_cert(&conn.url, conn.token, conn.ca_cert)?;
         let report = remote_pull(
             &client,
             std::path::Path::new(&args.target),
@@ -809,7 +834,11 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
 
     let host_dir = resolve_host_path_string(&args.host_dir)?;
 
-    if let Some(remote_url) = args.remote {
+    let remote = ignore_empty_env_str(args.remote, "PUMICE_REMOTE_URL");
+    let token = ignore_empty_env_str(args.token, "PUMICE_REMOTE_TOKEN");
+    let ca_cert = ignore_empty_env_path(args.ca_cert, "PUMICE_CA_CERT");
+    let profile = ignore_empty_env_str(args.profile, "PUMICE_PROFILE");
+    if let Some(conn) = resolve_remote_connection(remote, token, ca_cert, profile, false)? {
         let drift_policy_str = match args.drift_policy {
             DriftPolicyArg::FailOnConflict => "FAIL_ON_CONFLICT",
             DriftPolicyArg::FailOnAny => "FAIL_ON_ANY_DRIFT",
@@ -820,7 +849,7 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
             GitMergeModeArg::WorkingTree => "WORKING_TREE",
             GitMergeModeArg::NewBranch => "NEW_BRANCH",
         };
-        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
+        let client = RemoteHttpClient::new_with_ca_cert(&conn.url, conn.token, conn.ca_cert)?;
         let resp = remote_merge_back(
             &client,
             &RemoteMergeBackRequest {

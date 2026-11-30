@@ -5,8 +5,10 @@ pub mod daemon;
 pub mod disk;
 pub mod doctor;
 pub mod image;
+pub mod remote;
 pub mod sandbox;
 pub mod setup;
+pub mod token;
 pub mod workspace;
 
 use std::path::{Path, PathBuf};
@@ -52,6 +54,10 @@ pub enum Command {
     Workspace(workspace::WorkspaceArgs),
     /// Manage persistent CoW workspace disks.
     Disk(disk::DiskArgs),
+    /// Manage saved remote `pumiced` gateway profiles.
+    Remote(remote::RemoteArgs),
+    /// Mint, list, and revoke scoped agent tokens on a remote `pumiced` gateway.
+    Token(token::TokenArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Mcp(McpArgs),
 
@@ -125,6 +131,8 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Image(args) => image::execute(&ctx, args).await,
         Command::Workspace(args) => workspace::execute(&ctx, args).await,
         Command::Disk(args) => disk::execute(&ctx, args).await,
+        Command::Remote(args) => remote::execute(&ctx, args).await,
+        Command::Token(args) => token::execute(&ctx, args).await,
         Command::Mcp(args) => mcp::execute(&ctx, args).await,
         Command::Create(args) => sandbox::run_create(&ctx, args).await,
         Command::Ls(args) => sandbox::run_ls(&ctx, args).await,
