@@ -48,6 +48,28 @@ pub enum PolicyError {
         /// Human-readable reason the ID was rejected.
         reason: &'static str,
     },
+
+    /// An L7 HTTP capability rule was malformed (for example empty methods or invalid path prefix).
+    #[error("invalid HTTP capability rule `{input}`: {reason}")]
+    InvalidCapabilityRule {
+        /// Original caller-provided method or path prefix.
+        input: String,
+        /// Human-readable reason the rule was rejected.
+        reason: &'static str,
+    },
+
+    /// An outbound HTTP request violated the configured L7 capability or read-only host policy.
+    #[error("HTTP capability denied for `{method} {host}{path}`: {reason}")]
+    CapabilityDenied {
+        /// Normalized destination host.
+        host: String,
+        /// Normalized HTTP method.
+        method: String,
+        /// Normalized request path (query string stripped).
+        path: String,
+        /// Human-readable reason the capability check failed.
+        reason: &'static str,
+    },
 }
 
 /// Errors returned when constructing or registering secrets and placeholders.
@@ -104,6 +126,15 @@ pub enum SecretError {
     /// Failed to compile the multi-pattern substitution automaton.
     #[error("failed to build secret matcher: {0}")]
     MatcherBuild(String),
+
+    /// Secret method or path prefix scope configuration was invalid.
+    #[error("invalid scope for secret `{name}`: {reason}")]
+    InvalidScope {
+        /// Secret name.
+        name: String,
+        /// Human-readable reason the scope was rejected.
+        reason: &'static str,
+    },
 }
 
 /// Errors returned when inspecting or rewriting an outbound HTTP request for secret injection.
@@ -117,6 +148,24 @@ pub enum SecretInjectionError {
         secret_name: String,
         /// Normalized destination host of the outbound request.
         target_host: String,
+    },
+
+    /// A registered placeholder appeared on a request whose HTTP method or path fell outside that
+    /// secret's configured scope.
+    #[error(
+        "secret `{secret_name}` is not authorized for `{method} {target_host}{path}`: {reason}"
+    )]
+    ScopeDenied {
+        /// Name of the secret whose placeholder was detected.
+        secret_name: String,
+        /// Normalized destination host of the outbound request.
+        target_host: String,
+        /// Normalized HTTP method of the outbound request.
+        method: String,
+        /// Normalized request path (query string stripped).
+        path: String,
+        /// Human-readable reason the scope rejected the request.
+        reason: &'static str,
     },
 
     /// A registered placeholder appeared in a request component (such as query or body) not

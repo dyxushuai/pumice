@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::error::ProxyError;
-use crate::policy::{AllowRule, ConnectMode, EgressPolicy, HostPattern, PrivateIpPolicy};
+use crate::policy::{
+    AllowRule, ConnectMode, EgressPolicy, HostPattern, HttpCapabilityRule, PrivateIpPolicy,
+};
 use crate::sandbox::{SandboxId, SandboxProfile};
 use crate::secret::{
     InjectionTargets, PlaceholderMismatchAction, PlaceholderToken, SecretBinding, SecretValue,
@@ -157,6 +159,12 @@ pub struct SecretSpec {
     /// Request components where injection is permitted (defaults to headers only).
     #[serde(default)]
     pub targets: InjectionTargets,
+    /// Optional HTTP methods where this secret may be injected (empty = all methods).
+    #[serde(default)]
+    pub allowed_methods: Vec<String>,
+    /// Optional URL path prefixes (starting with `/`) where this secret may be injected (empty = all paths).
+    #[serde(default)]
+    pub allowed_path_prefixes: Vec<String>,
 }
 
 /// Declarative Mode 1 HTTP -> HTTPS upstream upgrade mode in [`ProxyTlsFileConfig`].
@@ -311,6 +319,12 @@ pub struct ProxyFileConfig {
     /// Allowlisted outbound host/CIDR/port specs (empty = strict default-deny).
     #[serde(default)]
     pub allowed_hosts: Vec<String>,
+    /// Host patterns restricted to read-only HTTP methods (`GET` and `HEAD`).
+    #[serde(default)]
+    pub read_only_hosts: Vec<HostPattern>,
+    /// Optional L7 HTTP capability rules restricting allowed methods and URL path prefixes.
+    #[serde(default)]
+    pub capabilities: Vec<HttpCapabilityRule>,
     /// Private/loopback/metadata IP policy (defaults to `block_all`).
     #[serde(default)]
     pub private_ip_policy: PrivateIpPolicy,
@@ -364,7 +378,9 @@ impl ProxyFileConfig {
         policy_builder
             .allow_specs(&self.allowed_hosts)?
             .private_ip_policy(self.private_ip_policy)
-            .connect_mode(self.connect_mode);
+            .connect_mode(self.connect_mode)
+            .read_only_hosts(self.read_only_hosts)
+            .capabilities(self.capabilities)?;
         let policy = policy_builder.build();
 
         let mut vault_builder = SecretVault::builder();
@@ -372,12 +388,14 @@ impl ProxyFileConfig {
         for spec in self.secrets {
             let placeholder = spec.placeholder.unwrap_or_else(PlaceholderToken::generate);
             let value = spec.source.load(&spec.name)?;
-            let binding = SecretBinding::try_new(
+            let binding = SecretBinding::try_new_scoped(
                 spec.name,
                 placeholder,
                 value,
                 spec.allowed_hosts,
                 spec.targets,
+                spec.allowed_methods,
+                spec.allowed_path_prefixes,
             )?;
             vault_builder.add_binding(binding);
         }
@@ -522,5 +540,102 @@ mod tests {
         let unknown_tls = r#"{"tls": {"unknown_tls_flag": true}}"#;
         serde_json::from_str::<ProxyFileConfig>(unknown_tls)
             .expect_err("unknown tls field must be rejected");
+    }
+
+    #[test]
+    fn loads_capability_rules_read_only_hosts_and_scoped_secrets_from_json() {
+        let json = serde_json::json!({
+            "sandbox_id": "sb-l7",
+            "allowed_hosts": ["api.github.com:443", "docs.github.com:443"],
+            "read_only_hosts": ["docs.github.com"],
+            "capabilities": [
+                {
+                    "host": "api.github.com",
+                    "methods": ["get", "post"],
+                    "path_prefixes": ["/repos/myorg"]
+                }
+            ],
+            "secrets": [
+                {
+                    "name": "GITHUB_TOKEN",
+                    "source": { "kind": "literal", "value": "ghp_test1234567890" },
+                    "allowed_hosts": ["api.github.com"],
+                    "allowed_methods": ["get"],
+                    "allowed_path_prefixes": ["/repos/myorg"]
+                }
+            ]
+        });
+
+        let cfg: ProxyFileConfig = serde_json::from_value(json).expect("valid L7 config parses");
+        let (_, profile) = cfg.into_profile().expect("materialize L7 profile");
+        assert_eq!(profile.policy().read_only_hosts().len(), 1);
+        assert_eq!(profile.policy().capabilities().len(), 1);
+        assert_eq!(
+            profile.policy().capabilities()[0].methods,
+            vec!["GET", "POST"]
+        );
+        profile
+            .policy()
+            .check_http_capability("docs.github.com", "GET", "/en")
+            .expect("read_only_hosts allows GET");
+        profile
+            .policy()
+            .check_http_capability("docs.github.com", "POST", "/en")
+            .expect_err("read_only_hosts denies POST");
+        profile
+            .policy()
+            .check_http_capability("api.github.com", "POST", "/repos/myorg/issues")
+            .expect("capability allows POST /repos/myorg/issues");
+        profile
+            .policy()
+            .check_http_capability("api.github.com", "GET", "/repos/other")
+            .expect_err("capability denies /repos/other");
+
+        // Verify scoped secret loaded from JSON enforces allowed_methods & allowed_path_prefixes.
+        let gh_ph = profile
+            .guest_env()
+            .get("GITHUB_TOKEN")
+            .expect("placeholder")
+            .clone();
+        let mut ok_headers = http::HeaderMap::new();
+        ok_headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {gh_ph}")).expect("hdr"),
+        );
+        let mut ok_uri: http::Uri = "/repos/myorg/pulls?state=open".parse().expect("uri");
+        let mut ok_body = bytes::Bytes::new();
+        let report = profile
+            .vault()
+            .inject_request_for_method(
+                "api.github.com",
+                "GET",
+                &mut ok_headers,
+                &mut ok_uri,
+                &mut ok_body,
+            )
+            .expect("scoped secret injects on GET /repos/myorg/pulls");
+        assert_eq!(report.injected_secret_names, vec!["GITHUB_TOKEN"]);
+        assert_eq!(
+            ok_headers.get(http::header::AUTHORIZATION).expect("hdr"),
+            "Bearer ghp_test1234567890"
+        );
+
+        let mut bad_headers = http::HeaderMap::new();
+        bad_headers.insert(
+            http::header::AUTHORIZATION,
+            http::HeaderValue::from_str(&format!("Bearer {gh_ph}")).expect("hdr"),
+        );
+        let mut bad_uri: http::Uri = "/repos/myorg/issues".parse().expect("uri");
+        let mut bad_body = bytes::Bytes::new();
+        assert!(matches!(
+            profile.vault().inject_request_for_method(
+                "api.github.com",
+                "POST",
+                &mut bad_headers,
+                &mut bad_uri,
+                &mut bad_body,
+            ),
+            Err(crate::error::SecretInjectionError::ScopeDenied { .. })
+        ));
     }
 }

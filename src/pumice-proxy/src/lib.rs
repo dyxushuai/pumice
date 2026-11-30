@@ -41,8 +41,8 @@ pub use error::{
     ValidationError,
 };
 pub use policy::{
-    AllowRule, ConnectMode, EgressPolicy, EgressPolicyBuilder, HostPattern, IpNet, PolicyDecision,
-    PortFilter, PrivateIpPolicy,
+    AllowRule, ConnectMode, EgressPolicy, EgressPolicyBuilder, HostPattern, HttpCapabilityRule,
+    IpNet, PolicyDecision, PortFilter, PrivateIpPolicy,
 };
 pub use resolver::{DnsResolver, StaticResolver, SystemResolver, resolve_and_validate};
 pub use sandbox::{SandboxId, SandboxProfile, SandboxRegistry};

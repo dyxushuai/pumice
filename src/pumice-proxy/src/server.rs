@@ -37,8 +37,8 @@ use crate::audit::{
     AuditDecision, AuditEvent, AuditSink, MetricsSnapshot, ProxyMetrics, TracingAuditSink,
 };
 use crate::config::ProxyLimits;
-use crate::error::{ProxyError, SecretInjectionError, ValidationError};
-use crate::policy::{ConnectMode, PolicyDecision, normalize_host};
+use crate::error::{PolicyError, ProxyError, SecretInjectionError, ValidationError};
+use crate::policy::{ConnectMode, PolicyDecision, normalize_host, sanitize_path_for_error};
 use crate::resolver::{DnsResolver, SystemResolver, resolve_and_validate};
 use crate::sandbox::{SandboxId, SandboxProfile, SandboxRegistry};
 use crate::tls::{EphemeralMitmCa, ProxyTlsInspector, UpstreamTlsConfig};
@@ -991,6 +991,17 @@ async fn handle_mitm_http_request(
         }
     };
 
+    if let Some(denied) = enforce_http_capability(
+        &state,
+        &profile,
+        &method,
+        &connect_host,
+        connect_port,
+        &origin_uri,
+    ) {
+        return denied;
+    }
+
     let (parts, incoming_body) = req.into_parts();
     let mut headers = parts.headers;
     strip_hop_by_hop_headers(&mut headers);
@@ -1086,6 +1097,12 @@ async fn handle_http_forward(
             );
             return text_response(StatusCode::FORBIDDEN, "egress blocked by SSRF guard");
         }
+    }
+
+    if let Some(denied) =
+        enforce_http_capability(&state, &profile, &method, &host, port, &origin_uri)
+    {
+        return denied;
     }
 
     let (parts, incoming_body) = req.into_parts();
@@ -1196,12 +1213,16 @@ async fn execute_upstream_http_exchange(
     is_mitm: bool,
     preconnected_tls: Option<ClientTlsStream<TcpStream>>,
 ) -> Response<Full<Bytes>> {
-    // Phase 1: block cross-host or disallowed-component placeholder exfiltration BEFORE DNS lookup
-    // or opening any upstream socket, without materializing real secret bytes yet.
-    if let Err(err) = profile
-        .vault()
-        .validate_request(&host, &headers, &origin_uri, body.as_ref())
-    {
+    // Phase 1: block cross-host, method/path-scope, or disallowed-component placeholder
+    // exfiltration BEFORE DNS lookup or opening any upstream socket, without materializing real
+    // secret bytes yet.
+    if let Err(err) = profile.vault().validate_request_for_method(
+        &host,
+        method.as_str(),
+        &headers,
+        &origin_uri,
+        body.as_ref(),
+    ) {
         return secret_injection_error_response(state, &method, &host, port, err);
     }
 
@@ -1215,16 +1236,18 @@ async fn execute_upstream_http_exchange(
         },
     };
 
-    // Phase 2: inject real secrets in-flight strictly after policy, SSRF, and upstream dial/TLS
-    // pass.
-    let injection_report =
-        match profile
-            .vault()
-            .inject_request(&host, &mut headers, &mut origin_uri, &mut body)
-        {
-            Ok(report) => report,
-            Err(err) => return secret_injection_error_response(state, &method, &host, port, err),
-        };
+    // Phase 2: inject real secrets in-flight strictly after policy, L7 capability, SSRF, and
+    // upstream dial/TLS pass.
+    let injection_report = match profile.vault().inject_request_for_method(
+        &host,
+        method.as_str(),
+        &mut headers,
+        &mut origin_uri,
+        &mut body,
+    ) {
+        Ok(report) => report,
+        Err(err) => return secret_injection_error_response(state, &method, &host, port, err),
+    };
 
     if !injection_report.injected_secret_names.is_empty() {
         state.metrics.secrets_injected.fetch_add(
@@ -1617,6 +1640,45 @@ async fn copy_bidirectional_with_idle_timeout<A, B>(
     }
 }
 
+fn enforce_http_capability(
+    state: &ProxyState,
+    profile: &SandboxProfile,
+    method: &Method,
+    host: &str,
+    port: u16,
+    origin_uri: &Uri,
+) -> Option<Response<Full<Bytes>>> {
+    let raw_path = origin_uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let Err(err) = profile
+        .policy()
+        .check_http_capability(host, method.as_str(), raw_path)
+    else {
+        return None;
+    };
+
+    let (audit_path, reason) = match err {
+        PolicyError::CapabilityDenied { path, reason, .. } => (path, reason.to_owned()),
+        other => (sanitize_path_for_error(raw_path), other.to_string()),
+    };
+
+    state.metrics.denied_policy.fetch_add(1, Ordering::Relaxed);
+    state.record_audit(
+        method,
+        host,
+        port,
+        AuditDecision::CapabilityDenied {
+            path: audit_path,
+            reason,
+        },
+    );
+    Some(text_response(
+        StatusCode::FORBIDDEN,
+        "egress denied by HTTP capability policy",
+    ))
+}
+
 fn secret_injection_error_response(
     state: &ProxyState,
     method: &Method,
@@ -1624,28 +1686,47 @@ fn secret_injection_error_response(
     port: u16,
     err: SecretInjectionError,
 ) -> Response<Full<Bytes>> {
-    let secret_name = match &err {
-        SecretInjectionError::HostMismatch { secret_name, .. }
-        | SecretInjectionError::TargetDisallowed { secret_name, .. }
-        | SecretInjectionError::InvalidRewrittenHttp { secret_name, .. } => secret_name.clone(),
-    };
     state
         .metrics
         .denied_secret_leak
         .fetch_add(1, Ordering::Relaxed);
-    state.record_audit(
-        method,
-        host,
-        port,
-        AuditDecision::DeniedSecretLeak {
-            secret_name,
-            reason: err.to_string(),
-        },
-    );
-    text_response(
-        StatusCode::FORBIDDEN,
-        "secret placeholder rejected for destination",
-    )
+    match &err {
+        SecretInjectionError::ScopeDenied {
+            secret_name, path, ..
+        } => {
+            state.record_audit(
+                method,
+                host,
+                port,
+                AuditDecision::SecretScopeDenied {
+                    secret_name: secret_name.clone(),
+                    path: path.clone(),
+                    reason: err.to_string(),
+                },
+            );
+            text_response(
+                StatusCode::FORBIDDEN,
+                "secret placeholder rejected for request method or path",
+            )
+        }
+        SecretInjectionError::HostMismatch { secret_name, .. }
+        | SecretInjectionError::TargetDisallowed { secret_name, .. }
+        | SecretInjectionError::InvalidRewrittenHttp { secret_name, .. } => {
+            state.record_audit(
+                method,
+                host,
+                port,
+                AuditDecision::DeniedSecretLeak {
+                    secret_name: secret_name.clone(),
+                    reason: err.to_string(),
+                },
+            );
+            text_response(
+                StatusCode::FORBIDDEN,
+                "secret placeholder rejected for destination",
+            )
+        }
+    }
 }
 
 enum ForwardFailure {

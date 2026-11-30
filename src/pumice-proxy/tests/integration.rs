@@ -15,10 +15,10 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use pumice_proxy::{
-    AllowRule, AuditDecision, ConnectMode, EgressPolicy, InjectionTargets, MemoryAuditSink,
-    PlaceholderMismatchAction, PlaceholderToken, PortFilter, PrivateIpPolicy, ProxyLimits,
-    ProxyServer, SandboxId, SandboxProfile, SandboxRegistry, SecretBinding, SecretValue,
-    SecretVault, StaticResolver,
+    AllowRule, AuditDecision, ConnectMode, EgressPolicy, HttpCapabilityRule, InjectionTargets,
+    MemoryAuditSink, PlaceholderMismatchAction, PlaceholderToken, PortFilter, PrivateIpPolicy,
+    ProxyLimits, ProxyServer, SandboxId, SandboxProfile, SandboxRegistry, SecretBinding,
+    SecretValue, SecretVault, StaticResolver,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -910,6 +910,341 @@ mod tests {
         }
         assert_eq!(handle.metrics().http_allowed, 16);
         assert_eq!(upstream.hit_count(), 16);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn l7_read_only_hosts_capabilities_and_scoped_secrets_enforced_end_to_end() {
+        let upstream = MockUpstream::spawn().await;
+        let port = upstream.port();
+        let audit = Arc::new(MemoryAuditSink::with_capacity(64));
+
+        let gh_placeholder = PlaceholderToken::generate();
+        let real_gh_secret = "ghp_realScopedSecretToken12345678";
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "docs.example.test".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "api.github.test".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly)
+            .read_only_host("docs.example.test".parse().expect("host"))
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "api.github.test".parse().expect("host"),
+                    vec!["GET".into(), "POST".into()],
+                    vec!["/repos/org".into()],
+                )
+                .expect("cap rule"),
+            )
+            .expect("add cap rule");
+
+        let scoped_secret = SecretBinding::try_new_scoped(
+            "GITHUB_TOKEN",
+            gh_placeholder.clone(),
+            SecretValue::try_new("GITHUB_TOKEN", real_gh_secret).expect("valid secret"),
+            vec!["api.github.test".parse().expect("host")],
+            InjectionTargets::headers_only(),
+            vec!["GET".into()],
+            vec!["/repos/org/pulls".into()],
+        )
+        .expect("scoped secret");
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.add_binding(scoped_secret);
+        let vault = vault_builder.build().expect("vault");
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("docs.example.test", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("api.github.test", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-l7-http").expect("id"),
+            SandboxProfile::new(policy_builder.build(), vault),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        // 1. read_only_hosts allows GET and HEAD, blocks POST and DELETE.
+        let docs_get = format!(
+            "GET http://docs.example.test:{port}/guide HTTP/1.1\r\nHost: docs.example.test:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_raw_http_tcp(handle.local_addr(), &docs_get).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "docs GET: {resp}");
+
+        let docs_head = format!(
+            "HEAD http://docs.example.test:{port}/guide HTTP/1.1\r\nHost: docs.example.test:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_raw_http_tcp(handle.local_addr(), &docs_head).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "docs HEAD: {resp}");
+
+        for method in ["POST", "DELETE"] {
+            let req = format!(
+                "{method} http://docs.example.test:{port}/guide HTTP/1.1\r\nHost: docs.example.test:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let resp = send_raw_http_tcp(handle.local_addr(), &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "docs {method} must be blocked: {resp}"
+            );
+        }
+
+        // 2. capabilities allows GET /repos/org/pulls?state=open and injects scoped GITHUB_TOKEN.
+        let allowed_secret_req = format!(
+            "GET http://api.github.test:{port}/repos/org/pulls?state=open HTTP/1.1\r\n\
+             Host: api.github.test:{port}\r\n\
+             Authorization: Bearer {gh_placeholder}\r\n\
+             Connection: close\r\n\r\n"
+        );
+        let resp = send_raw_http_tcp(handle.local_addr(), &allowed_secret_req).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "allowed GET: {resp}");
+        assert!(
+            !resp.contains(real_gh_secret),
+            "real secret must be scrubbed from response: {resp}"
+        );
+        let last = upstream.last_request().await.expect("recorded request");
+        assert_eq!(last.uri, "/repos/org/pulls?state=open");
+        assert!(
+            last.headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == &format!("Bearer {real_gh_secret}"))
+        );
+
+        // 3. capabilities blocks DELETE /repos/org/pulls and GET /repos/other and traversal.
+        for bad_req in [
+            format!(
+                "DELETE http://api.github.test:{port}/repos/org/pulls HTTP/1.1\r\nHost: api.github.test:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET http://api.github.test:{port}/repos/other HTTP/1.1\r\nHost: api.github.test:{port}\r\nConnection: close\r\n\r\n"
+            ),
+            format!(
+                "GET http://api.github.test:{port}/repos/org/../other HTTP/1.1\r\nHost: api.github.test:{port}\r\nConnection: close\r\n\r\n"
+            ),
+        ] {
+            let resp = send_raw_http_tcp(handle.local_addr(), &bad_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "capability violation must return 403: {resp}"
+            );
+        }
+
+        // 4. Scoped secret blocks injection with 403 when capability allows POST /repos/org/issues
+        //    or GET /repos/org/issues, but secret scope only permits GET /repos/org/pulls.
+        let hits_before_secret_denials = upstream.hit_count();
+        for bad_secret_req in [
+            format!(
+                "POST http://api.github.test:{port}/repos/org/pulls HTTP/1.1\r\n\
+                 Host: api.github.test:{port}\r\n\
+                 Authorization: Bearer {gh_placeholder}\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n{{}}"
+            ),
+            format!(
+                "GET http://api.github.test:{port}/repos/org/issues HTTP/1.1\r\n\
+                 Host: api.github.test:{port}\r\n\
+                 Authorization: Bearer {gh_placeholder}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        ] {
+            let resp = send_raw_http_tcp(handle.local_addr(), &bad_secret_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "secret scope violation must return 403: {resp}"
+            );
+        }
+        assert_eq!(
+            upstream.hit_count(),
+            hits_before_secret_denials,
+            "denied requests must never reach upstream"
+        );
+
+        let events = audit.snapshot();
+        let cap_denied_count = events
+            .iter()
+            .filter(|e| matches!(e.decision, AuditDecision::CapabilityDenied { .. }))
+            .count();
+        let secret_scope_denied_count = events
+            .iter()
+            .filter(|e| matches!(e.decision, AuditDecision::SecretScopeDenied { .. }))
+            .count();
+        assert_eq!(cap_denied_count, 5, "events: {events:?}");
+        assert_eq!(secret_scope_denied_count, 2, "events: {events:?}");
+
+        // Verify serde serialization uses `capability_denied` and `secret_scope_denied`.
+        let json_events = serde_json::to_string(&events).expect("serialize audit events");
+        assert!(json_events.contains(r#""kind":"capability_denied""#));
+        assert!(json_events.contains(r#""kind":"secret_scope_denied""#));
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn l7_edge_cases_read_only_intersection_traversal_basic_auth_and_leave_opaque() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::STANDARD as BASE64_STD;
+
+        let upstream = MockUpstream::spawn().await;
+        let port = upstream.port();
+        let audit = Arc::new(MemoryAuditSink::with_capacity(64));
+
+        let gh_placeholder = PlaceholderToken::generate();
+        let real_gh_secret = "ghp_edgeCaseSecretToken12345678";
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.github.test".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .allow_rule(AllowRule::with_ports(
+                "dual.github.test".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly)
+            // dual.github.test matches BOTH read_only_hosts and a broader POST capability rule.
+            .read_only_host("dual.github.test".parse().expect("host"))
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "dual.github.test".parse().expect("host"),
+                    vec!["GET".into(), "POST".into()],
+                    vec!["/repos/org".into()],
+                )
+                .expect("dual cap"),
+            )
+            .expect("add dual cap")
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "api.github.test".parse().expect("host"),
+                    vec!["GET".into(), "POST".into()],
+                    vec!["/repos/org".into()],
+                )
+                .expect("api cap"),
+            )
+            .expect("add api cap");
+
+        let scoped_secret = SecretBinding::try_new_scoped(
+            "GITHUB_TOKEN",
+            gh_placeholder.clone(),
+            SecretValue::try_new("GITHUB_TOKEN", real_gh_secret).expect("valid secret"),
+            vec!["api.github.test".parse().expect("host")],
+            InjectionTargets::headers_only(),
+            vec!["GET".into()],
+            vec!["/repos/org/pulls".into()],
+        )
+        .expect("scoped secret");
+
+        let mut vault_builder = SecretVault::builder();
+        vault_builder
+            .add_binding(scoped_secret)
+            // Even under LeaveOpaque, secret method/path scope violations must fail closed (403).
+            .mismatch_action(PlaceholderMismatchAction::LeaveOpaque);
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.github.test", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+        resolver.insert("dual.github.test", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-l7-edge").expect("id"),
+            SandboxProfile::new(
+                policy_builder.build(),
+                vault_builder.build().expect("vault"),
+            ),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        // 1. read_only_hosts overrides broader POST capability on dual.github.test.
+        let dual_get = format!(
+            "GET http://dual.github.test:{port}/repos/org/info HTTP/1.1\r\nHost: dual.github.test:{port}\r\nConnection: close\r\n\r\n"
+        );
+        let resp = send_raw_http_tcp(handle.local_addr(), &dual_get).await;
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "dual GET: {resp}");
+
+        let dual_post = format!(
+            "POST http://dual.github.test:{port}/repos/org/info HTTP/1.1\r\nHost: dual.github.test:{port}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        );
+        let resp = send_raw_http_tcp(handle.local_addr(), &dual_post).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden"),
+            "read_only_hosts must block POST even when capabilities lists POST: {resp}"
+        );
+
+        // 2. Encoded slash, encoded traversal, and matrix-parameter traversal are blocked at L7.
+        for bad_path in [
+            "/repos/org%2Fsub",
+            "/repos/org/%2e%2e/other",
+            "/repos/org/..;v=1/other",
+        ] {
+            let req = format!(
+                "GET http://api.github.test:{port}{bad_path} HTTP/1.1\r\nHost: api.github.test:{port}\r\nConnection: close\r\n\r\n"
+            );
+            let resp = send_raw_http_tcp(handle.local_addr(), &req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "path `{bad_path}` must return 403: {resp}"
+            );
+        }
+
+        // 3. Basic auth & LeaveOpaque secret scope violations still return 403 and never reach upstream.
+        let hits_before = upstream.hit_count();
+        let basic_payload = BASE64_STD.encode(format!("x-access-token:{gh_placeholder}"));
+        for bad_secret_req in [
+            format!(
+                "POST http://api.github.test:{port}/repos/org/pulls HTTP/1.1\r\n\
+                 Host: api.github.test:{port}\r\n\
+                 Authorization: Basic {basic_payload}\r\n\
+                 Content-Length: 2\r\n\
+                 Connection: close\r\n\r\n{{}}"
+            ),
+            format!(
+                "GET http://api.github.test:{port}/repos/org/issues HTTP/1.1\r\n\
+                 Host: api.github.test:{port}\r\n\
+                 Authorization: Bearer {gh_placeholder}\r\n\
+                 Connection: close\r\n\r\n"
+            ),
+        ] {
+            let resp = send_raw_http_tcp(handle.local_addr(), &bad_secret_req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 403 Forbidden"),
+                "scoped secret violation under LeaveOpaque/Basic must return 403: {resp}"
+            );
+        }
+        assert_eq!(upstream.hit_count(), hits_before);
+
+        let events = audit.snapshot();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.decision, AuditDecision::CapabilityDenied { .. }))
+                .count(),
+            4
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.decision, AuditDecision::SecretScopeDenied { .. }))
+                .count(),
+            2
+        );
 
         handle.shutdown().await;
     }
