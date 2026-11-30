@@ -1,12 +1,15 @@
-//! Loopback-only HTTP/1.1 + OpenAPI 3.1.0 REST/JSON gateway for `pumiced`.
+//! HTTP/1.1 + OpenAPI 3.1.0 REST/JSON + Streamable HTTP MCP gateway for `pumiced`.
 //!
-//! Delegates all sandbox, checkpoint, disk, and workspace operations directly to
-//! [`SandboxServiceImpl`] so gRPC and HTTP share one canonical implementation.
+//! Loopback-only by default; remote bind requires explicit `--http-allow-remote` and a >= 32-char
+//! operator `--http-auth-token`. Supports dual-role RBAC (Operator `/v1/**` + `/mcp`, Agent `POST /mcp` only).
 
+pub mod auth;
 mod convert;
+mod handlers_cas_sync;
 mod handlers_io;
 mod handlers_resources;
 mod handlers_sandbox;
+pub mod mcp;
 pub mod openapi;
 mod openapi_schemas;
 mod openapi_schemas_resources;
@@ -18,13 +21,12 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::handler::Handler;
-use axum::http::HeaderValue;
-use axum::http::StatusCode;
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post, put};
@@ -32,14 +34,24 @@ use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
     GetCapabilitiesRequest, ListCheckpointsRequest, ListSandboxesRequest, SandboxState,
 };
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tonic::Request as TonicRequest;
 use tracing::info;
 
-pub use crate::config::{validate_http_addr, validate_http_auth_token};
+pub use crate::config::{
+    validate_http_addr, validate_http_agent_token, validate_http_auth_token, validate_http_bind,
+};
 use crate::sandbox::SandboxManager;
 use crate::service::SandboxServiceImpl;
+use auth::{
+    AgentTokenScope, AgentTokenStore, AuthPrincipal, constant_time_digest_eq,
+    handle_list_agent_tokens, handle_mint_agent_token, handle_revoke_agent_token, token_digest,
+};
+pub use handlers_cas_sync::MAX_CAS_BLOB_BYTES;
+use handlers_cas_sync::{
+    handle_commit_flat_tree, handle_export_delta, handle_get_blob, handle_missing_blobs,
+    handle_put_blob,
+};
 pub use handlers_io::MAX_FILE_COPY_UPLOAD_BYTES;
 use handlers_io::{handle_copy_from_sandbox, handle_copy_to_sandbox, handle_run_command_stream};
 use handlers_resources::{
@@ -67,21 +79,23 @@ struct GatewayState {
     service: SandboxServiceImpl,
     manager: Arc<SandboxManager>,
     auth_token_digest: Option<([u8; 32], usize)>,
+    has_static_agent_token: bool,
+    agent_tokens: Arc<AgentTokenStore>,
 }
 
 impl std::fmt::Debug for GatewayState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("GatewayState")
             .field("auth_token_configured", &self.auth_token_digest.is_some())
+            .field(
+                "static_agent_token_configured",
+                &self.has_static_agent_token,
+            )
             .finish_non_exhaustive()
     }
 }
 
-fn token_digest(token: &str) -> ([u8; 32], usize) {
-    (Sha256::digest(token.as_bytes()).into(), token.len())
-}
-
-/// Loopback-bound HTTP/OpenAPI 3.1.0 gateway server.
+/// HTTP/OpenAPI + Streamable MCP gateway server.
 #[derive(Debug)]
 pub struct HttpGatewayServer {
     listener: TcpListener,
@@ -99,18 +113,52 @@ impl HttpGatewayServer {
         manager: Arc<SandboxManager>,
         auth_token: Option<String>,
     ) -> Result<Self> {
-        validate_http_addr(addr)?;
-        validate_http_auth_token(auth_token.as_deref())?;
+        Self::bind_with_options(addr, manager, auth_token, false, None).await
+    }
+
+    /// Bind the HTTP gateway listener with explicit remote-bind opt-in and optional static agent token.
+    ///
+    /// # Errors
+    /// Returns an error if bind validation fails, tokens are invalid/identical, or binding fails.
+    pub async fn bind_with_options(
+        addr: SocketAddr,
+        manager: Arc<SandboxManager>,
+        auth_token: Option<String>,
+        allow_remote: bool,
+        agent_token: Option<String>,
+    ) -> Result<Self> {
+        validate_http_bind(addr, allow_remote, auth_token.as_deref())?;
+        validate_http_agent_token(agent_token.as_deref())?;
+        if let (Some(op), Some(ag)) = (auth_token.as_deref(), agent_token.as_deref())
+            && op == ag
+        {
+            bail!("--http-agent-token must differ from --http-auth-token");
+        }
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("failed to bind HTTP gateway listener on {addr}"))?;
         let local_addr = listener
             .local_addr()
             .context("failed to query bound HTTP gateway listener address")?;
+        let agent_tokens = Arc::new(AgentTokenStore::new());
+        let has_static_agent_token = agent_token.is_some();
+        if let Some(ref raw_agent) = agent_token {
+            agent_tokens.seed_static_token(
+                raw_agent,
+                AgentTokenScope {
+                    token_id: "static-agent".to_owned(),
+                    sandbox_id: None,
+                    workspace_branch: None,
+                    expires_at: None,
+                },
+            )?;
+        }
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
             auth_token_digest: auth_token.as_deref().map(token_digest),
+            has_static_agent_token,
+            agent_tokens,
         };
         Ok(Self {
             listener,
@@ -125,12 +173,20 @@ impl HttpGatewayServer {
         self.local_addr
     }
 
+    /// Access the gateway's [`AgentTokenStore`].
+    #[must_use]
+    pub fn agent_tokens(&self) -> &Arc<AgentTokenStore> {
+        &self.state.agent_tokens
+    }
+
     /// Build the configured Axum [`Router`] (useful for in-process `tower::ServiceExt` tests).
     pub fn router(manager: Arc<SandboxManager>, auth_token: Option<String>) -> Router {
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
             auth_token_digest: auth_token.as_deref().map(token_digest),
+            has_static_agent_token: false,
+            agent_tokens: Arc::new(AgentTokenStore::new()),
         };
         build_router(state)
     }
@@ -145,11 +201,17 @@ impl HttpGatewayServer {
             local_addr,
             state,
         } = self;
-        let auth_enabled = state.auth_token_digest.is_some();
+        let auth_enabled = state.auth_token_digest.is_some() || state.has_static_agent_token;
+        let bind_scope = if local_addr.ip().is_loopback() {
+            "loopback"
+        } else {
+            "remote"
+        };
         info!(
             addr = %local_addr,
             auth_enabled,
-            "pumiced loopback HTTP/OpenAPI gateway listening"
+            bind_scope,
+            "pumiced HTTP/OpenAPI/MCP gateway listening"
         );
         let app = build_router(state);
         axum::serve(listener, app)
@@ -231,6 +293,19 @@ fn build_router(state: GatewayState) -> Router {
             "/v1/workspaces/merge-back",
             post(handle_merge_back_workspace),
         )
+        .route(
+            "/v1/agent-tokens",
+            get(handle_list_agent_tokens).post(handle_mint_agent_token),
+        )
+        .route("/v1/agent-tokens/{id}", delete(handle_revoke_agent_token))
+        .route("/v1/cas/missing-blobs", post(handle_missing_blobs))
+        .route(
+            "/v1/cas/blobs/{digest}",
+            put(handle_put_blob.layer(DefaultBodyLimit::disable())).get(handle_get_blob),
+        )
+        .route("/v1/cas/commits", post(handle_commit_flat_tree))
+        .route("/v1/cas/export-delta", post(handle_export_delta))
+        .route("/mcp", post(mcp::handle_mcp))
         .fallback(handle_not_found)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_HTTP_BODY_BYTES))
@@ -241,20 +316,6 @@ fn build_router(state: GatewayState) -> Router {
         .with_state(state)
 }
 
-/// Constant-time token comparison over SHA-256 digests so neither token bytes nor length leak.
-fn constant_time_digest_eq(
-    expected_digest: &[u8; 32],
-    expected_len: usize,
-    provided: &str,
-) -> bool {
-    let provided_digest: [u8; 32] = Sha256::digest(provided.as_bytes()).into();
-    let mut diff = 0u8;
-    for (a, b) in expected_digest.iter().zip(provided_digest.iter()) {
-        diff |= a ^ b;
-    }
-    std::hint::black_box(diff) == 0 && expected_len == provided.len()
-}
-
 #[cfg(test)]
 fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
     let (digest, len) = token_digest(expected);
@@ -263,37 +324,62 @@ fn constant_time_token_eq(expected: &str, provided: &str) -> bool {
 
 async fn bearer_auth_middleware(
     State(state): State<GatewayState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     if req.uri().path() == "/v1/healthz" {
         return next.run(req).await;
     }
-    let Some((expected_digest, expected_len)) = state.auth_token_digest else {
-        return next.run(req).await;
-    };
 
     let mut auth_headers = req.headers().get_all(AUTHORIZATION).iter();
-    let Some(header_val) = auth_headers.next() else {
-        return HttpGatewayError::unauthenticated("missing bearer token").into_response();
+    let principal = match auth_headers.next() {
+        Some(header_val) => {
+            if auth_headers.next().is_some() {
+                return HttpGatewayError::unauthenticated("multiple Authorization headers")
+                    .into_response();
+            }
+            let Ok(header_str) = header_val.to_str() else {
+                return HttpGatewayError::unauthenticated("invalid Authorization header")
+                    .into_response();
+            };
+            let Some((scheme, provided)) = header_str.split_once(' ') else {
+                return HttpGatewayError::unauthenticated(
+                    "Authorization header must use Bearer scheme",
+                )
+                .into_response();
+            };
+            if !scheme.eq_ignore_ascii_case("Bearer") || provided.is_empty() {
+                return HttpGatewayError::unauthenticated("invalid bearer token").into_response();
+            }
+
+            if let Some((expected_digest, expected_len)) = state.auth_token_digest
+                && constant_time_digest_eq(&expected_digest, expected_len, provided)
+            {
+                AuthPrincipal::Operator
+            } else if let Some(scope) = state.agent_tokens.verify(provided) {
+                AuthPrincipal::Agent(scope)
+            } else {
+                return HttpGatewayError::unauthenticated("invalid bearer token").into_response();
+            }
+        }
+        None => {
+            if state.auth_token_digest.is_some() || state.has_static_agent_token {
+                return HttpGatewayError::unauthenticated("missing bearer token").into_response();
+            }
+            // Loopback mode with neither operator nor static agent token configured:
+            // preserve existing unauthenticated loopback behavior for Operator routes.
+            AuthPrincipal::Operator
+        }
     };
-    if auth_headers.next().is_some() {
-        return HttpGatewayError::unauthenticated("multiple Authorization headers").into_response();
-    }
-    let Ok(header_str) = header_val.to_str() else {
-        return HttpGatewayError::unauthenticated("invalid Authorization header").into_response();
-    };
-    let Some((scheme, provided)) = header_str.split_once(' ') else {
-        return HttpGatewayError::unauthenticated("Authorization header must use Bearer scheme")
-            .into_response();
-    };
-    if !scheme.eq_ignore_ascii_case("Bearer")
-        || provided.is_empty()
-        || !constant_time_digest_eq(&expected_digest, expected_len, provided)
+
+    if matches!(principal, AuthPrincipal::Agent(_))
+        && !(req.uri().path() == "/mcp" && req.method() == Method::POST)
     {
-        return HttpGatewayError::unauthenticated("invalid bearer token").into_response();
+        return HttpGatewayError::forbidden("agent tokens may only access POST /mcp")
+            .into_response();
     }
 
+    req.extensions_mut().insert(principal);
     next.run(req).await
 }
 

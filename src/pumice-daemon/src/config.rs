@@ -118,6 +118,15 @@ pub struct CliArgs {
     /// Never logged.
     #[arg(long, env = "PUMICE_HTTP_AUTH_TOKEN")]
     pub http_auth_token: Option<String>,
+
+    /// Allow binding `--http-addr` to non-loopback interfaces (requires `--http-auth-token` >= 32 chars).
+    #[arg(long, env = "PUMICE_HTTP_ALLOW_REMOTE", default_value_t = false)]
+    pub http_allow_remote: bool,
+
+    /// Optional static agent-scoped bearer token for `POST /mcp` (`Authorization: Bearer <token>`).
+    /// Never logged.
+    #[arg(long, env = "PUMICE_HTTP_AGENT_TOKEN")]
+    pub http_agent_token: Option<String>,
 }
 
 impl fmt::Debug for CliArgs {
@@ -146,6 +155,11 @@ impl fmt::Debug for CliArgs {
                 "http_auth_token",
                 &self.http_auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("http_allow_remote", &self.http_allow_remote)
+            .field(
+                "http_agent_token",
+                &self.http_agent_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -170,6 +184,8 @@ pub struct DaemonConfig {
     pub metrics_addr: Option<SocketAddr>,
     pub http_addr: Option<SocketAddr>,
     pub http_auth_token: Option<String>,
+    pub http_allow_remote: bool,
+    pub http_agent_token: Option<String>,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -198,6 +214,11 @@ impl fmt::Debug for DaemonConfig {
                 "http_auth_token",
                 &self.http_auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("http_allow_remote", &self.http_allow_remote)
+            .field(
+                "http_agent_token",
+                &self.http_agent_token.as_ref().map(|_| "[REDACTED]"),
+            )
             .finish()
     }
 }
@@ -222,6 +243,49 @@ pub fn validate_http_auth_token(token: Option<&str>) -> Result<()> {
         && t.is_empty()
     {
         bail!("--http-auth-token must not be empty");
+    }
+    Ok(())
+}
+
+/// Validate that an optional static HTTP agent bearer token is non-empty when provided.
+///
+/// # Errors
+/// Returns an error if `token` is `Some("")`.
+pub fn validate_http_agent_token(token: Option<&str>) -> Result<()> {
+    if let Some(t) = token
+        && t.is_empty()
+    {
+        bail!("--http-agent-token must not be empty");
+    }
+    Ok(())
+}
+
+/// Minimum required length (in bytes) for `--http-auth-token` when binding non-loopback addresses.
+pub const MIN_REMOTE_OPERATOR_TOKEN_LEN: usize = 32;
+
+/// Validate an HTTP gateway bind configuration, failing closed on non-loopback addresses unless
+/// both `allow_remote` is `true` and `operator_token` is at least 32 characters long.
+///
+/// # Errors
+/// Returns an error if `operator_token` is `Some("")`, or if `addr` is non-loopback without
+/// explicit `allow_remote == true` and a >= 32-character `operator_token`.
+pub fn validate_http_bind(
+    addr: SocketAddr,
+    allow_remote: bool,
+    operator_token: Option<&str>,
+) -> Result<()> {
+    validate_http_auth_token(operator_token)?;
+    if !addr.ip().is_loopback() {
+        if !allow_remote {
+            bail!("refusing non-loopback HTTP bind on {addr} without --http-allow-remote");
+        }
+        let valid_len = operator_token.is_some_and(|t| t.len() >= MIN_REMOTE_OPERATOR_TOKEN_LEN);
+        if !valid_len {
+            bail!(
+                "non-loopback HTTP bind on {addr} requires an operator bearer token \
+                 (--http-auth-token) of at least {MIN_REMOTE_OPERATOR_TOKEN_LEN} characters"
+            );
+        }
     }
     Ok(())
 }
@@ -252,6 +316,8 @@ impl DaemonConfig {
             metrics_addr: args.metrics_addr,
             http_addr: args.http_addr,
             http_auth_token: args.http_auth_token,
+            http_allow_remote: args.http_allow_remote,
+            http_agent_token: args.http_agent_token,
         }
     }
 
@@ -663,5 +729,34 @@ mod tests {
             err_v6.to_string().contains("loopback"),
             "unexpected err: {err_v6}"
         );
+    }
+
+    #[test]
+    fn validate_http_bind_enforces_remote_opt_in_and_operator_token_length() {
+        let loopback: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let remote: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+        let strong_token = "pumice-operator-token-0123456789ab";
+        assert!(strong_token.len() >= 32);
+
+        validate_http_bind(loopback, false, None).unwrap();
+        validate_http_bind(loopback, false, Some("short")).unwrap();
+        assert!(validate_http_bind(loopback, false, Some("")).is_err());
+
+        assert!(validate_http_bind(remote, false, Some(strong_token)).is_err());
+        assert!(validate_http_bind(remote, true, None).is_err());
+        assert!(validate_http_bind(remote, true, Some("too-short-token")).is_err());
+        validate_http_bind(remote, true, Some(strong_token)).unwrap();
+
+        let args = CliArgs::parse_from([
+            "pumiced",
+            "--http-allow-remote",
+            "--http-agent-token",
+            "agent-secret-token",
+        ]);
+        assert!(args.http_allow_remote);
+        assert!(!format!("{args:?}").contains("agent-secret-token"));
+        let cfg = DaemonConfig::from_cli(args);
+        assert!(cfg.http_allow_remote);
+        assert!(!format!("{cfg:?}").contains("agent-secret-token"));
     }
 }

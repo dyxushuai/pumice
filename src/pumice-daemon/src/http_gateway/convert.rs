@@ -565,6 +565,7 @@ impl From<MergeBackWorkspaceResponse> for MergeBackWorkspaceResponseJson {
                 .collect(),
             git_branch: r.git_branch,
             git_commit_oid: r.git_commit_oid,
+            security_warnings: Vec::new(),
         }
     }
 }

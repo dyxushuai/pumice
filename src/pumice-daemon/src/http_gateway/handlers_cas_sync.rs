@@ -1,0 +1,370 @@
+//! Operator-only Remote CAS Delta Sync HTTP handlers (`/v1/cas/*`).
+
+use std::collections::BTreeMap;
+
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use axum::http::{HeaderValue, StatusCode};
+use axum::response::Response;
+use pumice_cas::{
+    BranchName, CasError, CommitOptions, Compression, Digest, FlatEntry, RelPath, WorkspaceStore,
+};
+use serde::{Deserialize, Serialize};
+use tokio_stream::StreamExt;
+
+use crate::service::map_sandbox_error;
+use crate::workspace_cas::map_cas_error;
+
+use super::GatewayState;
+use super::types::{
+    HttpGatewayError, JsonBody, JsonResponse, deserialize_null_default, encode_base64,
+};
+
+/// Maximum accepted raw blob upload size for `PUT /v1/cas/blobs/{digest}` (64 MiB).
+pub const MAX_CAS_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Request payload for `POST /v1/cas/missing-blobs`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CasMissingBlobsRequestJson {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub digests: Vec<String>,
+}
+
+/// Response payload for `POST /v1/cas/missing-blobs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasMissingBlobsResponseJson {
+    pub missing: Vec<String>,
+}
+
+/// Response payload for `PUT /v1/cas/blobs/{digest}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasPutBlobResponseJson {
+    pub digest: String,
+    pub size: u64,
+}
+
+/// Request payload for `POST /v1/cas/commits`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CasCommitRequestJson {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub branch: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub entries: BTreeMap<String, FlatEntry>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub message: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub author: String,
+}
+
+/// Response payload for `POST /v1/cas/commits`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasCommitResponseJson {
+    pub branch: String,
+    pub commit_id: String,
+    pub tree_id: String,
+    pub file_count: u64,
+    pub dir_count: u64,
+    pub symlink_count: u64,
+    pub total_bytes: u64,
+    pub deduplicated_blobs: u64,
+}
+
+/// Request payload for `POST /v1/cas/export-delta`.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CasExportDeltaRequestJson {
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub base_branch: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub target_branch: String,
+}
+
+/// Self-contained JSON response payload for `POST /v1/cas/export-delta`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CasExportDeltaResponseJson {
+    pub base_tree: String,
+    pub target_tree: String,
+    pub target_commit_id: String,
+    pub compression: String,
+    pub archive_b64: String,
+    pub deletes: Vec<String>,
+    pub unchanged_entries: u64,
+    pub unchanged_bytes: u64,
+    pub transfer_bytes: u64,
+}
+
+fn map_cas_http_error(err: CasError) -> HttpGatewayError {
+    match err {
+        CasError::UnsafeMergePath { .. } => HttpGatewayError::new(
+            StatusCode::BAD_REQUEST,
+            "unsafe_merge_path",
+            err.to_string(),
+        ),
+        CasError::HighRiskMergeBlocked { ref warnings } => {
+            let paths: Vec<&str> = warnings.iter().map(|w| w.path.as_str()).collect();
+            HttpGatewayError::conflict(
+                "high_risk_merge_blocked",
+                format!("{err} [{}]", paths.join(", ")),
+            )
+        }
+        other => HttpGatewayError::from(map_sandbox_error(map_cas_error(other))),
+    }
+}
+
+async fn run_cas_blocking<F, T>(f: F) -> Result<T, HttpGatewayError>
+where
+    F: FnOnce() -> Result<T, HttpGatewayError> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f).await.map_err(|err| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            format!("CAS worker task failed: {err}"),
+        )
+    })?
+}
+
+fn parse_digest_param(raw: &str) -> Result<Digest, HttpGatewayError> {
+    Digest::from_hex(raw).map_err(|err| HttpGatewayError::invalid_argument(err.to_string()))
+}
+
+fn resolve_base_tree(
+    store: &WorkspaceStore,
+    base_commit: Option<&str>,
+    base_branch: Option<&str>,
+) -> Result<Digest, HttpGatewayError> {
+    let commit_ref = base_commit.filter(|s| !s.is_empty());
+    let branch_ref = base_branch.filter(|s| !s.is_empty());
+
+    match (commit_ref, branch_ref) {
+        (Some(_), Some(_)) => Err(HttpGatewayError::invalid_argument(
+            "specify only one of `base_commit` or `base_branch`",
+        )),
+        (None, None) => Err(HttpGatewayError::invalid_argument(
+            "either `base_commit` or `base_branch` is required",
+        )),
+        (Some(raw_digest), None) => {
+            let digest = parse_digest_param(raw_digest)?;
+            if let Ok(commit) = store.get_commit(digest) {
+                return Ok(commit.tree);
+            }
+            if store.objects().get_tree(digest).is_ok() {
+                return Ok(digest);
+            }
+            Err(HttpGatewayError::not_found(format!(
+                "base commit or tree `{raw_digest}` not found"
+            )))
+        }
+        (None, Some(raw_branch)) => {
+            let branch = BranchName::parse(raw_branch).map_err(map_cas_http_error)?;
+            let head = store.branch_head(&branch).map_err(map_cas_http_error)?;
+            let commit = store.get_commit(head).map_err(map_cas_http_error)?;
+            Ok(commit.tree)
+        }
+    }
+}
+
+pub(super) async fn handle_missing_blobs(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<CasMissingBlobsRequestJson>,
+) -> Result<JsonResponse<CasMissingBlobsResponseJson>, HttpGatewayError> {
+    let mut parsed = Vec::with_capacity(body.digests.len());
+    for raw in &body.digests {
+        parsed.push(parse_digest_param(raw)?);
+    }
+    let store = state.manager.workspaces().store().clone();
+    let missing = run_cas_blocking(move || {
+        Ok(store
+            .missing_blobs(&parsed)
+            .into_iter()
+            .map(|d| d.to_hex())
+            .collect::<Vec<_>>())
+    })
+    .await?;
+
+    Ok(JsonResponse(CasMissingBlobsResponseJson { missing }))
+}
+
+pub(super) async fn handle_put_blob(
+    State(state): State<GatewayState>,
+    Path(digest_hex): Path<String>,
+    req: Request,
+) -> Result<JsonResponse<CasPutBlobResponseJson>, HttpGatewayError> {
+    let expected = parse_digest_param(&digest_hex)?;
+
+    let declared_len = match req.headers().get(CONTENT_LENGTH) {
+        Some(val) => {
+            let s = val
+                .to_str()
+                .map_err(|_| HttpGatewayError::invalid_argument("invalid Content-Length header"))?;
+            let len = s
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| HttpGatewayError::invalid_argument("invalid Content-Length header"))?;
+            if len > MAX_CAS_BLOB_BYTES {
+                return Err(HttpGatewayError::payload_too_large(format!(
+                    "blob upload size {len} exceeds {MAX_CAS_BLOB_BYTES} byte limit"
+                )));
+            }
+            len
+        }
+        None => 0,
+    };
+
+    let mut data_stream = req.into_body().into_data_stream();
+    let mut bytes = Vec::with_capacity(declared_len.min(1024 * 1024));
+    while let Some(frame_res) = data_stream.next().await {
+        let frame = frame_res.map_err(|err| {
+            HttpGatewayError::invalid_argument(format!("failed to read request body: {err}"))
+        })?;
+        if frame.is_empty() {
+            continue;
+        }
+        let next_len = bytes.len().checked_add(frame.len()).ok_or_else(|| {
+            HttpGatewayError::payload_too_large(format!(
+                "blob upload exceeds {MAX_CAS_BLOB_BYTES} byte limit"
+            ))
+        })?;
+        if next_len > MAX_CAS_BLOB_BYTES {
+            return Err(HttpGatewayError::payload_too_large(format!(
+                "blob upload exceeds {MAX_CAS_BLOB_BYTES} byte limit"
+            )));
+        }
+        bytes.extend_from_slice(&frame);
+    }
+
+    let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let store = state.manager.workspaces().store().clone();
+    run_cas_blocking(move || {
+        store
+            .put_verified_blob(expected, &bytes)
+            .map_err(|err| match err {
+                CasError::CorruptObject { .. } => {
+                    HttpGatewayError::invalid_argument(err.to_string())
+                }
+                other => map_cas_http_error(other),
+            })
+    })
+    .await?;
+
+    Ok(JsonResponse(CasPutBlobResponseJson {
+        digest: expected.to_hex(),
+        size,
+    }))
+}
+
+pub(super) async fn handle_get_blob(
+    State(state): State<GatewayState>,
+    Path(digest_hex): Path<String>,
+) -> Result<Response, HttpGatewayError> {
+    let digest = parse_digest_param(&digest_hex)?;
+    let store = state.manager.workspaces().store().clone();
+    let bytes =
+        run_cas_blocking(move || store.objects().get_blob(digest).map_err(map_cas_http_error))
+            .await?;
+
+    let content_len = bytes.len().to_string();
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&content_len) {
+        resp.headers_mut().insert(CONTENT_LENGTH, val);
+    }
+    Ok(resp)
+}
+
+pub(super) async fn handle_commit_flat_tree(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<CasCommitRequestJson>,
+) -> Result<(StatusCode, JsonResponse<CasCommitResponseJson>), HttpGatewayError> {
+    let branch = BranchName::parse(&body.branch).map_err(map_cas_http_error)?;
+    let mut flat_entries = BTreeMap::new();
+    for (raw_path, entry) in body.entries {
+        let rel = RelPath::parse(&raw_path).map_err(map_cas_http_error)?;
+        flat_entries.insert(rel, entry);
+    }
+
+    let message = if body.message.is_empty() {
+        "remote cas commit".to_owned()
+    } else {
+        body.message
+    };
+    let mut opts = CommitOptions::new(message);
+    if !body.author.is_empty() {
+        opts.author = Some(body.author);
+    }
+
+    let store = state.manager.workspaces().store().clone();
+    let result = run_cas_blocking(move || {
+        let snap = store
+            .commit_flat_tree(&branch, flat_entries, &opts)
+            .map_err(|err| match err {
+                CasError::CorruptObject { .. } => {
+                    HttpGatewayError::invalid_argument(err.to_string())
+                }
+                other => map_cas_http_error(other),
+            })?;
+        let commit_id = store.branch_head(&branch).map_err(map_cas_http_error)?;
+        Ok(CasCommitResponseJson {
+            branch: branch.as_str().to_owned(),
+            commit_id: commit_id.to_hex(),
+            tree_id: snap.tree.to_hex(),
+            file_count: snap.files,
+            dir_count: snap.dirs,
+            symlink_count: snap.symlinks,
+            total_bytes: snap.total_bytes,
+            deduplicated_blobs: snap.deduplicated_blobs,
+        })
+    })
+    .await?;
+
+    Ok((StatusCode::CREATED, JsonResponse(result)))
+}
+
+pub(super) async fn handle_export_delta(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<CasExportDeltaRequestJson>,
+) -> Result<JsonResponse<CasExportDeltaResponseJson>, HttpGatewayError> {
+    let target_branch = BranchName::parse(&body.target_branch).map_err(map_cas_http_error)?;
+    let base_commit = body.base_commit;
+    let base_branch = body.base_branch;
+    let store = state.manager.workspaces().store().clone();
+
+    let result = run_cas_blocking(move || {
+        let base_tree = resolve_base_tree(&store, base_commit.as_deref(), base_branch.as_deref())?;
+        let target_commit_id = store
+            .branch_head(&target_branch)
+            .map_err(map_cas_http_error)?;
+        let target_commit = store
+            .get_commit(target_commit_id)
+            .map_err(map_cas_http_error)?;
+        let bundle = store
+            .export_delta_bundle(base_tree, target_commit.tree, Compression::Gzip)
+            .map_err(map_cas_http_error)?;
+
+        Ok(CasExportDeltaResponseJson {
+            base_tree: bundle.base_tree.to_hex(),
+            target_tree: bundle.target_tree.to_hex(),
+            target_commit_id: target_commit_id.to_hex(),
+            compression: "gzip".to_owned(),
+            archive_b64: encode_base64(&bundle.archive),
+            deletes: bundle
+                .deletes
+                .into_iter()
+                .map(|p| p.as_str().to_owned())
+                .collect(),
+            unchanged_entries: bundle.unchanged_entries,
+            unchanged_bytes: bundle.unchanged_bytes,
+            transfer_bytes: bundle.transfer_bytes,
+        })
+    })
+    .await?;
+
+    Ok(JsonResponse(result))
+}

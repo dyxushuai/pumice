@@ -294,11 +294,42 @@ pub(super) async fn handle_merge_back_workspace(
     State(state): State<GatewayState>,
     JsonBody(body): JsonBody<MergeBackWorkspaceRequestJson>,
 ) -> Result<JsonResponse<MergeBackWorkspaceResponseJson>, HttpGatewayError> {
-    let resp = state
-        .service
-        .merge_back_workspace(TonicRequest::new(body.into()))
+    let allow_high_risk = body.allow_high_risk_paths;
+    let res = state
+        .manager
+        .workspaces()
+        .merge_back_detailed(body.into(), allow_high_risk)
         .await
-        .map_err(HttpGatewayError::from)?
-        .into_inner();
-    Ok(JsonResponse(resp.into()))
+        .map_err(|err| match err {
+            crate::workspace_cas::MergeBackDetailedError::Cas(cas_err) => match cas_err {
+                pumice_cas::CasError::UnsafeMergePath { .. } => HttpGatewayError::new(
+                    StatusCode::BAD_REQUEST,
+                    "unsafe_merge_path",
+                    cas_err.to_string(),
+                ),
+                pumice_cas::CasError::HighRiskMergeBlocked { ref warnings } => {
+                    let paths: Vec<&str> = warnings.iter().map(|w| w.path.as_str()).collect();
+                    HttpGatewayError::conflict(
+                        "high_risk_merge_blocked",
+                        format!("{cas_err} [{}]", paths.join(", ")),
+                    )
+                }
+                other => HttpGatewayError::from(crate::service::map_sandbox_error(
+                    crate::workspace_cas::map_cas_error(other),
+                )),
+            },
+            crate::workspace_cas::MergeBackDetailedError::Sandbox(sb_err) => {
+                HttpGatewayError::from(crate::service::map_sandbox_error(sb_err))
+            }
+        })?;
+    let mut json_resp: MergeBackWorkspaceResponseJson = res.response.into();
+    json_resp.security_warnings = res
+        .security_warnings
+        .into_iter()
+        .map(|w| super::types::MergeSecurityWarningJson {
+            path: w.path.as_str().to_string(),
+            reason: w.reason,
+        })
+        .collect();
+    Ok(JsonResponse(json_resp))
 }
