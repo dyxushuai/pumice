@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Pumice | Keep the agent out of the sandbox</title>
+  <meta name="description" content="Run untrusted code in a Linux KVM microVM that rolls back in under a millisecond and holds zero secrets.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="wordmark" href="#top">pumice</a>
+      <nav class="site-nav" aria-label="Primary">
+        <a href="#quickstart">Quickstart</a>
+        <a href="#architecture">Security</a>
+        <a href="https://github.com/pumice-sh/pumice/tree/main/docs" target="_blank" rel="noopener noreferrer">Docs</a>
+        <a href="https://github.com/pumice-sh/pumice" target="_blank" rel="noopener noreferrer">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container">
+        <h1>Keep the agent out of the sandbox.</h1>
+        <p class="hero-sub">Run untrusted code in a Linux KVM microVM that rolls back in under a millisecond and holds zero secrets.</p>
+
+        <div class="install-strip" role="region" aria-label="Install command">
+          <code id="install-command">curl -fsSL https://pumice.sh/install.sh | sh</code>
+          <button type="button" class="copy-btn" data-copy-source="install-command" aria-label="Copy install command">Copy</button>
+        </div>
+
+        <div class="stage" aria-label="Interactive sandbox workflow">
+          <div class="stage-bar">
+            <div class="tablist" role="tablist" aria-label="Workflow steps">
+              <button type="button" class="tab-item" role="tab" id="tab-push" aria-selected="true" aria-controls="panel-stage" data-step="push">1. push</button>
+              <button type="button" class="tab-item" role="tab" id="tab-run" aria-selected="false" aria-controls="panel-stage" tabindex="-1" data-step="run">2. run &amp; break</button>
+              <button type="button" class="tab-item" role="tab" id="tab-rollback" aria-selected="false" aria-controls="panel-stage" tabindex="-1" data-step="rollback">3. rollback (0.8 ms)</button>
+              <button type="button" class="tab-item" role="tab" id="tab-pull" aria-selected="false" aria-controls="panel-stage" tabindex="-1" data-step="pull">4. diff &amp; pull</button>
+            </div>
+            <button type="button" class="copy-btn copy-btn-stage" id="copy-stage-btn" aria-label="Copy workflow commands">Copy step</button>
+          </div>
+
+          <div class="stage-body" id="panel-stage" role="tabpanel" aria-labelledby="tab-push">
+            <pre class="terminal-pre" id="stage-output"><span class="t-cmd">$ pumice remote add home --url https://kvm-box:8443 --token "$PUMICE_OP_TOKEN" --use</span>
+<span class="t-muted">Added remote profile "home" (https://kvm-box:8443, default=true)</span>
+
+<span class="t-cmd">$ pumice workspace push --profile home --branch feat/base ./my-repo</span>
+<span class="t-muted">Scanned 142 files (ignored .git/), 18 missing blobs (412 KiB)</span>
+<span class="t-ok">Committed branch feat/base -&gt; c8a41f9e (tree 7b09d2c1)</span>
+
+<span class="t-cmd">$ pumice token mint --sandbox sb-01 --branch feat/fix --ttl 1h</span>
+<span class="t-muted">Scope: sandbox=sb-01 branch=feat/fix ttl=3600s (7 zero-host-path MCP tools)</span>
+<span class="t-ok">PUMICE_AGENT_TOKEN=pm_ag_9f3c...71a4</span></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="architecture">
+      <div class="container">
+        <h2>Three isolated planes between the agent and your host</h2>
+        <p class="section-prose">Your coding agent stays on your laptop while untrusted commands run inside a dedicated Linux KVM microVM. Credentials live in the host egress proxy, and source history stays in host CAS storage guarded against repository tampering.</p>
+
+        <div class="diagram-wrap" aria-label="Three-plane isolation diagram: Agent on laptop, Execution Linux KVM, and Host CAS Storage">
+          <svg class="diagram-svg diagram-desktop" viewBox="0 0 980 264" width="980" height="264" role="img" aria-label="Agent on laptop connects via scoped MCP token to Execution Linux KVM, which syncs deltas with Host CAS Storage">
+            <defs>
+              <marker id="arrow-ink" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1D4ED8"/>
+              </marker>
+            </defs>
+
+            <rect x="1" y="24" width="250" height="216" rx="4" fill="#EAEAE5" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="19" y="54" fill="#111315" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Agent on laptop</text>
+            <line x1="19" y1="68" x2="233" y2="68" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="19" y="96" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">Claude Code / Cursor / Codex</text>
+            <text x="19" y="122" fill="#4E545C" font-family="IBM Plex Mono, monospace" font-size="13">pumice mcp --remote-url</text>
+            <text x="19" y="160" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">Holds scoped agent token</text>
+            <text x="19" y="182" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">No /v1/** or host_path access</text>
+            <text x="19" y="218" fill="#1D4ED8" font-family="IBM Plex Mono, monospace" font-size="13">7 policy-safe MCP tools</text>
+
+            <line x1="259" y1="132" x2="337" y2="132" stroke="#1D4ED8" stroke-width="1.5" marker-start="url(#arrow-ink)" marker-end="url(#arrow-ink)"/>
+            <text x="298" y="116" text-anchor="middle" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">HTTPS /MCP</text>
+            <text x="298" y="152" text-anchor="middle" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="13">Agent token</text>
+
+            <rect x="345" y="24" width="290" height="216" rx="4" fill="#14171C" stroke="#2A313C" stroke-width="1"/>
+            <text x="365" y="54" fill="#F5F5F2" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Execution Linux KVM</text>
+            <line x1="365" y1="68" x2="615" y2="68" stroke="#2A313C" stroke-width="1"/>
+            <text x="365" y="96" fill="#E6E8EC" font-family="IBM Plex Mono, monospace" font-size="13">pumiced :8443 + pumice-vmm</text>
+            <text x="365" y="122" fill="#9BA3B0" font-family="IBM Plex Mono, monospace" font-size="13">Default seccomp + RO DAX rootfs</text>
+            <text x="365" y="160" fill="#9BA3B0" font-family="IBM Plex Sans, sans-serif" font-size="14">MADV_DONTNEED rollback (0.8 ms)</text>
+            <text x="365" y="182" fill="#9BA3B0" font-family="IBM Plex Sans, sans-serif" font-size="14">pumice-proxy swaps real secrets</text>
+            <text x="365" y="218" fill="#60A5FA" font-family="IBM Plex Mono, monospace" font-size="13">Placeholders only in guest</text>
+
+            <line x1="643" y1="132" x2="721" y2="132" stroke="#1D4ED8" stroke-width="1.5" marker-start="url(#arrow-ink)" marker-end="url(#arrow-ink)"/>
+            <text x="682" y="116" text-anchor="middle" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">CAS delta</text>
+            <text x="682" y="152" text-anchor="middle" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="13">Op token</text>
+
+            <rect x="729" y="24" width="250" height="216" rx="4" fill="#EAEAE5" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="747" y="54" fill="#111315" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Host CAS Storage</text>
+            <line x1="747" y1="68" x2="961" y2="68" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="747" y="96" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">pumice-cas + merge_guard</text>
+            <text x="747" y="122" fill="#4E545C" font-family="IBM Plex Mono, monospace" font-size="13">O(1) branch &amp; delta export</text>
+            <text x="747" y="160" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">Blocks .git/** unconditionally</text>
+            <text x="747" y="182" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">Flags .vscode, hooks, build.rs</text>
+            <text x="747" y="218" fill="#1D4ED8" font-family="IBM Plex Mono, monospace" font-size="13">Dry-run before host write</text>
+          </svg>
+
+          <svg class="diagram-svg diagram-mobile" viewBox="0 0 360 524" width="360" height="524" role="img" aria-label="Agent on laptop connects via scoped MCP token to Execution Linux KVM, which syncs deltas with Host CAS Storage">
+            <defs>
+              <marker id="arrow-ink-m" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#1D4ED8"/>
+              </marker>
+            </defs>
+
+            <rect x="1" y="1" width="358" height="140" rx="4" fill="#EAEAE5" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="18" y="30" fill="#111315" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Agent on laptop</text>
+            <line x1="18" y1="42" x2="342" y2="42" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="18" y="66" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">pumice mcp --remote-url</text>
+            <text x="18" y="90" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">Scoped agent token; no host_path access</text>
+            <text x="18" y="120" fill="#1D4ED8" font-family="IBM Plex Mono, monospace" font-size="13">7 policy-safe MCP tools</text>
+
+            <line x1="56" y1="147" x2="56" y2="185" stroke="#1D4ED8" stroke-width="1.5" marker-start="url(#arrow-ink-m)" marker-end="url(#arrow-ink-m)"/>
+            <text x="72" y="171" fill="#4E545C" font-family="IBM Plex Mono, monospace" font-size="13">HTTPS /MCP (agent token)</text>
+
+            <rect x="1" y="191" width="358" height="142" rx="4" fill="#14171C" stroke="#2A313C" stroke-width="1"/>
+            <text x="18" y="220" fill="#F5F5F2" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Execution Linux KVM</text>
+            <line x1="18" y1="232" x2="342" y2="232" stroke="#2A313C" stroke-width="1"/>
+            <text x="18" y="256" fill="#E6E8EC" font-family="IBM Plex Mono, monospace" font-size="13">pumiced :8443 + pumice-vmm (seccomp)</text>
+            <text x="18" y="280" fill="#9BA3B0" font-family="IBM Plex Sans, sans-serif" font-size="14">0.8 ms RAM rollback; proxy swaps secrets</text>
+            <text x="18" y="310" fill="#60A5FA" font-family="IBM Plex Mono, monospace" font-size="13">Placeholders only in guest</text>
+
+            <line x1="56" y1="339" x2="56" y2="377" stroke="#1D4ED8" stroke-width="1.5" marker-start="url(#arrow-ink-m)" marker-end="url(#arrow-ink-m)"/>
+            <text x="72" y="363" fill="#4E545C" font-family="IBM Plex Mono, monospace" font-size="13">CAS delta (operator token)</text>
+
+            <rect x="1" y="383" width="358" height="140" rx="4" fill="#EAEAE5" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="18" y="412" fill="#111315" font-family="IBM Plex Sans, sans-serif" font-size="16" font-weight="600">Host CAS Storage</text>
+            <line x1="18" y1="424" x2="342" y2="424" stroke="#D0D0C6" stroke-width="1"/>
+            <text x="18" y="448" fill="#111315" font-family="IBM Plex Mono, monospace" font-size="13">pumice-cas + merge_guard</text>
+            <text x="18" y="472" fill="#4E545C" font-family="IBM Plex Sans, sans-serif" font-size="14">Hard-blocks .git/**; flags .vscode &amp; hooks</text>
+            <text x="18" y="502" fill="#1D4ED8" font-family="IBM Plex Mono, monospace" font-size="13">Dry-run before host write</text>
+          </svg>
+        </div>
+
+        <div class="table-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th scope="col">Isolation dimension</th>
+                <th scope="col">Local YOLO</th>
+                <th scope="col">Docker bind-mount</th>
+                <th scope="col">Cloud SaaS</th>
+                <th scope="col" class="col-pumice">Pumice</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <th scope="row">Kernel boundary</th>
+                <td>Shared host kernel</td>
+                <td>Shared host kernel</td>
+                <td>Vendor VM or container</td>
+                <td class="col-pumice">Dedicated Linux KVM microVM</td>
+              </tr>
+              <tr>
+                <th scope="row">State rollback</th>
+                <td>Manual git clean</td>
+                <td>Recreate container (~100 ms)</td>
+                <td>Remote snapshot (~100 ms+)</td>
+                <td class="col-pumice">In-place dirty RAM drop (0.8 ms p50)</td>
+              </tr>
+              <tr>
+                <th scope="row">Secrets exposure</th>
+                <td>Full host env and SSH keys</td>
+                <td>Passed via container env</td>
+                <td>Stored on vendor infra</td>
+                <td class="col-pumice">Host proxy swap; placeholders in guest</td>
+              </tr>
+              <tr>
+                <th scope="row">Repo merge safety</th>
+                <td>Direct host disk writes</td>
+                <td>Direct bind-mount writes</td>
+                <td>Remote pull or PR sync</td>
+                <td class="col-pumice">CAS delta + merge_guard (.git blocked)</td>
+              </tr>
+              <tr>
+                <th scope="row">Host requirement</th>
+                <td>Any OS</td>
+                <td>Linux or Linux VM</td>
+                <td>Hosted by vendor</td>
+                <td class="col-pumice">Requires a Linux /dev/kvm host (macOS connects remotely)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="quickstart">
+      <div class="container">
+        <h2>Five-minute MCP setup</h2>
+        <p class="section-prose">Add your Linux KVM host profile once, mint a short-lived token bound to a sandbox and branch, and emit the exact MCP config for your client.</p>
+
+        <div class="stage" aria-label="MCP client configuration">
+          <div class="stage-bar">
+            <div class="tablist" role="tablist" aria-label="MCP clients">
+              <button type="button" class="tab-item" role="tab" id="mcp-tab-claude-code" aria-selected="true" aria-controls="panel-mcp" data-client="claude-code">Claude Code</button>
+              <button type="button" class="tab-item" role="tab" id="mcp-tab-cursor" aria-selected="false" aria-controls="panel-mcp" tabindex="-1" data-client="cursor">Cursor</button>
+              <button type="button" class="tab-item" role="tab" id="mcp-tab-codex" aria-selected="false" aria-controls="panel-mcp" tabindex="-1" data-client="codex">Codex</button>
+              <button type="button" class="tab-item" role="tab" id="mcp-tab-generic" aria-selected="false" aria-controls="panel-mcp" tabindex="-1" data-client="generic">Generic</button>
+            </div>
+            <button type="button" class="copy-btn copy-btn-stage" id="copy-mcp-btn" aria-label="Copy MCP setup commands">Copy setup</button>
+          </div>
+
+          <div class="stage-body" id="panel-mcp" role="tabpanel" aria-labelledby="mcp-tab-claude-code">
+            <pre class="terminal-pre" id="mcp-output"><span class="t-muted"># 1. Register your Linux /dev/kvm host and mint a scoped agent token</span>
+<span class="t-cmd">pumice remote add home --url https://kvm-box:8443 --token "$PUMICE_OP_TOKEN" --use</span>
+<span class="t-cmd">pumice token mint --sandbox sb-01 --branch feat/fix --ttl 1h</span>
+
+<span class="t-muted"># 2. Generate Claude Code MCP config (~/.claude.json / .mcp.json)</span>
+<span class="t-cmd">pumice mcp config --client claude-code</span>
+
+<span class="t-muted"># Underlying stdio bridge invoked by the client:</span>
+<span class="t-ok">pumice mcp --remote-url https://kvm-box:8443 --token "$PUMICE_AGENT_TOKEN"</span></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <p class="footer-note">Pumice microVM sandbox engine. Built on an embedded Firecracker VMM.</p>
+      <div class="footer-links">
+        <a href="https://github.com/pumice-sh/pumice/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
+        <a href="https://github.com/pumice-sh/pumice" target="_blank" rel="noopener noreferrer">GitHub</a>
+        <a href="https://crates.io/crates/pumice-cli" target="_blank" rel="noopener noreferrer">crates.io</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>
