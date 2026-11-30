@@ -59,6 +59,10 @@ pub struct McpArgs {
     #[arg(long, env = "PUMICE_AGENT_TOKEN")]
     pub token: Option<String>,
 
+    /// Custom PEM root CA certificate file for `https://` `--remote-url` TLS verification.
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+
     /// Tool surface profile in local UDS mode (`full` or `agent`).
     #[arg(long, value_enum, default_value_t = McpProfile::Full)]
     pub profile: McpProfile,
@@ -127,7 +131,7 @@ fn id_key(id: &Value) -> String {
 
 pub async fn execute(ctx: &CommandContext, args: McpArgs) -> Result<ExitCode> {
     if let Some(remote_url) = args.remote_url {
-        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
         if !client.is_loopback() && !client.has_token() {
             bail!(
                 "refusing unauthenticated remote MCP bridge to non-loopback host `{}`: pass --token or set PUMICE_AGENT_TOKEN",

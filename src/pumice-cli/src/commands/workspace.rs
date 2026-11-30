@@ -137,6 +137,10 @@ pub struct PushArgs {
     #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
     pub token: Option<String>,
 
+    /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+
     /// Optional commit message (`--remote` mode).
     #[arg(long)]
     pub message: Option<String>,
@@ -179,6 +183,10 @@ pub struct PullArgs {
     /// Operator bearer token for `--remote` authentication.
     #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
     pub token: Option<String>,
+
+    /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
 
     /// Base branch or commit digest for remote delta export (`--remote` mode).
     #[arg(long)]
@@ -264,6 +272,10 @@ pub struct MergeBackArgs {
     /// Operator bearer token for `--remote` authentication.
     #[arg(long, env = "PUMICE_REMOTE_TOKEN")]
     pub token: Option<String>,
+
+    /// Custom PEM root CA certificate file for `https://` `--remote` TLS verification.
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
 
     /// Permit merging back changes touching high-risk host auto-execution surfaces (`--remote` only).
     #[arg(long)]
@@ -600,7 +612,7 @@ async fn run_diff(ctx: &CommandContext, args: DiffArgs) -> Result<ExitCode> {
 
 async fn run_push(ctx: &CommandContext, args: PushArgs) -> Result<ExitCode> {
     if let Some(remote_url) = args.remote {
-        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
         let report = remote_push(
             &client,
             std::path::Path::new(&args.target),
@@ -685,7 +697,7 @@ async fn run_pull(ctx: &CommandContext, args: PullArgs) -> Result<ExitCode> {
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .context("--base <BASE_BRANCH_OR_COMMIT> is required when using --remote")?;
-        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
         let report = remote_pull(
             &client,
             std::path::Path::new(&args.target),
@@ -808,7 +820,7 @@ async fn run_merge_back(ctx: &CommandContext, args: MergeBackArgs) -> Result<Exi
             GitMergeModeArg::WorkingTree => "WORKING_TREE",
             GitMergeModeArg::NewBranch => "NEW_BRANCH",
         };
-        let client = RemoteHttpClient::new(&remote_url, args.token)?;
+        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
         let resp = remote_merge_back(
             &client,
             &RemoteMergeBackRequest {

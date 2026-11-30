@@ -1698,6 +1698,7 @@ dependencies = [
  "pumice-cas",
  "pumice-daemon",
  "pumice-proto",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",

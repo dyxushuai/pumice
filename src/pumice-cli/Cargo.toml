@@ -57,6 +57,7 @@ webpki-roots = "1.0"
 
 [dev-dependencies]
 pumice-daemon = { version = "0.4.0", path = "../pumice-daemon" }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "zeroize"] }
 tonic = { version = "0.14.9", default-features = false, features = [
     "codegen",
     "router",

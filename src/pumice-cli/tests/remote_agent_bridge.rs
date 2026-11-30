@@ -10,8 +10,8 @@ mod common;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::net::SocketAddr;
-use std::path::Path;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -19,6 +19,8 @@ use std::time::Duration;
 use clap::Parser;
 use common::MockServer;
 use pumice_cas::{BranchName, Digest, IngestOptions};
+use pumice_cli::remote_http::RemoteHttpClient;
+use pumice_cli::remote_sync::{remote_pull, remote_push};
 use pumice_daemon::config::{CliArgs, DaemonConfig};
 use pumice_daemon::console_client::ConsoleClient;
 use pumice_daemon::http_gateway::HttpGatewayServer;
@@ -27,12 +29,20 @@ use pumice_proto::wire::{
     CopyAck, CopyDirection, CopyDone, CopyStart, ErrorCode, ErrorPayload, ExecExit, ExecExitStatus,
     ExecStart, FLAG_EOF, FLAG_NONE, Frame, MsgType,
 };
+use rcgen::{
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, SanType,
+};
+use rustls::ServerConfig;
+use rustls::crypto::aws_lc_rs::default_provider as aws_lc_default_provider;
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixListener, UnixStream};
+use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{Mutex, oneshot};
+use tokio_rustls::TlsAcceptor;
 
 fn pumice_bin() -> &'static str {
     env!("CARGO_BIN_EXE_pumice")
@@ -1442,6 +1452,432 @@ async fn remote_workspace_push_dry_run_and_pull_drift_detection() {
     assert_eq!(
         fs::read_to_string(local_dir.join("local_note.txt")).unwrap(),
         "keep me\n"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = gw_join.await;
+}
+
+fn generate_test_ca_and_server_tls(ca_pem_path: &Path) -> Arc<ServerConfig> {
+    let ca_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("test CA key");
+    let mut ca_params = CertificateParams::default();
+    let mut ca_dn = DistinguishedName::new();
+    ca_dn.push(DnType::CommonName, "Pumice Test Root CA");
+    ca_params.distinguished_name = ca_dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self-sign test CA");
+    fs::write(ca_pem_path, ca_cert.pem()).expect("write CA PEM");
+
+    let mut leaf_params = CertificateParams::default();
+    leaf_params.is_ca = IsCa::ExplicitNoCa;
+    leaf_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    leaf_params.use_authority_key_identifier_extension = true;
+    leaf_params
+        .subject_alt_names
+        .push(SanType::IpAddress(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("leaf key");
+    let issuer = Issuer::from_params(&ca_params, &ca_key);
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &issuer)
+        .expect("sign leaf");
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+
+    let provider = Arc::new(aws_lc_default_provider());
+    let mut server_cfg = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![CertificateDer::from(leaf_cert)], key_der)
+        .expect("server config");
+    server_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Arc::new(server_cfg)
+}
+
+async fn spawn_tls_gateway(
+    tmp: &TempDir,
+    operator_token: &str,
+) -> (
+    SocketAddr,
+    PathBuf,
+    Arc<pumice_daemon::sandbox::SandboxManager>,
+    oneshot::Sender<()>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (backend_addr, mgr, gw_shutdown_tx, gw_join) = spawn_gateway(tmp, operator_token).await;
+    let ca_pem_path = tmp.path().join("test-ca.pem");
+    let server_cfg = generate_test_ca_and_server_tls(&ca_pem_path);
+    let acceptor = TlsAcceptor::from(server_cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = listener.local_addr().unwrap();
+
+    let (tls_shutdown_tx, mut tls_shutdown_rx) = oneshot::channel::<()>();
+    let join = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut tls_shutdown_rx => break,
+                accepted = listener.accept() => {
+                    let Ok((tcp_stream, _)) = accepted else {
+                        break;
+                    };
+                    let acceptor_clone = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(mut tls_stream) = acceptor_clone.accept(tcp_stream).await else {
+                            return;
+                        };
+                        let Ok(mut backend_stream) = TcpStream::connect(backend_addr).await else {
+                            return;
+                        };
+                        let _ = tokio::io::copy_bidirectional(&mut tls_stream, &mut backend_stream).await;
+                    });
+                }
+            }
+        }
+        let _ = gw_shutdown_tx.send(());
+        let _ = gw_join.await;
+    });
+
+    (tls_addr, ca_pem_path, mgr, tls_shutdown_tx, join)
+}
+
+#[tokio::test]
+async fn remote_https_custom_ca_accepts_mcp_and_workspace_sync_and_fails_closed_without_ca() {
+    let tmp = TempDir::new().unwrap();
+    let op_token = "operator-token-32-chars-minimum!!";
+    let (tls_addr, ca_pem_path, mgr, shutdown_tx, tls_join) =
+        spawn_tls_gateway(&tmp, op_token).await;
+    let tls_url = format!("https://{tls_addr}");
+
+    // Register a mock sandbox and mint a scoped Agent token via the TLS gateway.
+    let ctrl_sock = tmp.path().join("ctrl-tls.sock");
+    let _guest = spawn_mock_guest_console(&ctrl_sock).await;
+    let console = Arc::new(
+        ConsoleClient::connect_with_retry(&ctrl_sock, Duration::from_secs(2))
+            .await
+            .unwrap(),
+    );
+    mgr.register_managed_sandbox("sb-tls".into(), String::new(), None, Some(console))
+        .unwrap();
+
+    // 1. RemoteHttpClient WITHOUT `--ca-cert` MUST fail closed rejecting the untrusted CA.
+    let untrusted_client =
+        RemoteHttpClient::new(&tls_url, Some(op_token.to_owned())).expect("client builds");
+    let untrusted_uri = untrusted_client.resolve_endpoint("/v1/healthz").unwrap();
+    let untrusted_err = untrusted_client
+        .send_raw(http::Method::GET, untrusted_uri, None, None, 4096)
+        .await
+        .unwrap_err();
+    assert!(
+        untrusted_err.to_string().contains("TLS handshake"),
+        "expected TLS handshake rejection without --ca-cert, got: {untrusted_err:#}"
+    );
+
+    // 2. RemoteHttpClient WITH `--ca-cert` succeeds over real `https://`.
+    let trusted_client = RemoteHttpClient::new_with_ca_cert(
+        &tls_url,
+        Some(op_token.to_owned()),
+        Some(ca_pem_path.clone()),
+    )
+    .expect("client with custom CA builds");
+
+    let mint_resp: Value = trusted_client
+        .post_json(
+            "/v1/agent-tokens",
+            &json!({
+                "sandbox_id": "sb-tls",
+                "workspace_branch": "tls/agent"
+            }),
+            65_536,
+        )
+        .await
+        .expect("mint agent token over HTTPS with custom CA");
+    let agent_tok = mint_resp["token"].as_str().unwrap().to_owned();
+
+    // 3. `remote_push` & `remote_pull` succeed over real `https://` WITH `--ca-cert`,
+    //    and `pumice workspace push` WITHOUT `--ca-cert` fails closed.
+    let local_dir = tmp.path().join("tls_ws");
+    fs::create_dir_all(local_dir.join("src")).unwrap();
+    fs::write(local_dir.join("src/lib.rs"), "pub fn tls() -> u32 { 1 }\n").unwrap();
+
+    let push_untrusted = run_pumice_cli(&[
+        "workspace",
+        "push",
+        "--remote",
+        &tls_url,
+        "--token",
+        op_token,
+        "--branch",
+        "tls/base",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        !push_untrusted.status.success(),
+        "workspace push without --ca-cert must fail closed"
+    );
+
+    let push_report = remote_push(&trusted_client, &local_dir, "tls/base", None, None, false)
+        .await
+        .expect("remote_push over HTTPS with custom CA");
+    assert_eq!(push_report.branch, "tls/base");
+    assert_eq!(push_report.file_count, 1);
+    assert_eq!(push_report.uploaded_blobs, 1);
+
+    let agent_stage = tmp.path().join("tls_agent_stage");
+    fs::create_dir_all(agent_stage.join("src")).unwrap();
+    fs::write(
+        agent_stage.join("src/lib.rs"),
+        "pub fn tls() -> u32 { 2 }\n",
+    )
+    .unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("tls/agent").unwrap(),
+            &agent_stage,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("tls agent edit"),
+        )
+        .unwrap();
+
+    let pull_report = remote_pull(
+        &trusted_client,
+        &local_dir,
+        "tls/base",
+        "tls/agent",
+        false,
+        false,
+    )
+    .await
+    .expect("remote_pull over HTTPS with custom CA");
+    assert!(pull_report.applied);
+    assert_eq!(
+        fs::read_to_string(local_dir.join("src/lib.rs")).unwrap(),
+        "pub fn tls() -> u32 { 2 }\n"
+    );
+
+    // Also verify `PUMICE_CA_CERT` env var works on CLI subcommands.
+    fs::write(local_dir.join("src/lib.rs"), "pub fn tls() -> u32 { 3 }\n").unwrap();
+    let push_env_out = Command::new(pumice_bin())
+        .env("PUMICE_CA_CERT", &ca_pem_path)
+        .args([
+            "--json",
+            "workspace",
+            "push",
+            "--remote",
+            &tls_url,
+            "--token",
+            op_token,
+            "--branch",
+            "tls/env-push",
+            local_dir.to_str().unwrap(),
+        ])
+        .output()
+        .await
+        .expect("run pumice workspace push with PUMICE_CA_CERT");
+    assert!(
+        push_env_out.status.success(),
+        "workspace push with PUMICE_CA_CERT failed: {}",
+        String::from_utf8_lossy(&push_env_out.stderr)
+    );
+
+    // 4. `pumice mcp --remote-url https://...` WITHOUT `--ca-cert` fails closed on TLS handshake.
+    let mcp_url = format!("{tls_url}/mcp");
+    let mut mcp_untrusted =
+        McpProcess::spawn(&["mcp", "--remote-url", &mcp_url, "--token", &agent_tok]);
+    mcp_untrusted
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+    let untrusted_mcp_resp = mcp_untrusted.recv().await;
+    assert_eq!(untrusted_mcp_resp["id"], 1);
+    assert!(
+        untrusted_mcp_resp["error"]["code"].is_number(),
+        "expected JSON-RPC error when CA is untrusted: {untrusted_mcp_resp}"
+    );
+    assert!(
+        untrusted_mcp_resp["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("TLS handshake"),
+        "unexpected error message: {untrusted_mcp_resp}"
+    );
+    let (code, _) = mcp_untrusted.finish().await;
+    assert_eq!(code, 0);
+
+    // 5. `pumice mcp --remote-url https://... --ca-cert ...` completes real JSON-RPC round-trips.
+    let mut mcp_trusted = McpProcess::spawn(&[
+        "mcp",
+        "--remote-url",
+        &mcp_url,
+        "--token",
+        &agent_tok,
+        "--ca-cert",
+        ca_pem_path.to_str().unwrap(),
+    ]);
+    mcp_trusted
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .await;
+    let init_resp = mcp_trusted.recv().await;
+    assert_eq!(init_resp["id"], 1);
+    assert_eq!(init_resp["result"]["protocolVersion"], "2024-11-05");
+
+    mcp_trusted
+        .send(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "sandbox_exec",
+                "arguments": { "argv": ["echo", "tls-ok"] }
+            }
+        }))
+        .await;
+    let exec_resp = mcp_trusted.recv().await;
+    assert_eq!(exec_resp["id"], 2);
+    assert_eq!(exec_resp["result"]["isError"], false);
+    let exec_body: Value =
+        serde_json::from_str(exec_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(exec_body["stdout"], "exec:echo tls-ok");
+
+    let (code, stderr) = mcp_trusted.finish().await;
+    assert_eq!(code, 0);
+    assert!(
+        !stderr.contains(&agent_tok) && !stderr.contains(op_token),
+        "token leaked to stderr: {stderr}"
+    );
+
+    let _ = shutdown_tx.send(());
+    let _ = tls_join.await;
+}
+
+#[tokio::test]
+async fn remote_workspace_pull_detects_same_byte_length_conflict_via_diff_old_digest() {
+    let tmp = TempDir::new().unwrap();
+    let op_token = "operator-token-32-chars-minimum!!";
+    let (addr, mgr, shutdown_tx, gw_join) = spawn_gateway(&tmp, op_token).await;
+    let remote_url = format!("http://{addr}");
+
+    let local_dir = tmp.path().join("same_len_repo");
+    fs::create_dir_all(&local_dir).unwrap();
+    fs::write(local_dir.join("same_len.txt"), "base-123\n").unwrap();
+    fs::write(local_dir.join("removed.txt"), "del-base\n").unwrap();
+
+    let push_out = run_pumice_cli(&[
+        "workspace",
+        "push",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--branch",
+        "same/base",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        push_out.status.success(),
+        "push failed: {}",
+        String::from_utf8_lossy(&push_out.stderr)
+    );
+
+    // Remote agent modifies `same_len.txt` with exact same 9-byte length and deletes `removed.txt`.
+    let remote_stage = tmp.path().join("same_len_remote");
+    fs::create_dir_all(&remote_stage).unwrap();
+    fs::write(remote_stage.join("same_len.txt"), "agnt-456\n").unwrap();
+    mgr.workspaces()
+        .store()
+        .commit_directory(
+            &BranchName::parse("same/agent").unwrap(),
+            &remote_stage,
+            &IngestOptions::default(),
+            pumice_cas::CommitOptions::new("same-length remote edit"),
+        )
+        .unwrap();
+
+    // Host locally edits BOTH files with the exact same 9-byte length as base!
+    fs::write(local_dir.join("same_len.txt"), "host-789\n").unwrap();
+    fs::write(local_dir.join("removed.txt"), "del-host\n").unwrap();
+
+    let dry_out = run_pumice_cli(&[
+        "--json",
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "same/base",
+        "--branch",
+        "same/agent",
+        "--dry-run",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        dry_out.status.success(),
+        "dry-run pull failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: Value = serde_json::from_slice(&dry_out.stdout).unwrap();
+    assert_eq!(dry_json["base_matched_local"], false);
+    let conflicts: BTreeSet<(String, String)> = dry_json["conflicting_drift"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["path"].as_str().unwrap().to_owned(),
+                e["reason"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert!(
+        conflicts.contains(&("same_len.txt".to_owned(), "modified_on_host".to_owned())),
+        "missing same-byte-length modified conflict: {conflicts:?}"
+    );
+    assert!(
+        conflicts.contains(&("removed.txt".to_owned(), "modified_on_host".to_owned())),
+        "missing same-byte-length deleted conflict: {conflicts:?}"
+    );
+
+    let real_out = run_pumice_cli(&[
+        "workspace",
+        "pull",
+        "--remote",
+        &remote_url,
+        "--token",
+        op_token,
+        "--base",
+        "same/base",
+        "--branch",
+        "same/agent",
+        local_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert!(
+        !real_out.status.success(),
+        "pull must fail closed on same-byte-length host drift"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("same_len.txt")).unwrap(),
+        "host-789\n"
+    );
+    assert_eq!(
+        fs::read_to_string(local_dir.join("removed.txt")).unwrap(),
+        "del-host\n"
     );
 
     let _ = shutdown_tx.send(());

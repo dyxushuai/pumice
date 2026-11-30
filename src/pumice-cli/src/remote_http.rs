@@ -6,6 +6,7 @@
 
 use std::fmt;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,7 +19,8 @@ use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use rustls::crypto::aws_lc_rs::default_provider;
 use rustls::{ClientConfig, RootCertStore};
-use rustls_pki_types::ServerName;
+use rustls_pki_types::pem::PemObject as _;
+use rustls_pki_types::{CertificateDer, ServerName};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -59,6 +61,7 @@ pub struct RemoteHttpClient {
     authority: String,
     base_path: String,
     token: Option<String>,
+    ca_cert_pem: Option<PathBuf>,
     tls_config: Arc<ClientConfig>,
     connect_timeout: Duration,
     request_timeout: Duration,
@@ -71,6 +74,7 @@ impl fmt::Debug for RemoteHttpClient {
             .field("authority", &self.authority)
             .field("base_path", &self.base_path)
             .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("ca_cert_pem", &self.ca_cert_pem)
             .field("connect_timeout", &self.connect_timeout)
             .field("request_timeout", &self.request_timeout)
             .finish()
@@ -85,6 +89,20 @@ impl RemoteHttpClient {
     /// Returns an error if `base_url` is malformed, uses an unsupported scheme, omits a host,
     /// contains a query/fragment, or if an explicitly supplied `token` is empty/invalid.
     pub fn new(base_url: &str, token: Option<String>) -> Result<Self> {
+        Self::new_with_ca_cert(base_url, token, None)
+    }
+
+    /// Construct a new [`RemoteHttpClient`] with an optional custom PEM root CA certificate file
+    /// appended to the `webpki-roots` trust store for `https://` verification.
+    ///
+    /// # Errors
+    /// Returns an error if `base_url` is malformed, `token` is empty/invalid, or `ca_cert_pem`
+    /// cannot be read or contains no valid X.509 certificates.
+    pub fn new_with_ca_cert(
+        base_url: &str,
+        token: Option<String>,
+        ca_cert_pem: Option<PathBuf>,
+    ) -> Result<Self> {
         let trimmed = base_url.trim();
         if trimmed.is_empty() {
             bail!("remote URL must not be empty");
@@ -145,7 +163,7 @@ impl RemoteHttpClient {
             None => None,
         };
 
-        let tls_config = build_tls_client_config()?;
+        let tls_config = build_tls_client_config(ca_cert_pem.as_deref())?;
 
         Ok(Self {
             scheme,
@@ -154,6 +172,7 @@ impl RemoteHttpClient {
             authority,
             base_path,
             token: normalized_token,
+            ca_cert_pem,
             tls_config,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
@@ -458,9 +477,13 @@ pub fn is_loopback_host(host: &str) -> bool {
         .is_ok_and(|ip| ip.is_loopback())
 }
 
-fn build_tls_client_config() -> Result<Arc<ClientConfig>> {
+fn build_tls_client_config(ca_cert_pem: Option<&Path>) -> Result<Arc<ClientConfig>> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    if let Some(ca_path) = ca_cert_pem {
+        add_custom_ca_certs_from_pem(&mut root_store, ca_path)?;
+    }
 
     let provider = Arc::new(default_provider());
     let mut config = ClientConfig::builder_with_provider(provider)
@@ -470,6 +493,41 @@ fn build_tls_client_config() -> Result<Arc<ClientConfig>> {
         .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(config))
+}
+
+fn add_custom_ca_certs_from_pem(root_store: &mut RootCertStore, ca_path: &Path) -> Result<()> {
+    if ca_path.as_os_str().is_empty() {
+        bail!("custom CA certificate path must not be empty");
+    }
+    let pem_bytes = std::fs::read(ca_path).with_context(|| {
+        format!(
+            "failed to read custom CA certificate file `{}`",
+            ca_path.display()
+        )
+    })?;
+    let mut count = 0usize;
+    for item in CertificateDer::pem_slice_iter(&pem_bytes) {
+        let cert = item.with_context(|| {
+            format!(
+                "failed to parse PEM certificate from `{}`",
+                ca_path.display()
+            )
+        })?;
+        root_store.add(cert).map_err(|err| {
+            anyhow!(
+                "rejected invalid X.509 CA certificate in `{}`: {err}",
+                ca_path.display()
+            )
+        })?;
+        count += 1;
+    }
+    if count == 0 {
+        bail!(
+            "custom CA certificate file `{}` contained no X.509 CERTIFICATE PEM blocks",
+            ca_path.display()
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -579,5 +637,34 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("exceeds 32 byte limit"));
+    }
+
+    #[test]
+    fn rejects_missing_or_empty_custom_ca_cert_pem() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let missing = tmp.path().join("missing-ca.pem");
+        let missing_err =
+            RemoteHttpClient::new_with_ca_cert("https://127.0.0.1:8443", None, Some(missing))
+                .unwrap_err();
+        assert!(missing_err.to_string().contains("failed to read custom CA"));
+
+        let empty_pem = tmp.path().join("empty.pem");
+        std::fs::write(&empty_pem, b"not a pem certificate\n").unwrap();
+        let empty_err =
+            RemoteHttpClient::new_with_ca_cert("https://127.0.0.1:8443", None, Some(empty_pem))
+                .unwrap_err();
+        assert!(
+            empty_err
+                .to_string()
+                .contains("contained no X.509 CERTIFICATE PEM blocks")
+        );
+
+        let blank_path_err = RemoteHttpClient::new_with_ca_cert(
+            "https://127.0.0.1:8443",
+            None,
+            Some(PathBuf::new()),
+        )
+        .unwrap_err();
+        assert!(blank_path_err.to_string().contains("must not be empty"));
     }
 }

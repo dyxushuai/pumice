@@ -109,6 +109,11 @@ struct CasWorkspaceDiffEntry {
     new_kind: String,
     old_size: u64,
     new_size: u64,
+    #[serde(default)]
+    old_digest: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    new_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -975,7 +980,7 @@ fn detect_mismatched_base_conflicts(
                         by_path
                             .entry(rel.clone())
                             .or_insert(DriftReason::TypeChangedOnHost);
-                    } else if d.old_kind == "file" && local_entry.file_size() != d.old_size {
+                    } else if d.old_kind == "file" && local_file_differs_from_old(local_entry, d) {
                         by_path
                             .entry(rel.clone())
                             .or_insert(DriftReason::ModifiedOnHost);
@@ -994,7 +999,7 @@ fn detect_mismatched_base_conflicts(
                         by_path
                             .entry(rel.clone())
                             .or_insert(DriftReason::TypeChangedOnHost);
-                    } else if d.old_kind == "file" && local_entry.file_size() != d.old_size {
+                    } else if d.old_kind == "file" && local_file_differs_from_old(local_entry, d) {
                         by_path
                             .entry(rel.clone())
                             .or_insert(DriftReason::ModifiedOnHost);
@@ -1009,6 +1014,15 @@ fn detect_mismatched_base_conflicts(
         .into_iter()
         .map(|(path, reason)| HostDriftConflict { path, reason })
         .collect())
+}
+
+fn local_file_differs_from_old(local_entry: &FlatEntry, diff: &CasWorkspaceDiffEntry) -> bool {
+    if let Some(ref expected_hex) = diff.old_digest {
+        return local_entry
+            .file_digest()
+            .is_some_and(|digest| !digest.to_hex().eq_ignore_ascii_case(expected_hex));
+    }
+    local_entry.file_size() != diff.old_size
 }
 
 fn check_path_prefix_drift(
@@ -1143,5 +1157,131 @@ fn format_merge_cas_error(err: CasError) -> anyhow::Error {
             )
         }
         other => anyhow!("{other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pumice_cas::EntryMode;
+
+    use super::*;
+
+    fn file_entry(bytes: &[u8]) -> FlatEntry {
+        FlatEntry::File {
+            digest: Digest::from_bytes(bytes),
+            size: u64::try_from(bytes.len()).expect("len fits u64"),
+            mode: EntryMode::regular_default(),
+        }
+    }
+
+    #[test]
+    fn detect_mismatched_base_conflicts_catches_same_byte_length_edit_with_old_digest() {
+        let path = RelPath::parse("src/config.txt").expect("valid relpath");
+        let deleted_path = RelPath::parse("src/removed.txt").expect("valid relpath");
+        let base_bytes = b"aaaa";
+        let local_bytes = b"bbbb"; // same 4-byte length as base, different content
+        let target_bytes = b"cccc";
+
+        let mut local_entries = BTreeMap::new();
+        local_entries.insert(path.clone(), file_entry(local_bytes));
+        local_entries.insert(deleted_path.clone(), file_entry(local_bytes));
+
+        let mut applied_entries = BTreeMap::new();
+        applied_entries.insert(path.clone(), file_entry(target_bytes));
+
+        let diff_entries = vec![
+            CasWorkspaceDiffEntry {
+                path: path.as_str().to_owned(),
+                kind: "MODIFIED".to_owned(),
+                old_kind: "file".to_owned(),
+                new_kind: "file".to_owned(),
+                old_size: 4,
+                new_size: 4,
+                old_digest: Some(Digest::from_bytes(base_bytes).to_hex()),
+                new_digest: Some(Digest::from_bytes(target_bytes).to_hex()),
+            },
+            CasWorkspaceDiffEntry {
+                path: deleted_path.as_str().to_owned(),
+                kind: "DELETED".to_owned(),
+                old_kind: "file".to_owned(),
+                new_kind: String::new(),
+                old_size: 4,
+                new_size: 0,
+                old_digest: Some(Digest::from_bytes(base_bytes).to_hex()),
+                new_digest: None,
+            },
+        ];
+
+        let conflicts =
+            detect_mismatched_base_conflicts(&local_entries, &diff_entries, Some(&applied_entries))
+                .expect("detect conflicts");
+        assert_eq!(
+            conflicts,
+            vec![
+                HostDriftConflict {
+                    path: path.clone(),
+                    reason: DriftReason::ModifiedOnHost,
+                },
+                HostDriftConflict {
+                    path: deleted_path.clone(),
+                    reason: DriftReason::ModifiedOnHost,
+                },
+            ]
+        );
+
+        // Matching base digest locally is NOT a conflict.
+        let mut clean_local = BTreeMap::new();
+        clean_local.insert(path.clone(), file_entry(base_bytes));
+        clean_local.insert(deleted_path, file_entry(base_bytes));
+        let clean_conflicts =
+            detect_mismatched_base_conflicts(&clean_local, &diff_entries, Some(&applied_entries))
+                .expect("detect clean conflicts");
+        assert!(clean_conflicts.is_empty(), "{clean_conflicts:?}");
+
+        // Matching target entry locally is ALSO NOT a conflict.
+        let mut already_target = BTreeMap::new();
+        already_target.insert(path, file_entry(target_bytes));
+        let target_conflicts = detect_mismatched_base_conflicts(
+            &already_target,
+            &diff_entries[..1],
+            Some(&applied_entries),
+        )
+        .expect("detect target conflicts");
+        assert!(target_conflicts.is_empty(), "{target_conflicts:?}");
+    }
+
+    #[test]
+    fn detect_mismatched_base_conflicts_falls_back_to_size_when_old_digest_missing() {
+        let path = RelPath::parse("note.txt").expect("valid relpath");
+        let diff_entries = vec![CasWorkspaceDiffEntry {
+            path: path.as_str().to_owned(),
+            kind: "MODIFIED".to_owned(),
+            old_kind: "file".to_owned(),
+            new_kind: "file".to_owned(),
+            old_size: 4,
+            new_size: 4,
+            old_digest: None,
+            new_digest: None,
+        }];
+
+        let mut same_len_local = BTreeMap::new();
+        same_len_local.insert(path.clone(), file_entry(b"bbbb"));
+        let same_len_conflicts =
+            detect_mismatched_base_conflicts(&same_len_local, &diff_entries, None)
+                .expect("fallback same len");
+        assert!(same_len_conflicts.is_empty());
+
+        let mut diff_len_local = BTreeMap::new();
+        diff_len_local.insert(path.clone(), file_entry(b"bbbbb"));
+        let diff_len_conflicts =
+            detect_mismatched_base_conflicts(&diff_len_local, &diff_entries, None)
+                .expect("fallback diff len");
+        assert_eq!(
+            diff_len_conflicts,
+            vec![HostDriftConflict {
+                path,
+                reason: DriftReason::ModifiedOnHost,
+            }]
+        );
     }
 }
