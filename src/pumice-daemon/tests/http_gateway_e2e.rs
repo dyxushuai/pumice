@@ -723,6 +723,70 @@ async fn error_envelopes_body_limit_network_reload_disk_and_workspace_http_round
     .await;
     assert_eq!(ws_diff.status, 200);
 
+    // Verify `POST /v1/workspaces/diff` exposes `old_digest` / `new_digest` for Added,
+    // Modified (including same-byte-length edits), and Deleted files while omitting `None`.
+    let host_ws_v2 = tmp.path().join("host-ws-v2");
+    fs::create_dir_all(&host_ws_v2).unwrap();
+    fs::write(host_ws_v2.join("README.md"), "HELLO HTTP GATEWAY\n").unwrap();
+    fs::write(host_ws_v2.join("ADDED.txt"), "new file\n").unwrap();
+    let ws_snap_v2 = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/snapshot",
+        None,
+        Some(json!({
+            "host_path": host_ws_v2.to_str().unwrap(),
+            "branch": "feature/digest-test",
+            "message": "same-len edit + add"
+        })),
+    )
+    .await;
+    assert_eq!(ws_snap_v2.status, 201);
+
+    let ws_diff_digests = send_json(
+        addr,
+        "POST",
+        "/v1/workspaces/diff",
+        None,
+        Some(json!({
+            "base_ref": "main",
+            "target_ref": "feature/digest-test",
+            "include_patch": false
+        })),
+    )
+    .await;
+    assert_eq!(ws_diff_digests.status, 200);
+    let diff_json = ws_diff_digests.json();
+    let diff_entries = diff_json["entries"].as_array().unwrap();
+    let readme_entry = diff_entries
+        .iter()
+        .find(|e| e["path"] == "README.md")
+        .unwrap();
+    assert_eq!(readme_entry["kind"], "MODIFIED");
+    assert_eq!(readme_entry["old_size"], readme_entry["new_size"]);
+    let old_dig = readme_entry["old_digest"].as_str().unwrap();
+    let new_dig = readme_entry["new_digest"].as_str().unwrap();
+    assert_eq!(old_dig.len(), 64);
+    assert_eq!(new_dig.len(), 64);
+    assert_ne!(old_dig, new_dig);
+    let added_entry = diff_entries
+        .iter()
+        .find(|e| e["path"] == "ADDED.txt")
+        .unwrap();
+    assert_eq!(added_entry["kind"], "ADDED");
+    assert!(added_entry.get("old_digest").is_none());
+    assert_eq!(added_entry["new_digest"].as_str().unwrap().len(), 64);
+
+    let ws_del_dig = send_json(
+        addr,
+        "DELETE",
+        "/v1/workspaces/branches/feature/digest-test",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(ws_del_dig.status, 200);
+
     let ws_merge = send_json(
         addr,
         "POST",

@@ -255,13 +255,15 @@ pub(super) async fn handle_diff_workspace(
     State(state): State<GatewayState>,
     JsonBody(body): JsonBody<DiffWorkspaceRequestJson>,
 ) -> Result<JsonResponse<DiffWorkspaceResponseJson>, HttpGatewayError> {
-    let resp = state
-        .service
-        .diff_workspace(TonicRequest::new(body.into()))
+    let detailed = state
+        .manager
+        .workspaces()
+        .diff_workspace_detailed(body.into())
         .await
-        .map_err(HttpGatewayError::from)?
-        .into_inner();
-    Ok(JsonResponse(resp.into()))
+        .map_err(|err| HttpGatewayError::from(crate::service::map_sandbox_error(err)))?;
+    Ok(JsonResponse(super::convert::diff_detailed_to_json(
+        detailed,
+    )))
 }
 
 pub(super) async fn handle_sync_workspace_to(

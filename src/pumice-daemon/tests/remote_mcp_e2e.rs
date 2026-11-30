@@ -12,6 +12,7 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,8 +21,11 @@ use pumice_cas::{
     BranchName, CheckoutOptions, Compression, DeltaBundle, Digest, IngestOptions, MergeBackOptions,
     RelPath, WorkspaceStore,
 };
-use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_bind};
+use pumice_daemon::config::{
+    CliArgs, DaemonConfig, resolve_assets_dir, resolve_vmm_bin, validate_http_bind,
+};
 use pumice_daemon::console_client::ConsoleClient;
+use pumice_daemon::doctor::{check_kvm_available, verify_assets};
 use pumice_daemon::http_gateway::{HttpGatewayServer, MAX_CAS_BLOB_BYTES};
 use pumice_daemon::server::DaemonServer;
 use pumice_proto::wire::{
@@ -1215,6 +1219,10 @@ async fn mcp_endpoint_tools_list_scope_enforcement_and_loopback_agent_strictness
             .unwrap()
             .contains("pub fn v() -> u32 { 2 }")
     );
+    let entry0 = &diff_out["entries"][0];
+    assert_eq!(entry0["old_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(entry0["new_digest"].as_str().unwrap().len(), 64);
+    assert_ne!(entry0["old_digest"], entry0["new_digest"]);
 
     mock_guest.abort();
     let _ = shutdown_tx.send(());
@@ -1742,7 +1750,399 @@ async fn remote_cas_sync_http_roundtrip_and_merge_back_security_guards() {
             .get("security_warnings")
             .is_some()
     );
+    assert!(
+        schemas["WorkspaceDiffEntry"]["properties"]
+            .get("old_digest")
+            .is_some()
+    );
+    assert!(
+        schemas["WorkspaceDiffEntry"]["properties"]
+            .get("new_digest")
+            .is_some()
+    );
 
     let _ = shutdown_tx.send(());
     join.await.unwrap();
+}
+
+fn binary_supports_pumice_apis(bin: &Path) -> bool {
+    let Ok(bytes) = fs::read(bin) else {
+        return false;
+    };
+    bytes.windows(8).any(|w| w == b"rollback") && bytes.windows(7).any(|w| w == b"console")
+}
+
+async fn call_mcp_tool(
+    addr: SocketAddr,
+    bearer: &str,
+    id: u64,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let resp = send_json(
+        addr,
+        "POST",
+        "/mcp",
+        Some(bearer),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": name,
+                "arguments": arguments
+            }
+        })),
+    )
+    .await;
+    assert_eq!(resp.status, 200);
+    resp.json()
+}
+
+fn parse_mcp_tool_text(rpc_resp: &Value) -> (bool, Value) {
+    let result = &rpc_resp["result"];
+    let is_error = result["isError"].as_bool().unwrap_or(false);
+    let text = result["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing MCP tool text in {rpc_resp}"));
+    let parsed = serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.to_owned()));
+    (is_error, parsed)
+}
+
+#[tokio::test]
+async fn live_kvm_e2e_remote_mcp_exec_file_checkpoint_fork_rollback_and_diff() {
+    if let Err(err) = check_kvm_available(Path::new("/dev/kvm")) {
+        eprintln!("skipping live_kvm_e2e_remote_mcp: /dev/kvm unavailable ({err})");
+        return;
+    }
+
+    let assets_dir = resolve_assets_dir(None);
+    if let Err(err) = verify_assets(&assets_dir) {
+        eprintln!(
+            "skipping live_kvm_e2e_remote_mcp: offline assets not ready at {} ({err})",
+            assets_dir.display()
+        );
+        return;
+    }
+
+    let Some(fc_bin): Option<PathBuf> = resolve_vmm_bin(None) else {
+        eprintln!("skipping live_kvm_e2e_remote_mcp: firecracker binary not found");
+        return;
+    };
+    if !binary_supports_pumice_apis(&fc_bin) {
+        eprintln!(
+            "skipping live_kvm_e2e_remote_mcp: firecracker binary {} missing /console + /vm/rollback",
+            fc_bin.display()
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("run").join("pumiced.sock");
+    let state_dir = tmp.path().join("state");
+    let cli = CliArgs::parse_from([
+        "pumiced",
+        "--socket",
+        sock.to_str().unwrap(),
+        "--assets-dir",
+        assets_dir.to_str().unwrap(),
+        "--state-dir",
+        state_dir.to_str().unwrap(),
+        "--vmm-bin",
+        fc_bin.to_str().unwrap(),
+        "--spare-pool-size",
+        "1",
+        "--disable-prewarm",
+    ]);
+    let spawned = DaemonServer::spawn_with_shutdown(DaemonConfig::from_cli(cli)).unwrap();
+    let mgr = Arc::clone(&spawned.manager);
+
+    // Seed two CAS workspace branches (`base` and `agent/live-kvm`) with a same-byte-length edit.
+    let ws_base = tmp.path().join("ws-base");
+    let ws_agent = tmp.path().join("ws-agent");
+    fs::create_dir_all(&ws_base).unwrap();
+    fs::create_dir_all(&ws_agent).unwrap();
+    fs::write(ws_base.join("lib.rs"), "pub fn ver() -> u32 { 1 }\n").unwrap();
+    fs::write(ws_agent.join("lib.rs"), "pub fn ver() -> u32 { 2 }\n").unwrap();
+    for (branch, dir) in [("base", &ws_base), ("agent/live-kvm", &ws_agent)] {
+        let resp = mgr
+            .workspaces()
+            .snapshot_workspace(pumice_proto::v1::SnapshotWorkspaceRequest {
+                host_path: dir.to_string_lossy().into_owned(),
+                branch: branch.to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(resp.branch, branch);
+    }
+
+    let op_token = "operator-live-kvm-mcp-token-0123456789abcdef".to_owned();
+    let server = HttpGatewayServer::bind_with_options(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::clone(&mgr),
+        Some(op_token.clone()),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let addr = server.local_addr();
+    let (http_tx, http_rx) = oneshot::channel::<()>();
+    let http_join = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(async {
+                let _ = http_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    // 1. Operator boots a warm-forked KVM sandbox (so it has a parent checkpoint for in-place rollback).
+    let created = send_json(
+        addr,
+        "POST",
+        "/v1/sandboxes",
+        Some(&op_token),
+        Some(json!({
+            "name": "mcp-live-kvm",
+            "vcpu_count": 1,
+            "mem_size_mib": 256,
+            "boot_timeout_ms": 15000,
+            "labels": { "pumice.warm": "true" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        201,
+        "create sandbox failed: {}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let sb_json = created.json();
+    let sb_id = sb_json["sandbox"]["id"].as_str().unwrap().to_owned();
+    let initial_epoch = sb_json["sandbox"]["epoch_id"].as_u64().unwrap();
+    assert_eq!(sb_json["sandbox"]["state"], "READY");
+
+    // 2. Operator mints a sandbox- & branch-scoped Agent token.
+    let mint = send_json(
+        addr,
+        "POST",
+        "/v1/agent-tokens",
+        Some(&op_token),
+        Some(json!({
+            "sandbox_id": sb_id,
+            "workspace_branch": "agent/live-kvm"
+        })),
+    )
+    .await;
+    assert_eq!(mint.status, 201);
+    let agent_tok = mint.json()["token"].as_str().unwrap().to_owned();
+
+    // 3. Agent initializes MCP and runs write -> read -> exec -> checkpoint -> mutate -> rollback -> fork.
+    let init = send_json(
+        addr,
+        "POST",
+        "/mcp",
+        Some(&agent_tok),
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26" }
+        })),
+    )
+    .await;
+    assert_eq!(init.status, 200);
+
+    let (write_err, write_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            2,
+            "sandbox_write_file",
+            json!({ "path": "/tmp/mcp-live.txt", "content": "before-checkpoint\n" }),
+        )
+        .await,
+    );
+    assert!(!write_err, "sandbox_write_file failed: {write_out}");
+    assert_eq!(write_out["bytes_written"], 18);
+
+    let (read_err, read_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            3,
+            "sandbox_read_file",
+            json!({ "path": "/tmp/mcp-live.txt" }),
+        )
+        .await,
+    );
+    assert!(!read_err, "sandbox_read_file failed: {read_out}");
+    assert_eq!(read_out["encoding"], "utf-8");
+    assert_eq!(read_out["content"], "before-checkpoint\n");
+
+    let (exec_err, exec_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            4,
+            "sandbox_exec",
+            json!({ "argv": ["/bin/sh", "-c", "cat /tmp/mcp-live.txt && echo kvm-mcp-ok"] }),
+        )
+        .await,
+    );
+    assert!(!exec_err, "sandbox_exec failed: {exec_out}");
+    assert_eq!(exec_out["exit_code"], 0);
+    assert!(
+        exec_out["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("before-checkpoint")
+    );
+    assert!(exec_out["stdout"].as_str().unwrap().contains("kvm-mcp-ok"));
+
+    let (cp_err, cp_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            5,
+            "sandbox_checkpoint",
+            json!({ "name": "mcp-live-cp" }),
+        )
+        .await,
+    );
+    assert!(!cp_err, "sandbox_checkpoint failed: {cp_out}");
+    let cp_id = cp_out["checkpoint"]["id"].as_str().unwrap().to_owned();
+
+    // Mutate file after checkpoint, verify mutation is present, then roll back in-place.
+    let (mut_err, mut_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            6,
+            "sandbox_write_file",
+            json!({ "path": "/tmp/mcp-live.txt", "content": "mutated-dirty\n" }),
+        )
+        .await,
+    );
+    assert!(!mut_err, "mutating sandbox_write_file failed: {mut_out}");
+
+    let (rb_err, rb_out) = parse_mcp_tool_text(
+        &call_mcp_tool(addr, &agent_tok, 7, "sandbox_rollback", json!({})).await,
+    );
+    assert!(!rb_err, "sandbox_rollback failed: {rb_out}");
+    assert!(rb_out["epoch_id"].as_u64().unwrap() > initial_epoch);
+
+    // After rollback to C0 baseline, the post-boot file and its mutation must be gone.
+    let (rb_read_err, _) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            8,
+            "sandbox_read_file",
+            json!({ "path": "/tmp/mcp-live.txt" }),
+        )
+        .await,
+    );
+    assert!(
+        rb_read_err,
+        "/tmp/mcp-live.txt should be reverted (absent) after rollback"
+    );
+    let (rb_exec_err, rb_exec_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            9,
+            "sandbox_exec",
+            json!({ "argv": ["/bin/sh", "-c", "test ! -e /tmp/mcp-live.txt && echo reverted-clean"] }),
+        )
+        .await,
+    );
+    assert!(!rb_exec_err);
+    assert_eq!(rb_exec_out["exit_code"], 0);
+    assert!(
+        rb_exec_out["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("reverted-clean")
+    );
+
+    // 4. Agent forks a new sandbox from `cp_id`; scoped Agent token gets `-32003` accessing it!
+    let (fork_err, fork_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            10,
+            "sandbox_fork",
+            json!({ "checkpoint_id": cp_id, "name": "mcp-live-fork" }),
+        )
+        .await,
+    );
+    assert!(!fork_err, "sandbox_fork failed: {fork_out}");
+    let forked_id = fork_out["sandbox"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(forked_id, sb_id);
+    assert_eq!(fork_out["sandbox"]["state"], "READY");
+
+    let denied_fork_access = call_mcp_tool(
+        addr,
+        &agent_tok,
+        11,
+        "sandbox_read_file",
+        json!({ "sandbox_id": forked_id, "path": "/tmp/mcp-live.txt" }),
+    )
+    .await;
+    assert_eq!(
+        denied_fork_access["error"]["code"], -32003,
+        "expected -32003 scope mismatch for forked sandbox, got {denied_fork_access}"
+    );
+
+    // Operator verifies the forked sandbox restored the checkpointed pre-mutation file content.
+    let op_run_forked = send_json(
+        addr,
+        "POST",
+        &format!("/v1/sandboxes/{forked_id}/run"),
+        Some(&op_token),
+        Some(json!({ "argv": ["/bin/cat", "/tmp/mcp-live.txt"] })),
+    )
+    .await;
+    assert_eq!(op_run_forked.status, 200);
+    assert_eq!(op_run_forked.json()["stdout"], "before-checkpoint\n");
+
+    // 5. Agent calls `workspace_diff` via `/mcp` and verifies `old_digest` / `new_digest` on same-len edit.
+    let (diff_err, diff_out) = parse_mcp_tool_text(
+        &call_mcp_tool(
+            addr,
+            &agent_tok,
+            12,
+            "workspace_diff",
+            json!({ "base_branch": "base", "include_patch": true }),
+        )
+        .await,
+    );
+    assert!(!diff_err, "workspace_diff failed: {diff_out}");
+    assert_eq!(diff_out["stats"]["modified"], 1);
+    let entry = &diff_out["entries"][0];
+    assert_eq!(entry["path"], "lib.rs");
+    assert_eq!(entry["old_size"], entry["new_size"]);
+    assert_eq!(entry["old_digest"].as_str().unwrap().len(), 64);
+    assert_eq!(entry["new_digest"].as_str().unwrap().len(), 64);
+    assert_ne!(entry["old_digest"], entry["new_digest"]);
+
+    // Clean up sandboxes and servers.
+    for id in [&forked_id, &sb_id] {
+        let del = send_json(
+            addr,
+            "DELETE",
+            &format!("/v1/sandboxes/{id}?force=true"),
+            Some(&op_token),
+            None,
+        )
+        .await;
+        assert_eq!(del.status, 200);
+    }
+    let _ = http_tx.send(());
+    http_join.await.unwrap();
+    let _ = spawned.shutdown_tx.send(());
+    spawned.task.await.unwrap().unwrap();
 }

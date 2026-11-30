@@ -390,8 +390,23 @@ impl From<WorkspaceDiffEntry> for WorkspaceDiffEntryJson {
             new_kind: e.new_kind,
             old_size: e.old_size,
             new_size: e.new_size,
+            old_digest: None,
+            new_digest: None,
         }
     }
+}
+
+pub(super) fn diff_detailed_to_json(
+    detailed: crate::workspace_cas::DiffWorkspaceDetailedResult,
+) -> DiffWorkspaceResponseJson {
+    let mut json_resp: DiffWorkspaceResponseJson = detailed.response.into();
+    for (entry, (old_digest, new_digest)) in
+        json_resp.entries.iter_mut().zip(detailed.entry_digests)
+    {
+        entry.old_digest = old_digest;
+        entry.new_digest = new_digest;
+    }
+    json_resp
 }
 
 impl From<WorkspaceDiffStats> for WorkspaceDiffStatsJson {

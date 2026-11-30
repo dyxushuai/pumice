@@ -32,8 +32,8 @@ use super::auth::AuthPrincipal;
 use super::convert::command_exit_status_from_i32;
 use super::handlers_io::MAX_FILE_COPY_UPLOAD_BYTES;
 use super::types::{
-    CreateCheckpointResponseJson, DiffWorkspaceResponseJson, ForkSandboxResponseJson,
-    RollbackResponseJson, RunCommandResponseJson, encode_base64,
+    CreateCheckpointResponseJson, ForkSandboxResponseJson, RollbackResponseJson,
+    RunCommandResponseJson, encode_base64,
 };
 
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -786,21 +786,22 @@ async fn call_workspace_diff(
         return Err(RpcError::invalid_params("`base_branch` must not be empty"));
     }
 
-    let resp = match state
-        .service
-        .diff_workspace(TonicRequest::new(DiffWorkspaceRequest {
+    let detailed = match state
+        .manager
+        .workspaces()
+        .diff_workspace_detailed(DiffWorkspaceRequest {
             base_ref: args.base_branch,
             target_ref: target_branch,
             include_patch: args.include_patch.unwrap_or(false),
             context_lines: 0,
-        }))
+        })
         .await
     {
-        Ok(r) => r.into_inner(),
-        Err(status) => return Ok(mcp_tool_err(status.message())),
+        Ok(r) => r,
+        Err(err) => return Ok(mcp_tool_err(err.to_string())),
     };
 
-    let json_resp: DiffWorkspaceResponseJson = resp.into();
+    let json_resp = super::convert::diff_detailed_to_json(detailed);
     Ok(mcp_tool_ok(&json_resp))
 }
 

@@ -384,6 +384,8 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 ("new_kind", str_s()),
                 ("old_size", int_s()),
                 ("new_size", int_s()),
+                ("old_digest", str_s()),
+                ("new_digest", str_s()),
             ],
             &[],
         ),

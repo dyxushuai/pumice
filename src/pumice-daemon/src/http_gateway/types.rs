@@ -666,6 +666,10 @@ pub struct WorkspaceDiffEntryJson {
     pub new_kind: String,
     pub old_size: u64,
     pub new_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
