@@ -3,6 +3,27 @@
   "version": "0.4.0",
   "description": "Zero-dependency TypeScript ESM SDK for the Pumice microVM fork/rollback REST API.",
   "license": "Apache-2.0",
+  "author": "Pumice Contributors",
+  "homepage": "https://github.com/dyxushuai/pumice",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dyxushuai/pumice.git",
+    "directory": "sdk/typescript"
+  },
+  "bugs": {
+    "url": "https://github.com/dyxushuai/pumice/issues"
+  },
+  "keywords": [
+    "kvm",
+    "microvm",
+    "sandbox",
+    "ai-agents",
+    "firecracker",
+    "pumice"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

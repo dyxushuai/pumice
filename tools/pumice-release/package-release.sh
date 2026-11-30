@@ -55,7 +55,7 @@ Options:
   --assets-dir <dir>   Optional directory containing vmlinux, rootfs.ext4 / rootfs.erofs,
                        and manifest.json to bundle into assets/
   --skip-build         Skip cargo build and locate existing release artifacts
-  --skip-python        Skip uv build of sdk/python (pumice-py wheel + sdist)
+  --skip-python        Skip uv build of sdk/python (pumice wheel + sdist)
   --verify             Extract generated tarball, verify SHA256SUMS, check binaries,
                        and run packaged install.sh --prefix <tmp> --no-systemd
   -h, --help           Show this help and exit
@@ -333,7 +333,7 @@ fi
 if [[ "${SKIP_PYTHON}" -eq 0 ]]; then
     require_cmd uv
     install -d -m 0755 "${BUNDLE_DIR}/python"
-    log "Building pumice-py wheel + sdist via uv build..."
+    log "Building pumice Python SDK wheel + sdist via uv build..."
     SOURCE_DATE_EPOCH="${TAR_MTIME}" uv build --no-create-gitignore --out-dir "${BUNDLE_DIR}/python" "${REPO_ROOT}/sdk/python"
 else
     log "Skipping Python SDK build (--skip-python)"

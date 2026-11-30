@@ -13,7 +13,7 @@ Reproducible release packaging, checksum verification, and zero-root user-local 
   - `pumice-bench` (release 6-gate KVM & `--soak` benchmark suite)
   - `pumice-agent` (static musl PID 1 guest agent, verified free of `PT_INTERP`)
 - `systemd/pumiced.service.template`: hardened `systemd --user` service template with `Delegate=yes` (for per-sandbox cgroup v2 governance) and `PUMICE_STRICT_DISK_CHECKPOINT=1`.
-- `python/`: `pumice-py` wheel (`.whl`) and source distribution (`.tar.gz`) built via `uv build` (unless `--skip-python`).
+- `python/`: `pumice` Python SDK wheel (`.whl`) and source distribution (`.tar.gz`) built via `uv build` (unless `--skip-python`).
 - `assets/` (optional, when `--assets-dir` is supplied): `vmlinux`, available `rootfs.ext4` / `rootfs.erofs`, `manifest.json`, and optional `vmlinux.config`.
 - `install.sh`, `LICENSE`, `README.md`, and deterministic `SHA256SUMS`.
 

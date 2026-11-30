@@ -4,6 +4,9 @@ version = "0.4.0"
 edition = "2024"
 description = "Host-side CoW persistent workspace disk tier for Pumice."
 license = "Apache-2.0"
+repository = "https://github.com/dyxushuai/pumice"
+keywords = ["cow", "reflink", "sandbox", "virtualization", "pumice"]
+categories = ["filesystem", "virtualization"]
 
 [lib]
 name = "pumice_disk"

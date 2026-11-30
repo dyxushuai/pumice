@@ -1,4 +1,4 @@
-"""Parallel SWE-bench-style coding-agent evaluation loop using `pumice-py`.
+"""Parallel SWE-bench-style coding-agent evaluation loop using the `pumice` Python SDK.
 
 Demonstrates:
 1. Snapshotting a repository into `pumice-cas` (`workspace_snapshot`) and branching per

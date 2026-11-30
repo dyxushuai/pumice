@@ -18,7 +18,7 @@ Containers share a host kernel; generic cloud VMs take tens or hundreds of milli
 2. **2–4 ms warm fork and ~0.22x PSS RAM density**: Offline `pumice image import` flattens OCI images into 2 MiB-aligned read-only DAX `ext4` or `EROFS` images paired with a static musl `pumice-agent` PID 1 and an in-guest `tmpfs` (`huge=always`) writable overlay. Pre-warmed VMMs in `SpareVmmPool` load shared `MAP_PRIVATE` `C0` memory, sharing clean pages across 16 concurrent siblings at roughly one fifth of private RSS.
 3. **Zero-trust host secrets and rootless egress**: Outbound traffic from `127.0.0.1:3128` inside the guest multiplexes over `VirtioConsole` Port 1 (`NetOpen`/`NetData`/`NetClose`) into host-side `pumice-proxy`. No TAP interfaces or `CAP_NET_ADMIN` are required. Real tokens live only in host env vars or `chmod 600` files (`SecretVault`), placeholders stay in the guest, compressed responses are refused on secret-bound routes (`Accept-Encoding: identity`) before Aho-Corasick response scrubbing, and allowlists or secrets reload without restarting sandboxes.
 4. **Host-side CAS workspaces without guest FUSE**: `pumice-cas` snapshots directories into content-addressed blobs, forks `O(1)` branches, syncs incremental deltas over Port 0, checks host drift, and exports unified diffs or clean Git branches back to the repo. When multi-GB caches (`target/`, `node_modules/`) are needed, `pumice-disk` attaches an explicit `virtio-blk` sparse `ext4` disk with host `FICLONE` reflink snapshots instead of polluting the pure-RAM rollback tier.
-5. **Agent-facing interfaces**: UDS gRPC (`SandboxService`), an opt-in loopback REST + OpenAPI 3.1 gateway (`--http-addr`, `--http-auth-token`), a 36-tool stdio JSON-RPC 2.0 MCP server (`pumice mcp`), CLI UX (`pumice setup`, `pumice doctor` with actionable fixes, `-v ./dir:/workspace`), `pumice-py` (sync/async + `RolloutPool` + `open_pty`), and zero-dependency `@pumice/sdk` for Node 22+ / Bun.
+5. **Agent-facing interfaces**: UDS gRPC (`SandboxService`), an opt-in loopback REST + OpenAPI 3.1 gateway (`--http-addr`, `--http-auth-token`), a 36-tool stdio JSON-RPC 2.0 MCP server (`pumice mcp`), CLI UX (`pumice setup`, `pumice doctor` with actionable fixes, `-v ./dir:/workspace`), `pumice` Python SDK (sync/async + `RolloutPool` + `open_pty`), and zero-dependency `@pumice/sdk` for Node 22+ / Bun.
 
 ---
 
@@ -136,10 +136,11 @@ pumice sandbox attach <sandbox-id> dev --replay-bytes 4096 --cols 120 --rows 40
 pumice sandbox close-session <sandbox-id> dev
 ```
 
-### 2. Python SDK (`pumice-py`)
+### 2. Python SDK (`pumice`)
 
 ```bash
-cd sdk/python && uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+pip install pumice
+# or from source: cd sdk/python && uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 ```
 
 ```python

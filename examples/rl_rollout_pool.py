@@ -1,4 +1,4 @@
-"""RL / SWE-bench rollout pool example using `pumice-py`.
+"""RL / SWE-bench rollout pool example using the `pumice` Python SDK.
 
 Demonstrates:
 1. Forking a pool of warm sibling microVMs from a `C0` checkpoint (`RolloutPool`).
@@ -16,7 +16,7 @@ import os
 import sys
 from pathlib import Path
 
-# Allow running directly from the repo root without installing `pumice-py`.
+# Allow running directly from the repo root without installing the `pumice` package.
 _SDK_SRC = Path(__file__).resolve().parent.parent / "sdk" / "python" / "src"
 if _SDK_SRC.is_dir() and str(_SDK_SRC) not in sys.path:
     sys.path.insert(0, str(_SDK_SRC))

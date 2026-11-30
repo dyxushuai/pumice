@@ -1,8 +1,14 @@
-# `pumice-py`
+# `pumice`
 
 Thin synchronous and asynchronous Python gRPC SDK for the Pumice microVM fork/rollback sandbox engine (`pumiced`).
 
-## Installation (local editable)
+## Installation
+
+```bash
+pip install pumice
+```
+
+From a local checkout (editable):
 
 ```bash
 cd sdk/python

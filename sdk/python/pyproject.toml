@@ -3,16 +3,35 @@ requires = ["hatchling>=1.25"]
 build-backend = "hatchling.build"
 
 [project]
-name = "pumice-py"
+name = "pumice"
 version = "0.4.0"
 description = "Thin sync & async Python gRPC SDK for the Pumice microVM fork/rollback sandbox engine."
 readme = "README.md"
 license = { text = "Apache-2.0" }
+authors = [{ name = "Pumice Contributors" }]
+keywords = ["kvm", "microvm", "sandbox", "ai-agents", "grpc"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+    "Topic :: System :: Emulators",
+]
 requires-python = ">=3.11"
 dependencies = [
     "grpcio>=1.62.0",
     "protobuf>=5.26.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/dyxushuai/pumice"
+Repository = "https://github.com/dyxushuai/pumice"
+Issues = "https://github.com/dyxushuai/pumice/issues"
 
 [project.optional-dependencies]
 dev = [

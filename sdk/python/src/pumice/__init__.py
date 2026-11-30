@@ -1,4 +1,4 @@
-"""Pumice Python SDK (`pumice-py`) — thin sync & async gRPC client for `pumiced`."""
+"""Pumice Python SDK (`pumice`) — thin sync & async gRPC client for `pumiced`."""
 
 from pumice.aio import AsyncPtySession, AsyncPumiceClient, AsyncRolloutPool, AsyncSandbox
 from pumice.client import PtySession, PumiceClient, RolloutPool, Sandbox

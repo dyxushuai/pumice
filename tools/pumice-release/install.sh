@@ -365,6 +365,6 @@ else
     printf '    systemctl --user status pumiced.service\n'
 fi
 if [[ "${PYTHON_INSTALLED}" -eq 1 ]]; then
-    printf '  - Install Python SDK (pumice-py) into your environment:\n'
-    printf '    uv pip install "%s/"pumice_py-*.whl\n' "${SHARE_PYTHON_DIR}"
+    printf '  - Install Python SDK (pumice) into your environment:\n'
+    printf '    uv pip install "%s/"pumice-*.whl\n' "${SHARE_PYTHON_DIR}"
 fi

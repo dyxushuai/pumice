@@ -1,4 +1,4 @@
-"""End-to-end UDS gRPC tests for `pumice-py` (sync & async) against an in-process mock server."""
+"""End-to-end UDS gRPC tests for the `pumice` Python SDK (sync & async)."""
 
 from __future__ import annotations
 

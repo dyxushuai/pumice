@@ -1,4 +1,4 @@
-"""Live `/dev/kvm` end-to-end test for `pumice-py` against a running `pumiced` daemon.
+"""Live `/dev/kvm` end-to-end test for Python SDK `pumice` against a running `pumiced` daemon.
 
 Skipped unless `PUMICE_LIVE_SOCKET` and `PUMICE_LIVE_CHECKPOINT` are set.
 """

@@ -4,6 +4,9 @@ version = "0.4.0"
 edition = "2024"
 description = "Host-side content-addressed workspace storage, zero-copy branching, incremental delta sync, and safe merge-back for Pumice."
 license = "Apache-2.0"
+repository = "https://github.com/dyxushuai/pumice"
+keywords = ["cas", "sandbox", "workspace", "virtualization", "pumice"]
+categories = ["filesystem", "virtualization"]
 
 [lib]
 name = "pumice_cas"

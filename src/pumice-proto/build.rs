@@ -2,8 +2,8 @@ use std::env;
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let proto_file = "../../proto/pumice/v1/sandbox.proto";
-    let proto_dir = "../../proto";
+    let proto_file = "proto/pumice/v1/sandbox.proto";
+    let proto_dir = "proto";
 
     println!("cargo:rerun-if-changed={proto_file}");
     println!("cargo:rerun-if-env-changed=CARGO_FEATURE_GRPC");

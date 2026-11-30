@@ -65,7 +65,7 @@ jobs:
               - 'sdk/typescript/**'
               - '.github/workflows/pumice.yml'
             proto:
-              - 'proto/**'
+              - 'src/pumice-proto/proto/**'
 
   rust:
     name: Rust (fmt, clippy, deny, nextest)

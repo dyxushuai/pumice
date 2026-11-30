@@ -1,4 +1,4 @@
-"""Coding-agent isolated workspace + zero-trust proxy example using `pumice-py`.
+"""Coding-agent isolated workspace + zero-trust proxy example using the `pumice` Python SDK.
 
 Demonstrates Layer B extensions (ADR-0001, ADR-0003, ADR-0004):
 1. Snapshotting a host Git repository into `pumice-cas` and creating a zero-copy agent branch.
