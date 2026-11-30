@@ -5,7 +5,8 @@ authors = ["Pumice Contributors", "Amazon Firecracker team <firecracker-devel@am
 edition = "2024"
 build = "build.rs"
 description = "Embedded Linux/KVM microVM engine for Pumice, based on Firecracker with coalesced MADV_DONTNEED in-place rollback and epoch-fenced dual-port VirtioConsole."
-homepage = "https://github.com/dyxushuai/pumice"
+homepage = "https://pumice.sh"
+repository = "https://github.com/pumice-sh/pumice"
 license = "Apache-2.0"
 
 [lib]

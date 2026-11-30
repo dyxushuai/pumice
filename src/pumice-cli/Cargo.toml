@@ -4,7 +4,8 @@ version = "0.4.0"
 edition = "2024"
 description = "Unified CLI and stdio MCP server for the Pumice sandbox engine."
 license = "Apache-2.0"
-repository = "https://github.com/dyxushuai/pumice"
+homepage = "https://pumice.sh"
+repository = "https://github.com/pumice-sh/pumice"
 keywords = ["cli", "mcp", "microvm", "sandbox", "pumice"]
 categories = ["command-line-utilities", "virtualization"]
 

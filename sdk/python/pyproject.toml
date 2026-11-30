@@ -29,9 +29,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/dyxushuai/pumice"
-Repository = "https://github.com/dyxushuai/pumice"
-Issues = "https://github.com/dyxushuai/pumice/issues"
+Homepage = "https://pumice.sh"
+Repository = "https://github.com/pumice-sh/pumice"
+Issues = "https://github.com/pumice-sh/pumice/issues"
 
 [project.optional-dependencies]
 dev = [

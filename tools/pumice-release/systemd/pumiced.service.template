@@ -1,6 +1,6 @@
 [Unit]
 Description=Pumice Local MicroVM Sandbox Daemon (pumiced)
-Documentation=https://github.com/dyxushuai/pumice
+Documentation=https://pumice.sh
 After=network.target
 
 [Service]

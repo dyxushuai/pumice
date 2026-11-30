@@ -1,6 +1,7 @@
 # Pumice
 
-[![Pumice CI](https://github.com/dyxushuai/pumice/actions/workflows/pumice.yml/badge.svg?branch=main)](https://github.com/dyxushuai/pumice/actions/workflows/pumice.yml)
+[![Pumice CI](https://github.com/pumice-sh/pumice/actions/workflows/pumice.yml/badge.svg?branch=main)](https://github.com/pumice-sh/pumice/actions/workflows/pumice.yml)
+[![Website](https://img.shields.io/badge/web-pumice.sh-blue)](https://pumice.sh)
 ![Version](https://img.shields.io/badge/version-0.4.0-blue)
 ![Rust](https://img.shields.io/badge/rust-2024%20edition-orange?logo=rust)
 ![Platform](https://img.shields.io/badge/platform-Linux%20KVM%20%28x86__64%20%7C%20aarch64%20cross%29-lightgrey?logo=linux)
