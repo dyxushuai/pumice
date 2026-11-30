@@ -3,7 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -90,7 +90,18 @@ pub fn clone_image(
     overwrite: OverwritePolicy,
     quota_bytes: Option<u64>,
 ) -> Result<CloneReport> {
-    clone_image_inner(src, dst, overwrite, quota_bytes, false)
+    clone_image_inner(src, dst, overwrite, quota_bytes, false, 0o600)
+}
+
+/// Clone `src` to `dst` using `FICLONE` or sparse fallback, setting explicit destination `mode`.
+pub(crate) fn clone_image_with_mode(
+    src: &Path,
+    dst: &Path,
+    overwrite: OverwritePolicy,
+    quota_bytes: Option<u64>,
+    mode: u32,
+) -> Result<CloneReport> {
+    clone_image_inner(src, dst, overwrite, quota_bytes, false, mode)
 }
 
 /// Clone `src` to `dst`, forcing the sparse extent-copy path (used for fallback verification).
@@ -104,7 +115,7 @@ pub fn clone_image_sparse_only(
     overwrite: OverwritePolicy,
     quota_bytes: Option<u64>,
 ) -> Result<CloneReport> {
-    clone_image_inner(src, dst, overwrite, quota_bytes, true)
+    clone_image_inner(src, dst, overwrite, quota_bytes, true, 0o600)
 }
 
 fn resolve_dst_parent(dst: &Path) -> Result<&Path> {
@@ -124,6 +135,7 @@ fn clone_image_inner(
     overwrite: OverwritePolicy,
     quota_bytes: Option<u64>,
     force_sparse: bool,
+    mode: u32,
 ) -> Result<CloneReport> {
     let src_file = open_regular_readonly_nofollow(src)?;
     let src_meta = src_file
@@ -175,6 +187,14 @@ fn clone_image_inner(
     dst_file
         .sync_all()
         .map_err(|e| DiskError::io(format!("syncing clone {}", tmp_path.display()), e))?;
+    dst_file
+        .set_permissions(fs::Permissions::from_mode(mode))
+        .map_err(|e| {
+            DiskError::io(
+                format!("setting permissions on clone {}", tmp_path.display()),
+                e,
+            )
+        })?;
     let dst_meta = dst_file
         .metadata()
         .map_err(|e| DiskError::io(format!("stat clone {}", tmp_path.display()), e))?;
