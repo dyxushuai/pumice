@@ -73,7 +73,7 @@ jobs:
               - 'src/pumice-proto/proto/**'
 
   rust:
-    name: Rust (fmt, clippy, deny, nextest)
+    name: Rust (fmt, clippy, doc, deny, nextest)
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
     runs-on: ubuntu-latest
@@ -132,6 +132,22 @@ jobs:
             -p pumice-cli \
             -p pumice-bench \
             --all-targets -- -D warnings
+
+      - name: Check rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc \
+            -p pumice-proto \
+            -p pumice-disk \
+            -p pumice-agent \
+            -p pumice-proxy \
+            -p pumice-cas \
+            -p pumice-daemon \
+            -p pumice-cli \
+            -p pumice-bench \
+            --no-deps \
+            --document-private-items
 
       - name: Check embedded VMM crate
         run: cargo check -p pumice-vmm

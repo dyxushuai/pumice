@@ -702,4 +702,20 @@ pub struct WorkspaceDriftEntryJson {
     pub reason: String,
 }
 
-pub use super::types_endpoints::*;
+pub use super::types_endpoints::{
+    CacheBaseEnvelopeJson, CloneDiskRequestJson, ClosePtySessionResponseJson,
+    CopyToSandboxResponseJson, CreateCheckpointRequestJson, CreateCheckpointResponseJson,
+    CreateDiskRequestJson, CreateSandboxRequestJson, DeleteCacheBaseResponseJson,
+    DeletedResponseJson, DiffWorkspaceRequestJson, DiffWorkspaceResponseJson,
+    DiskCloneResponseJson, DiskEnvelopeJson, ForkSandboxRequestJson, ForkSandboxResponseJson,
+    ForkWorkspaceBranchRequestJson, ForkWorkspaceBranchResponseJson, ListCacheBasesResponseJson,
+    ListCheckpointsResponseJson, ListDisksResponseJson, ListPtySessionsResponseJson,
+    ListSandboxesResponseJson, ListWorkspaceBranchesResponseJson, MergeBackWorkspaceRequestJson,
+    MergeBackWorkspaceResponseJson, MergeSecurityWarningJson, PromoteCacheBaseRequestJson,
+    ReloadSecretsRequestJson, ReloadSecretsResponseJson, RemoveCheckpointResponseJson,
+    RemovedResponseJson, RollbackDiskRequestJson, RollbackResponseJson, RunCommandRequestJson,
+    RunCommandResponseJson, SandboxEnvelopeJson, SnapshotDiskRequestJson, SnapshotDiskResponseJson,
+    SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson,
+    SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson,
+    UpdateNetworkRequestJson, UpdateNetworkResponseJson,
+};

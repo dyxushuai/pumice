@@ -12,6 +12,7 @@ use crate::ssrf::ForbiddenIpReason;
 
 /// Errors returned when parsing or validating egress policies, hosts, CIDRs, or ports.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PolicyError {
     /// A host pattern string was empty or structurally invalid.
     #[error("invalid host pattern `{input}`: {reason}")]
@@ -74,6 +75,7 @@ pub enum PolicyError {
 
 /// Errors returned when constructing or registering secrets and placeholders.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SecretError {
     /// Secret name was empty or contained invalid characters.
     #[error("invalid secret name `{name}`: {reason}")]
@@ -139,6 +141,7 @@ pub enum SecretError {
 
 /// Errors returned when inspecting or rewriting an outbound HTTP request for secret injection.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SecretInjectionError {
     /// A registered placeholder appeared on a request targeting a host outside that secret's
     /// allowlist.
@@ -190,6 +193,7 @@ pub enum SecretInjectionError {
 
 /// Errors returned by DNS resolution and IP validation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ResolveError {
     /// DNS lookup failed at the OS or resolver layer.
     #[error("dns lookup failed for `{host}`: {reason}")]
@@ -217,6 +221,7 @@ pub enum ResolveError {
 
 /// Reason a target was rejected during host policy evaluation or resolved-IP SSRF validation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationError {
     /// Target host or port was denied by the default-deny egress policy.
     #[error("egress policy denied `{host}:{port}`: {reason}")]
@@ -247,6 +252,7 @@ pub enum ValidationError {
 
 /// Errors returned when configuring upstream TLS trust stores or generating MITM certificates.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TlsError {
     /// Failed to read a custom root CA certificate file.
     #[error("failed to read CA certificate file `{path}`: {source}")]
@@ -287,6 +293,7 @@ pub enum TlsError {
 
 /// Top-level errors for proxy configuration, startup, and lifecycle operations.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ProxyError {
     /// Policy parsing or validation error.
     #[error(transparent)]

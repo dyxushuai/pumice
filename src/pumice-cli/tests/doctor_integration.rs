@@ -1,6 +1,9 @@
 //! Integration tests for `pumice doctor` diagnostics (valid assets, missing KVM, corrupted SHA-256, unaligned rootfs).
 
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 mod common;
 

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use pumice_cas::safe_tar::{ExtractLimits, extract_tar_file_no_symlinks};
+use pumice_cas::{ExtractLimits, extract_tar_file_no_symlinks};
 use serde::Serialize;
 
 use crate::client::resolve_assets_dir;

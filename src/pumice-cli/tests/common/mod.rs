@@ -1,6 +1,9 @@
 //! Reusable in-process mock `SandboxService` tonic UDS server for integration tests.
 
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared integration test helpers are not all used by every test binary"
+)]
 
 use std::collections::HashMap;
 use std::path::PathBuf;

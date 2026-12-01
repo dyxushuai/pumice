@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! Additional HTTP/OpenAPI 3.1.0 gateway verification tests:
 //! - Strict OpenAPI 3.1.0 `$ref`, `operationId`, parameter, and schema consistency checks

@@ -215,7 +215,10 @@ pub struct PtySession {
 impl PtySession {
     /// Create a persistent [`PtySession`] wrapping `exec_handle` and spawn its background reader
     /// pump task.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "constructs persistent PTY session state from validated gRPC launch parameters"
+    )]
     #[must_use]
     pub fn spawn_from_exec(
         sandbox_id: String,

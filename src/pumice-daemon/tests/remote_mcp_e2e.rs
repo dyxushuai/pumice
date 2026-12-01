@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! End-to-end integration tests for Wave 2 Remote Agent Gateway:
 //! - `validate_http_bind` and `HttpGatewayServer::bind_with_options` remote opt-in rules

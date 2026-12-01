@@ -430,7 +430,10 @@ fn dispatch_control_frame(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "central data-frame dispatcher borrows all per-subsystem managers directly"
+)]
 fn dispatch_data_frame(
     epoll_fd: RawFd,
     ctrl: &mut PortChannel,

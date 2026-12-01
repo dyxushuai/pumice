@@ -194,7 +194,10 @@ pub(super) async fn read_limited_request_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upstream HTTP exchange takes parsed request parts, TLS mode, and optional preconnected stream"
+)]
 pub(super) async fn execute_upstream_http_exchange(
     state: &ProxyState,
     profile: &SandboxProfile,

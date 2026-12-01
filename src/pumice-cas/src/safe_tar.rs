@@ -14,6 +14,8 @@ use std::path::{Component, Path, PathBuf};
 use flate2::read::GzDecoder;
 use tar::{Archive, EntryType};
 
+use crate::types::Compression;
+
 /// Default maximum total decompressed bytes accepted from an untrusted archive (512 MiB).
 pub const DEFAULT_MAX_COPY_BYTES: u64 = 512 * 1024 * 1024;
 /// Default maximum entry count accepted from an untrusted archive.
@@ -94,13 +96,12 @@ pub fn validate_guest_path(guest_path: &str) -> io::Result<()> {
 /// Validate an untrusted `.tar` or `.tar.gz` byte slice in memory without writing to disk.
 pub fn validate_tar_bytes(
     data: &[u8],
-    gzipped: bool,
+    compression: Compression,
     limits: ExtractLimits,
 ) -> io::Result<ArchiveStats> {
-    if gzipped {
-        validate_tar_reader(GzDecoder::new(data), limits)
-    } else {
-        validate_tar_reader(data, limits)
+    match compression {
+        Compression::Gzip => validate_tar_reader(GzDecoder::new(data), limits),
+        Compression::None => validate_tar_reader(data, limits),
     }
 }
 
@@ -108,10 +109,10 @@ pub fn validate_tar_bytes(
 pub fn extract_tar_safe(
     dest_root: &Path,
     data: &[u8],
-    gzipped: bool,
+    compression: Compression,
     limits: ExtractLimits,
 ) -> io::Result<ArchiveStats> {
-    extract_tar_bytes_opts(dest_root, data, gzipped, limits, true)
+    extract_tar_bytes_opts(dest_root, data, compression, limits, true)
 }
 
 /// Safely extract a `.tar` or `.tar.gz` file into `dest_root`, rejecting symlinks altogether
@@ -139,21 +140,20 @@ pub fn extract_tar_file_no_symlinks(
 fn extract_tar_bytes_opts(
     dest_root: &Path,
     data: &[u8],
-    gzipped: bool,
+    compression: Compression,
     limits: ExtractLimits,
     allow_symlinks: bool,
 ) -> io::Result<ArchiveStats> {
     fs::create_dir_all(dest_root)?;
     let canonical_root = fs::canonicalize(dest_root)?;
-    if gzipped {
-        extract_tar_reader(
+    match compression {
+        Compression::Gzip => extract_tar_reader(
             &canonical_root,
             GzDecoder::new(data),
             limits,
             allow_symlinks,
-        )
-    } else {
-        extract_tar_reader(&canonical_root, data, limits, allow_symlinks)
+        ),
+        Compression::None => extract_tar_reader(&canonical_root, data, limits, allow_symlinks),
     }
 }
 
@@ -690,11 +690,13 @@ mod tests {
     #[test]
     fn rejects_path_traversal_and_absolute_paths() {
         let trav = make_raw_tar_with_path(b"../escape.txt", EntryType::Regular, None);
-        let err = validate_tar_bytes(&trav, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            validate_tar_bytes(&trav, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("path traversal"), "err={err}");
 
         let abs = make_raw_tar_with_path(b"/etc/passwd", EntryType::Regular, None);
-        let err = validate_tar_bytes(&abs, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            validate_tar_bytes(&abs, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("absolute path"), "err={err}");
     }
 
@@ -723,13 +725,15 @@ mod tests {
 
         let raw_tar = builder.into_inner().unwrap();
 
-        let mem_err = validate_tar_bytes(&raw_tar, false, ExtractLimits::default()).unwrap_err();
+        let mem_err =
+            validate_tar_bytes(&raw_tar, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(mem_err.to_string().contains("symlink"), "err={mem_err}");
 
         let outer = tempfile::tempdir().unwrap();
         let dest = outer.path().join("dest");
         let disk_err =
-            extract_tar_safe(&dest, &raw_tar, false, ExtractLimits::default()).unwrap_err();
+            extract_tar_safe(&dest, &raw_tar, Compression::None, ExtractLimits::default())
+                .unwrap_err();
         assert!(disk_err.to_string().contains("symlink"), "err={disk_err}");
         assert!(!outer.path().join("escaped.txt").exists());
     }
@@ -752,7 +756,8 @@ mod tests {
             .unwrap();
 
         let raw = builder.into_inner().unwrap();
-        let mem_err = validate_tar_bytes(&raw, false, ExtractLimits::default()).unwrap_err();
+        let mem_err =
+            validate_tar_bytes(&raw, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(
             mem_err.to_string().contains("escapes root"),
             "err={mem_err}"
@@ -760,7 +765,8 @@ mod tests {
 
         let outer = tempfile::tempdir().unwrap();
         let dest = outer.path().join("dest");
-        let disk_err = extract_tar_safe(&dest, &raw, false, ExtractLimits::default()).unwrap_err();
+        let disk_err =
+            extract_tar_safe(&dest, &raw, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(
             disk_err.to_string().contains("escapes root"),
             "err={disk_err}"
@@ -781,20 +787,24 @@ mod tests {
         h.set_entry_type(EntryType::Regular);
         b.append_data(&mut h, "pwn", &b"boom"[..]).unwrap();
         let raw = b.into_inner().unwrap();
-        let err = extract_tar_safe(&dest, &raw, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            extract_tar_safe(&dest, &raw, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("symlink"), "err={err}");
         assert!(!outer.path().join("escaped.txt").exists());
 
         let hard = make_raw_tar_with_path(b"link", EntryType::Link, Some("target"));
-        let err = validate_tar_bytes(&hard, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            validate_tar_bytes(&hard, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("hard links"), "err={err}");
 
         let fifo = make_raw_tar_with_path(b"pipe", EntryType::Fifo, None);
-        let err = validate_tar_bytes(&fifo, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            validate_tar_bytes(&fifo, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("unsupported type"), "err={err}");
 
         let cdev = make_raw_tar_with_path(b"null", EntryType::Char, None);
-        let err = validate_tar_bytes(&cdev, false, ExtractLimits::default()).unwrap_err();
+        let err =
+            validate_tar_bytes(&cdev, Compression::None, ExtractLimits::default()).unwrap_err();
         assert!(err.to_string().contains("unsupported type"), "err={err}");
 
         let mut b2 = Builder::new(Vec::new());
@@ -809,7 +819,7 @@ mod tests {
         let raw2 = b2.into_inner().unwrap();
         let count_err = validate_tar_bytes(
             &raw2,
-            false,
+            Compression::None,
             ExtractLimits {
                 max_bytes: 1024,
                 max_files: 2,
@@ -823,7 +833,7 @@ mod tests {
 
         let size_err = validate_tar_bytes(
             &raw2,
-            false,
+            Compression::None,
             ExtractLimits {
                 max_bytes: 20,
                 max_files: 10,
@@ -848,5 +858,35 @@ mod tests {
         let sym_err = extract_tar_file_no_symlinks(&sym_tar, &sym_dest, ExtractLimits::default())
             .unwrap_err();
         assert!(sym_err.to_string().contains("symlinks are not allowed"));
+    }
+
+    #[test]
+    fn validates_and_extracts_gzip_tar_archive() {
+        let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let mut builder = Builder::new(encoder);
+        let mut hdr = Header::new_gnu();
+        hdr.set_size(5);
+        hdr.set_mode(0o644);
+        hdr.set_entry_type(EntryType::Regular);
+        builder
+            .append_data(&mut hdr, "hello.txt", &b"hello"[..])
+            .unwrap();
+        let gzipped = builder.into_inner().unwrap().finish().unwrap();
+
+        let stats = validate_tar_bytes(&gzipped, Compression::Gzip, ExtractLimits::default())
+            .expect("valid gzipped tar");
+        assert_eq!(stats.total_bytes, 5);
+        assert_eq!(stats.total_files, 1);
+
+        let dest = tempfile::tempdir().unwrap();
+        let extracted = extract_tar_safe(
+            dest.path(),
+            &gzipped,
+            Compression::Gzip,
+            ExtractLimits::default(),
+        )
+        .expect("extract gzipped tar");
+        assert_eq!(extracted, stats);
+        assert_eq!(fs::read(dest.path().join("hello.txt")).unwrap(), b"hello");
     }
 }

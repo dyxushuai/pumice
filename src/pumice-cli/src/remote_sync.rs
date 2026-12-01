@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use bytes::Bytes;
-use pumice_cas::merge_guard::classify_high_risk_path;
+use pumice_cas::classify_high_risk_path;
 use pumice_cas::{
     BranchName, CasError, CommitOptions, Compression, DeltaBundle, DiffEntry, Digest, DriftPolicy,
     DriftReason, FlatEntry, HostDriftConflict, IngestOptions, MergeBackOptions,
@@ -45,7 +45,10 @@ struct CasMissingBlobsResponse {
 }
 
 #[derive(Debug, Deserialize)]
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "fields are deserialized to validate the remote PUT blob JSON response schema"
+)]
 struct CasPutBlobResponse {
     digest: String,
     size: u64,
@@ -111,9 +114,6 @@ struct CasWorkspaceDiffEntry {
     new_size: u64,
     #[serde(default)]
     old_digest: Option<String>,
-    #[serde(default)]
-    #[allow(dead_code)]
-    new_digest: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -712,7 +712,10 @@ fn snapshot_local_workspace(
     Ok((tmp, store, local_tree, local_entries))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic remote-delta application receives local snapshot, bundle, and safety policy flags"
+)]
 fn apply_remote_delta_safely(
     _tmp: TempDir,
     store: &WorkspaceStore,
@@ -1198,7 +1201,6 @@ mod tests {
                 old_size: 4,
                 new_size: 4,
                 old_digest: Some(Digest::from_bytes(base_bytes).to_hex()),
-                new_digest: Some(Digest::from_bytes(target_bytes).to_hex()),
             },
             CasWorkspaceDiffEntry {
                 path: deleted_path.as_str().to_owned(),
@@ -1208,7 +1210,6 @@ mod tests {
                 old_size: 4,
                 new_size: 0,
                 old_digest: Some(Digest::from_bytes(base_bytes).to_hex()),
-                new_digest: None,
             },
         ];
 
@@ -1261,7 +1262,6 @@ mod tests {
             old_size: 4,
             new_size: 4,
             old_digest: None,
-            new_digest: None,
         }];
 
         let mut same_len_local = BTreeMap::new();

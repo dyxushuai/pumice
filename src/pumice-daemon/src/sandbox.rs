@@ -589,7 +589,10 @@ impl SandboxManager {
         Ok(proto)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "inserts initial starting sandbox metadata atomically under the manager map lock"
+    )]
     pub(crate) fn insert_starting_entry(
         &self,
         sandbox_id: &str,

@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 
-use pumice_cas::merge_guard::classify_high_risk_diff;
+use pumice_cas::classify_high_risk_diff;
 use pumice_cas::{
     AllowDirtyWorktree, BranchName, CasError, DiffEntry, DriftPolicy, GitDirPolicy, GitMergeMode,
     MergeBackOptions, RelPath, inspect_git_repo,

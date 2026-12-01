@@ -630,7 +630,10 @@ where
     Ok((entries, counters))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive directory walker threads immutable policies and mutable accumulators without heap wrapper"
+)]
 fn walk_rec<F>(
     canonical_root: &Path,
     rel_dir: Option<&RelPath>,

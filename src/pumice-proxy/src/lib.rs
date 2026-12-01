@@ -18,16 +18,16 @@
 //!   cross-host exfiltration attempts with `403 Forbidden`, and scrubs echoed real secrets from
 //!   upstream HTTP responses before bytes return to the guest.
 
-pub mod audit;
-pub mod config;
-pub mod error;
-pub mod policy;
-pub mod resolver;
-pub mod sandbox;
-pub mod secret;
-pub mod server;
-pub mod ssrf;
-pub mod tls;
+mod audit;
+mod config;
+mod error;
+mod policy;
+mod resolver;
+mod sandbox;
+mod secret;
+mod server;
+mod ssrf;
+mod tls;
 
 pub use audit::{
     AuditDecision, AuditEvent, AuditSink, MemoryAuditSink, MetricsSnapshot, TracingAuditSink,
@@ -47,8 +47,9 @@ pub use policy::{
 pub use resolver::{DnsResolver, StaticResolver, SystemResolver, resolve_and_validate};
 pub use sandbox::{SandboxId, SandboxProfile, SandboxRegistry};
 pub use secret::{
-    InjectionReport, InjectionTargets, PlaceholderMismatchAction, PlaceholderToken, ScrubReport,
-    SecretBinding, SecretValue, SecretVault, SecretVaultBuilder,
+    GENERATED_PLACEHOLDER_PREFIX, InjectionReport, InjectionTargets, MIN_PLACEHOLDER_LEN,
+    PlaceholderMismatchAction, PlaceholderToken, ScrubReport, SecretBinding, SecretValue,
+    SecretVault, SecretVaultBuilder,
 };
 pub use server::{ProxyServer, ProxyServerBuilder, TcpProxyHandle, UnixProxyHandle};
 pub use ssrf::{ForbiddenIpReason, classify_forbidden_ip};

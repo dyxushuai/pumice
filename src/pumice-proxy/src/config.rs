@@ -22,22 +22,22 @@ use crate::tls::{
 };
 
 /// Default maximum buffered HTTP request body size (16 MiB).
-pub const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_REQUEST_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default maximum buffered HTTP response body size (16 MiB).
-pub const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
+const DEFAULT_MAX_RESPONSE_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Default TCP connect timeout to upstream hosts.
-pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Default end-to-end HTTP request/response timeout to upstream hosts.
-pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Default idle timeout for HTTPS `CONNECT` tunnels.
-pub const DEFAULT_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_TUNNEL_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Default maximum number of concurrent client connections per proxy listener.
-pub const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
+const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 
 /// Resource bounds and timeouts protecting the host proxy against slowloris or memory exhaustion
 /// from a compromised guest.

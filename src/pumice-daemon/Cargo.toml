@@ -2,6 +2,7 @@
 name = "pumice-daemon"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Local microVM sandbox daemon (`pumiced`) for the Pumice engine."
 license.workspace = true
 homepage.workspace = true

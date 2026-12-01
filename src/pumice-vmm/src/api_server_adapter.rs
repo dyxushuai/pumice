@@ -160,7 +160,10 @@ impl MutEventSubscriber for ApiServerAdapter {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upstream Firecracker VMM API server entry point"
+)]
 pub(crate) fn run_with_api(
     seccomp_filters: &mut BpfThreadMap,
     config_json: Option<String>,

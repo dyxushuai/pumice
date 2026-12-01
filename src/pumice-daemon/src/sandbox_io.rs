@@ -15,7 +15,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 use tracing::warn;
 
-use crate::archive::{ExtractLimits, validate_guest_path, validate_tar_bytes};
+use crate::archive::{Compression, ExtractLimits, validate_guest_path, validate_tar_bytes};
 use crate::console_client::{COPY_CHUNK_SIZE, ConsoleClient, ConsoleClientError, ExecWireEvent};
 use crate::pty_session::{
     AttachOutcome, DEFAULT_PTY_SCROLLBACK_BYTES, PtyOutput, PtySession, PtyStreamKind,
@@ -1024,7 +1024,10 @@ async fn cleanup_on_viewer_exit(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "PTY viewer task bridges gRPC stream, session handle, and abort channels"
+)]
 fn spawn_pty_viewer_task(
     mgr: Arc<SandboxManager>,
     sandbox_id: String,
@@ -1528,8 +1531,12 @@ impl SandboxManager {
             resolved_proto_fmt,
             ProtoCopyFormat::Tar | ProtoCopyFormat::TarGz
         ) {
-            let compressed = resolved_proto_fmt == ProtoCopyFormat::TarGz;
-            let stats = validate_tar_bytes(&payload, compressed, limits).map_err(|e| {
+            let compression = if resolved_proto_fmt == ProtoCopyFormat::TarGz {
+                Compression::Gzip
+            } else {
+                Compression::None
+            };
+            let stats = validate_tar_bytes(&payload, compression, limits).map_err(|e| {
                 let msg = e.to_string();
                 if msg.contains("limit") {
                     SandboxError::ResourceExhausted(msg)

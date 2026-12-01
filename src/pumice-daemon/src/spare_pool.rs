@@ -49,8 +49,8 @@ pub struct SpareVmmPool {
 }
 
 impl SpareVmmPool {
-    /// Create a new spare VMM pool (does not spawn processes until [`Self::warm_up`] or
-    /// [`Self::acquire`] is called).
+    /// Create a new spare VMM pool (does not spawn processes until [`Self::trigger_replenish`],
+    /// [`Self::replenish_to_target`], or [`Self::acquire`] is called).
     #[must_use]
     pub fn new(vmm_bin: Option<PathBuf>, sandboxes_dir: PathBuf, target_size: usize) -> Self {
         Self {

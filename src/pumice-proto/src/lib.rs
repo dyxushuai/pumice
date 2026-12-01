@@ -10,9 +10,11 @@ pub mod wire;
 #[cfg(feature = "grpc")]
 #[allow(
     clippy::all,
+    clippy::allow_attributes_without_reason,
     missing_debug_implementations,
     unreachable_pub,
-    unused_qualifications
+    unused_qualifications,
+    reason = "prost/tonic generated protobuf code"
 )]
 pub mod v1 {
     tonic::include_proto!("pumice.v1");
