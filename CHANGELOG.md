@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Add declarative project configuration (`pumice.toml`), `pumice init` preset templates (`minimal`, `rust`, `python`, `node`), `pumice config show|validate`, and automatic defaults in `pumice sandbox create|fork` and `pumice mcp`.
 - Centralize shared Rust crate metadata (`[workspace.package]`) and shared dependency versions (`[workspace.dependencies]`) in root `Cargo.toml`.
 - Add `tools/pumice-release` `bash -n` and `shellcheck` checks to CI (`Pumice CI`).
 - Add root `SECURITY.md` and `CHANGELOG.md`.

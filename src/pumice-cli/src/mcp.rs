@@ -29,6 +29,7 @@ use crate::profile::{
     ca_cert_value_parser, ignore_empty_env_path, ignore_empty_env_str, require_remote_connection,
     resolve_remote_connection,
 };
+use crate::project_config::load_project_config;
 use crate::remote_http::{
     DEFAULT_MAX_RESPONSE_BYTES, RemoteHttpClient, extract_gateway_error_detail,
     normalize_bearer_token, validate_remote_url,
@@ -176,7 +177,9 @@ pub async fn execute(ctx: &CommandContext, args: McpArgs) -> Result<ExitCode> {
     let remote_url = ignore_empty_env_str(args.remote_url, "PUMICE_REMOTE_URL");
     let token = ignore_empty_env_str(args.token, "PUMICE_AGENT_TOKEN");
     let ca_cert = ignore_empty_env_path(args.ca_cert, "PUMICE_CA_CERT");
-    let remote_profile = ignore_empty_env_str(args.remote_profile, "PUMICE_PROFILE");
+    let explicit_profile = ignore_empty_env_str(args.remote_profile, "PUMICE_PROFILE");
+    let remote_profile =
+        resolve_default_remote_profile_from_project(remote_url.as_deref(), explicit_profile)?;
 
     if let Some(McpAction::Config(cfg)) = args.action {
         return execute_config(ctx, cfg, remote_url, token, ca_cert, remote_profile);
@@ -791,6 +794,16 @@ fn toml_basic_string(input: &str) -> String {
     out
 }
 
+fn resolve_default_remote_profile_from_project(
+    remote_url: Option<&str>,
+    remote_profile: Option<String>,
+) -> Result<Option<String>> {
+    if remote_url.is_some() || remote_profile.is_some() {
+        return Ok(remote_profile);
+    }
+    Ok(load_project_config(None, false)?.and_then(|loaded| loaded.config.remote.profile))
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
@@ -922,5 +935,19 @@ mod tests {
         assert!(toml.contains(r#""C:\\certs\\\"ca\".pem""#));
         assert!(toml.contains("[mcp_servers.pumice.env]\n"));
         assert!(toml.contains("PUMICE_AGENT_TOKEN = \"${PUMICE_AGENT_TOKEN}\"\n"));
+    }
+
+    #[test]
+    fn remote_url_or_explicit_profile_skips_project_config_fallback() {
+        assert_eq!(
+            resolve_default_remote_profile_from_project(Some("https://h:8443"), None).unwrap(),
+            None
+        );
+        assert_eq!(
+            resolve_default_remote_profile_from_project(None, Some("explicit".to_string()))
+                .unwrap()
+                .as_deref(),
+            Some("explicit")
+        );
     }
 }
