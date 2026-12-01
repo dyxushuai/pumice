@@ -9,6 +9,7 @@ pub mod mcp_tools;
 pub mod oci;
 pub mod output;
 pub mod profile;
+pub mod project_config;
 pub mod remote_http;
 pub mod remote_sync;
 

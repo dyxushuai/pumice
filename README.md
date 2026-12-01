@@ -90,6 +90,7 @@ Full six-gate acceptance results, `ext4` vs `erofs` tradeoffs, soak metrics, and
 
 - [Remote macOS quickstart](docs/quickstart-remote-macos.md): Connect Claude Code, Cursor, or Codex on macOS to a Linux `/dev/kvm` host.
 - [Local Linux KVM quickstart](docs/quickstart-linux.md): Install assets, import OCI images, fork, roll back, and run local `pumice mcp`.
+- [Project configuration](docs/project-config.md): Repeatable `pumice.toml` defaults, `pumice init` presets, and override precedence.
 - [MCP guide](docs/mcp-guide.md): Compare the 7-tool Agent MCP surface with the 36-tool local UDS mode and `-32003` scope checks.
 - [Security model](docs/security-model.md): Threat model, zero-secret proxy scrubbing, `openat2`/`.git` guards, CoW cache anti-poisoning, and RBAC.
 - [Architecture](docs/architecture.md): Layer A/B dataflow, `SpareVmmPool`, `VirtioConsole` epoch fencing, dirty-page rollback, and repo map.

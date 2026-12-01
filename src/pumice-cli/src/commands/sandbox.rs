@@ -1,6 +1,6 @@
 //! Sandbox lifecycle, streaming command execution, file copy, fork, and rollback commands.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, IsTerminal, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
@@ -38,6 +38,7 @@ use crate::output::{
     print_pty_sessions_table, print_sandbox_attachments, print_sandbox_detail, print_sandbox_table,
     upstream_tls_mode_name,
 };
+use crate::project_config::{LoadedProjectConfig, UpstreamTlsModeConfig, load_project_config};
 
 #[derive(Debug, Args)]
 pub struct SandboxArgs {
@@ -240,6 +241,17 @@ impl SandboxExtensionArgs {
     }
 }
 
+#[derive(Debug, Args, Default)]
+pub struct ProjectConfigFlagArgs {
+    /// Path to a `pumice.toml` project config (defaults to upward discovery from CWD).
+    #[arg(long = "config", env = "PUMICE_PROJECT_CONFIG")]
+    pub config: Option<PathBuf>,
+
+    /// Disable automatic upward discovery of `pumice.toml`.
+    #[arg(long)]
+    pub no_project_config: bool,
+}
+
 #[derive(Debug, Args)]
 pub struct CreateArgs {
     /// Optional human-readable sandbox name.
@@ -284,6 +296,9 @@ pub struct CreateArgs {
 
     #[command(flatten)]
     pub extensions: SandboxExtensionArgs,
+
+    #[command(flatten)]
+    pub project_config: ProjectConfigFlagArgs,
 }
 
 #[derive(Debug, Args)]
@@ -431,8 +446,8 @@ pub struct RmArgs {
 
 #[derive(Debug, Args)]
 pub struct ForkArgs {
-    /// Warm baseline checkpoint ID.
-    pub checkpoint_id: String,
+    /// Warm baseline checkpoint ID (falls back to `[runtime].checkpoint` in `pumice.toml`).
+    pub checkpoint_id: Option<String>,
 
     /// Optional sandbox name.
     #[arg(long)]
@@ -448,6 +463,9 @@ pub struct ForkArgs {
 
     #[command(flatten)]
     pub extensions: SandboxExtensionArgs,
+
+    #[command(flatten)]
+    pub project_config: ProjectConfigFlagArgs,
 }
 
 #[derive(Debug, Args)]
@@ -678,7 +696,130 @@ pub async fn execute(ctx: &CommandContext, args: SandboxArgs) -> Result<ExitCode
     }
 }
 
-pub async fn run_create(ctx: &CommandContext, args: CreateArgs) -> Result<ExitCode> {
+fn extend_hosts_dedup(dst: &mut Vec<String>, extra: &[String]) {
+    for host in extra {
+        if !dst.contains(host) {
+            dst.push(host.clone());
+        }
+    }
+}
+
+fn merge_kv_pairs(defaults: &BTreeMap<String, String>, cli: &mut Vec<(String, String)>) {
+    if defaults.is_empty() {
+        return;
+    }
+    let cli_keys: HashSet<String> = cli.iter().map(|(k, _)| k.clone()).collect();
+    let mut merged: Vec<(String, String)> = defaults
+        .iter()
+        .filter(|(k, _)| !cli_keys.contains(*k))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    merged.append(cli);
+    *cli = merged;
+}
+
+fn apply_project_config_to_extensions(
+    ext: &mut SandboxExtensionArgs,
+    loaded: &LoadedProjectConfig,
+) {
+    let net = &loaded.config.network;
+    ext.network |= net.enabled;
+    ext.deny_connect |= net.deny_connect;
+    ext.enable_mitm |= net.enable_mitm;
+    extend_hosts_dedup(&mut ext.allow_hosts, &net.allow_hosts);
+    if ext.upstream_tls_mode.is_none() {
+        ext.upstream_tls_mode = net.upstream_tls_mode.map(|mode| match mode {
+            UpstreamTlsModeConfig::None => UpstreamTlsModeArg::None,
+            UpstreamTlsModeConfig::All => UpstreamTlsModeArg::All,
+            UpstreamTlsModeConfig::Matched => UpstreamTlsModeArg::Matched,
+        });
+    }
+    if ext.upstream_tls_mode == Some(UpstreamTlsModeArg::Matched) {
+        extend_hosts_dedup(&mut ext.upstream_tls_hosts, &net.upstream_tls_hosts);
+    }
+    if ext.enable_mitm {
+        extend_hosts_dedup(&mut ext.mitm_hosts, &net.mitm_hosts);
+        if ext.mitm_ca_guest_path.is_none() {
+            ext.mitm_ca_guest_path = net.mitm_ca_guest_path.clone();
+        }
+    }
+
+    let cli_secret_names: HashSet<String> = ext.secrets.iter().map(|s| s.name.clone()).collect();
+    for secret in loaded.resolve_secret_configs() {
+        if !cli_secret_names.contains(&secret.name) {
+            ext.secrets.push(secret);
+        }
+    }
+
+    if ext.mount.is_none() && ext.workspace_dir.is_none() && ext.workspace_branch.is_none() {
+        if let Some(dir) = loaded.resolve_workspace_dir() {
+            ext.workspace_dir = Some(dir);
+        } else if let Some(ref branch) = loaded.config.workspace.branch {
+            ext.workspace_branch = Some(branch.clone());
+        }
+        if ext.workspace_dir.is_some() || ext.workspace_branch.is_some() {
+            if ext.workspace_mount.is_none() {
+                ext.workspace_mount = loaded.config.workspace.mount_path.clone();
+            }
+            if !ext.workspace_git {
+                ext.workspace_git = loaded.config.workspace.git.unwrap_or(false);
+            }
+        }
+    }
+
+    if ext.disk.is_none() {
+        ext.disk = loaded.resolve_disk_config();
+    }
+}
+
+fn merge_create_args_with_project(args: &mut CreateArgs, loaded: &LoadedProjectConfig) {
+    let rt = &loaded.config.runtime;
+    if args.vcpus.is_none() {
+        args.vcpus = rt.vcpus;
+    }
+    if args.mem_mib.is_none() {
+        args.mem_mib = rt.mem_mib;
+    }
+    if args.boot_timeout_ms.is_none() {
+        args.boot_timeout_ms = rt.boot_timeout_ms;
+    }
+    if args.image.is_none() && args.assets_dir.is_none() {
+        args.image = rt.image.clone();
+    }
+    merge_kv_pairs(&rt.env, &mut args.env);
+    merge_kv_pairs(&rt.labels, &mut args.labels);
+    apply_project_config_to_extensions(&mut args.extensions, loaded);
+}
+
+fn merge_fork_args_with_project(
+    args: &mut ForkArgs,
+    loaded: Option<&LoadedProjectConfig>,
+) -> Result<String> {
+    if let Some(loaded) = loaded {
+        merge_kv_pairs(&loaded.config.runtime.labels, &mut args.labels);
+        apply_project_config_to_extensions(&mut args.extensions, loaded);
+    }
+    if let Some(cp) = args
+        .checkpoint_id
+        .take()
+        .filter(|s| !s.is_empty())
+        .or_else(|| loaded.and_then(|cfg| cfg.config.runtime.checkpoint.clone()))
+    {
+        return Ok(cp);
+    }
+    bail!(
+        "missing <CHECKPOINT_ID>: pass a checkpoint ID argument or set `[runtime].checkpoint` in pumice.toml"
+    )
+}
+
+pub async fn run_create(ctx: &CommandContext, mut args: CreateArgs) -> Result<ExitCode> {
+    if let Some(loaded) = load_project_config(
+        args.project_config.config.as_deref(),
+        args.project_config.no_project_config,
+    )? {
+        merge_create_args_with_project(&mut args, &loaded);
+    }
+
     let _cold = args.cold;
     let assets_dir = if let Some(ref image) = args.image {
         crate::image_build::resolve_image_to_assets_dir(image, args.images_dir.as_deref(), None)?
@@ -1523,7 +1664,13 @@ pub async fn run_rm(ctx: &CommandContext, args: RmArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> {
+pub async fn run_fork(ctx: &CommandContext, mut args: ForkArgs) -> Result<ExitCode> {
+    let loaded = load_project_config(
+        args.project_config.config.as_deref(),
+        args.project_config.no_project_config,
+    )?;
+    let checkpoint_id = merge_fork_args_with_project(&mut args, loaded.as_ref())?;
+
     let network = args.extensions.to_network_config()?;
     let workspace = args.extensions.to_workspace_config()?;
     let disk = args.extensions.disk;
@@ -1531,7 +1678,7 @@ pub async fn run_fork(ctx: &CommandContext, args: ForkArgs) -> Result<ExitCode> 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
         .fork_sandbox(ForkSandboxRequest {
-            checkpoint_id: args.checkpoint_id,
+            checkpoint_id,
             name: args.name.unwrap_or_default(),
             labels: args.labels.into_iter().collect(),
             prewarm_hot_pages: args.prewarm_hot_pages,
@@ -2373,5 +2520,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn merges_project_config_with_cli_precedence_for_create_and_fork() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg_path = tmp.path().join("pumice.toml");
+        std::fs::write(
+            &cfg_path,
+            r#"
+version = 1
+
+[runtime]
+image = "rust:1.85"
+checkpoint = "cp-from-toml"
+vcpus = 4
+mem_mib = 4096
+env = { A = "from-toml", B = "from-toml" }
+labels = { team = "platform", mode = "default" }
+
+[workspace]
+dir = "."
+mount_path = "/workspace"
+git = true
+
+[disk]
+id = "toml-disk"
+mount_path = "/cache"
+read_only = true
+
+[network]
+enabled = true
+allow_hosts = ["crates.io:443", "api.openai.com:443"]
+
+[[secrets]]
+name = "OPENAI_API_KEY"
+host_env_var = "HOST_OPENAI_KEY"
+allowed_hosts = ["api.openai.com"]
+"#,
+        )
+        .unwrap();
+        let loaded = crate::project_config::load_project_config_from_path(&cfg_path).unwrap();
+
+        let mut create = CreateArgs {
+            name: None,
+            vcpus: Some(8),
+            mem_mib: None,
+            cold: false,
+            image: None,
+            images_dir: None,
+            assets_dir: None,
+            env: vec![("B".to_string(), "from-cli".to_string())],
+            labels: vec![("mode".to_string(), "cli".to_string())],
+            boot_timeout_ms: None,
+            extensions: SandboxExtensionArgs {
+                allow_hosts: vec!["api.openai.com:443".to_string(), "docs.rs:443".to_string()],
+                ..Default::default()
+            },
+            project_config: ProjectConfigFlagArgs::default(),
+        };
+        merge_create_args_with_project(&mut create, &loaded);
+        assert_eq!(create.vcpus, Some(8));
+        assert_eq!(create.mem_mib, Some(4096));
+        assert_eq!(create.image.as_deref(), Some("rust:1.85"));
+        let env_map: HashMap<_, _> = create.env.into_iter().collect();
+        assert_eq!(env_map.get("A").map(String::as_str), Some("from-toml"));
+        assert_eq!(env_map.get("B").map(String::as_str), Some("from-cli"));
+        assert_eq!(
+            create.extensions.allow_hosts,
+            vec!["api.openai.com:443", "docs.rs:443", "crates.io:443"]
+        );
+        assert_eq!(create.extensions.workspace_dir, Some(tmp.path().join(".")));
+        assert_eq!(
+            create.extensions.workspace_mount.as_deref(),
+            Some("/workspace")
+        );
+        assert!(create.extensions.workspace_git);
+        assert_eq!(
+            create.extensions.disk.as_ref().map(|d| d.disk_id.as_str()),
+            Some("toml-disk")
+        );
+        assert_eq!(create.extensions.secrets.len(), 1);
+
+        let mut fork_default = ForkArgs {
+            checkpoint_id: None,
+            name: None,
+            labels: vec![],
+            prewarm_hot_pages: false,
+            extensions: SandboxExtensionArgs::default(),
+            project_config: ProjectConfigFlagArgs::default(),
+        };
+        let cp = merge_fork_args_with_project(&mut fork_default, Some(&loaded)).unwrap();
+        assert_eq!(cp, "cp-from-toml");
+
+        let mut fork_override = ForkArgs {
+            checkpoint_id: Some("cp-cli".to_string()),
+            name: None,
+            labels: vec![],
+            prewarm_hot_pages: false,
+            extensions: SandboxExtensionArgs::default(),
+            project_config: ProjectConfigFlagArgs {
+                config: None,
+                no_project_config: true,
+            },
+        };
+        assert_eq!(
+            merge_fork_args_with_project(&mut fork_override, None).unwrap(),
+            "cp-cli"
+        );
+        assert!(
+            load_project_config(
+                fork_override.project_config.config.as_deref(),
+                fork_override.project_config.no_project_config,
+            )
+            .unwrap()
+            .is_none()
+        );
     }
 }

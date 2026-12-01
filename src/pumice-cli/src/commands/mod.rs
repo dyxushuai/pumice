@@ -1,6 +1,7 @@
 //! CLI command tree and dispatcher for `pumice`.
 
 pub mod checkpoint;
+pub mod config;
 pub mod daemon;
 pub mod disk;
 pub mod doctor;
@@ -60,6 +61,10 @@ pub enum Command {
     Token(token::TokenArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server.
     Mcp(McpArgs),
+    /// Generate a starter `pumice.toml` project config.
+    Init(config::InitArgs),
+    /// Inspect or validate a `pumice.toml` project config.
+    Config(config::ConfigArgs),
 
     /// Alias for `sandbox create`.
     #[command(hide = true)]
@@ -134,6 +139,8 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Remote(args) => remote::execute(&ctx, args).await,
         Command::Token(args) => token::execute(&ctx, args).await,
         Command::Mcp(args) => mcp::execute(&ctx, args).await,
+        Command::Init(args) => config::execute_init(&ctx, args),
+        Command::Config(args) => config::execute_config(&ctx, args),
         Command::Create(args) => sandbox::run_create(&ctx, args).await,
         Command::Ls(args) => sandbox::run_ls(&ctx, args).await,
         Command::Get(args) => sandbox::run_get(&ctx, args).await,
