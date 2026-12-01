@@ -2,8 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, OpenOptions};
-use std::os::unix::io::AsRawFd;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -27,6 +26,7 @@ const MIN_NOFILE_RECOMMENDED: u64 = 4096;
 const MIN_MAX_MAP_COUNT: u64 = 65_530;
 
 /// Linux `KVM_CREATE_VM` ioctl number (`_IO(0xAE, 0x01)`).
+#[cfg(target_os = "linux")]
 const KVM_CREATE_VM_IOCTL: libc::Ioctl = 0xAE01;
 
 #[derive(Debug, Args)]
@@ -140,7 +140,11 @@ pub async fn run_diagnostics(socket_path: &Path, args: &DoctorArgs) -> DoctorRep
     }
 }
 
+#[cfg(target_os = "linux")]
 fn check_kvm(kvm_path: &Path) -> CheckResult {
+    use std::fs::OpenOptions;
+    use std::os::unix::io::AsRawFd;
+
     let file = match OpenOptions::new().read(true).write(true).open(kvm_path) {
         Ok(f) => f,
         Err(err) => {
@@ -202,6 +206,21 @@ fn check_kvm(kvm_path: &Path) -> CheckResult {
         ),
         hint: None,
         fix: None,
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn check_kvm(_kvm_path: &Path) -> CheckResult {
+    CheckResult {
+        name: "kvm".to_string(),
+        status: CheckStatus::Warn,
+        message: "local microVMs require a Linux host with /dev/kvm; macOS runs as a remote control CLI"
+            .to_string(),
+        hint: Some(
+            "Configure a remote Linux KVM gateway with `pumice remote add <name> --url https://... --token ... --use`."
+                .to_string(),
+        ),
+        fix: Some("pumice remote add kvm-box --url https://kvm-host:8443 --use".to_string()),
     }
 }
 

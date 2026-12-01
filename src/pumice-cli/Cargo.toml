@@ -57,7 +57,6 @@ tower = { version = "0.5.3", features = ["util"] }
 webpki-roots = "1.0"
 
 [dev-dependencies]
-pumice-daemon = { version = "0.4.0", path = "../pumice-daemon" }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "aws_lc_rs", "zeroize"] }
 tonic = { version = "0.14.9", default-features = false, features = [
     "codegen",
@@ -66,6 +65,9 @@ tonic = { version = "0.14.9", default-features = false, features = [
     "channel",
     "transport",
 ] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+pumice-daemon = { version = "0.4.0", path = "../pumice-daemon" }
 
 [lints]
 workspace = true

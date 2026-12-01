@@ -1,0 +1,163 @@
+name: Pumice Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label without leading v (dry-run builds without creating a GitHub Release)"
+        required: false
+        default: "0.5.0-dryrun"
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux-x86_64:
+    name: Build Linux x86_64 Bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev musl-tools
+
+      - name: Setup Rust toolchain (with musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Package and verify Linux x86_64 release tarball
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="${{ inputs.version }}"
+            RAW_VER="${RAW_VER#v}"
+          fi
+          bash tools/pumice-release/package-release.sh \
+            --version "${RAW_VER}" \
+            --arch x86_64 \
+            --output-dir release-artifacts \
+            --skip-python \
+            --verify
+
+      - name: Upload Linux x86_64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: release-artifacts/pumice-*-linux-x86_64.tar.gz*
+
+  build-darwin:
+    name: Build macOS CLI (${{ matrix.arch }})
+    runs-on: macos-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: aarch64
+            target: aarch64-apple-darwin
+          - arch: x86_64
+            target: x86_64-apple-darwin
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf
+        run: brew install protobuf
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package macOS CLI tarball
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="${{ inputs.version }}"
+            RAW_VER="${RAW_VER#v}"
+          fi
+
+          cargo build --release --locked --target "${{ matrix.target }}" -p pumice-cli
+
+          BUNDLE_NAME="pumice-${RAW_VER}-darwin-${{ matrix.arch }}"
+          STAGE_DIR="$(mktemp -d)"
+          BUNDLE_DIR="${STAGE_DIR}/${BUNDLE_NAME}"
+          mkdir -p "${BUNDLE_DIR}/bin" release-artifacts
+
+          install -m 0755 "build/cargo_target/${{ matrix.target }}/release/pumice" "${BUNDLE_DIR}/bin/pumice"
+          install -m 0644 LICENSE "${BUNDLE_DIR}/LICENSE"
+          install -m 0644 README.md "${BUNDLE_DIR}/README.md"
+
+          (
+            cd "${BUNDLE_DIR}"
+            find . -type f ! -name 'SHA256SUMS' -print0 \
+              | LC_ALL=C sort -z \
+              | xargs -0 shasum -a 256 \
+              | sed 's| \./| |' > SHA256SUMS
+          )
+          chmod 0644 "${BUNDLE_DIR}/SHA256SUMS"
+
+          TAR_PATH="release-artifacts/${BUNDLE_NAME}.tar.gz"
+          COPYFILE_DISABLE=1 tar -C "${STAGE_DIR}" -czf "${TAR_PATH}" "${BUNDLE_NAME}"
+          (
+            cd release-artifacts
+            shasum -a 256 "${BUNDLE_NAME}.tar.gz" > "${BUNDLE_NAME}.tar.gz.sha256"
+            shasum -a 256 -c "${BUNDLE_NAME}.tar.gz.sha256"
+          )
+          rm -rf "${STAGE_DIR}"
+
+      - name: Upload macOS CLI artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-darwin-${{ matrix.arch }}
+          path: release-artifacts/pumice-*-darwin-${{ matrix.arch }}.tar.gz*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-linux-x86_64, build-darwin]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS and create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum pumice-*.tar.gz > SHA256SUMS
+          gh release create "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            pumice-*.tar.gz pumice-*.tar.gz.sha256 SHA256SUMS

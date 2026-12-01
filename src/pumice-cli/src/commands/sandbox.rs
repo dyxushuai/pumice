@@ -940,16 +940,44 @@ fn send_interactive_interruptible(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn create_cloexec_pipe() -> io::Result<[RawFd; 2]> {
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` points to a 2-element `RawFd` array.
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pipe_fds)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_cloexec_pipe() -> io::Result<[RawFd; 2]> {
+    let mut pipe_fds = [0 as RawFd; 2];
+    // SAFETY: `pipe_fds` points to a 2-element `RawFd` array.
+    if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    for fd in pipe_fds {
+        // SAFETY: `fd` is an open pipe descriptor returned by `libc::pipe`.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            let err = io::Error::last_os_error();
+            // SAFETY: close both open pipe descriptors on failure.
+            unsafe {
+                libc::close(pipe_fds[0]);
+                libc::close(pipe_fds[1]);
+            }
+            return Err(err);
+        }
+    }
+    Ok(pipe_fds)
+}
+
 impl StdinPumpGuard {
     fn spawn(stdin_fd: RawFd, tx: mpsc::Sender<RunInteractiveRequest>) -> io::Result<Self> {
-        let mut pipe_fds = [0 as RawFd; 2];
-        // SAFETY: `pipe_fds` points to a 2-element `RawFd` array.
-        if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `pipe2` succeeded and initialized both file descriptors exclusively.
+        let pipe_fds = create_cloexec_pipe()?;
+        // SAFETY: `create_cloexec_pipe` succeeded and initialized both file descriptors exclusively.
         let wake_rd = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
-        // SAFETY: `pipe2` succeeded and initialized both file descriptors exclusively.
+        // SAFETY: `create_cloexec_pipe` succeeded and initialized both file descriptors exclusively.
         let wake_wr = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
