@@ -1,15 +1,16 @@
 [workspace]
-members = ["src/*", "tools/pumice-bench"]
+# `crates/*` holds Pumice crates; `src/*` holds upstream Firecracker derivative crates.
+members = ["crates/*", "src/*"]
 default-members = [
-    "src/pumice-vmm",
-    "src/pumice-daemon",
-    "src/pumice-cli",
-    "src/pumice-agent",
-    "src/pumice-proxy",
-    "src/pumice-cas",
-    "src/pumice-disk",
-    "src/pumice-proto",
-    "tools/pumice-bench",
+    "crates/pumice-vmm",
+    "crates/pumice-daemon",
+    "crates/pumice-cli",
+    "crates/pumice-agent",
+    "crates/pumice-proxy",
+    "crates/pumice-cas",
+    "crates/pumice-disk",
+    "crates/pumice-proto",
+    "crates/pumice-bench",
 ]
 resolver = "2"
 
@@ -22,11 +23,11 @@ homepage = "https://pumice.sh"
 repository = "https://github.com/pumice-sh/pumice"
 
 [workspace.dependencies]
-pumice-cas = { version = "0.5.0", path = "src/pumice-cas" }
-pumice-daemon = { version = "0.5.0", path = "src/pumice-daemon" }
-pumice-disk = { version = "0.5.0", path = "src/pumice-disk" }
-pumice-proto = { version = "0.5.0", path = "src/pumice-proto", default-features = false }
-pumice-proxy = { version = "0.5.0", path = "src/pumice-proxy" }
+pumice-cas = { version = "0.5.0", path = "crates/pumice-cas" }
+pumice-daemon = { version = "0.5.0", path = "crates/pumice-daemon" }
+pumice-disk = { version = "0.5.0", path = "crates/pumice-disk" }
+pumice-proto = { version = "0.5.0", path = "crates/pumice-proto", default-features = false }
+pumice-proxy = { version = "0.5.0", path = "crates/pumice-proxy" }
 
 anyhow = "1.0.105"
 base64 = "0.22.1"

@@ -43,13 +43,12 @@ jobs:
         with:
           filters: |
             rust:
-              - 'src/pumice-*/**'
+              - 'crates/**'
               - 'src/vmm/**'
               - 'src/utils/**'
               - 'src/seccompiler/**'
               - 'src/acpi-tables/**'
               - 'resources/seccomp/**'
-              - 'tools/pumice-bench/**'
               - 'tools/pumice-assets/build-assets.sh'
               - 'tools/pumice-assets/kernel*.fragment'
               - '.cargo/config.toml'
@@ -70,7 +69,7 @@ jobs:
               - 'sdk/typescript/**'
               - '.github/workflows/pumice.yml'
             proto:
-              - 'src/pumice-proto/proto/**'
+              - 'crates/pumice-proto/proto/**'
 
   rust:
     name: Rust (fmt, clippy, doc, deny, nextest)

@@ -77,7 +77,7 @@ See the [local Linux quickstart](docs/quickstart-linux.md) for `erofs`, `--allow
 | Memory density | `0.22x` PSS (`10.0 MiB` vs `46.1 MiB` RSS) | 16 concurrent siblings sharing clean `C0` pages |
 | Secrets in guest RAM | `0` | Placeholders in guest; `pumice-proxy` swaps on host |
 
-Full six-gate acceptance results, `ext4` vs `erofs` tradeoffs, soak metrics, and `tools/pumice-bench` commands are in [benchmarks](docs/benchmarks.md).
+Full six-gate acceptance results, `ext4` vs `erofs` tradeoffs, soak metrics, and `crates/pumice-bench` commands are in [benchmarks](docs/benchmarks.md).
 
 ## How the isolation holds up
 

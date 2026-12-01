@@ -2,7 +2,7 @@ Pumice
 Copyright 2026 Pumice Contributors
 SPDX-License-Identifier: Apache-2.0
 
-Pumice embeds a modified fork of Amazon Firecracker (`src/pumice-vmm`, `src/vmm`,
+Pumice embeds a modified fork of Amazon Firecracker (`crates/pumice-vmm`, `src/vmm`,
 `src/utils`, `src/seccompiler`, `src/acpi-tables`, and `resources/seccomp`)
 adding KVM manual dirty-log coalesced in-place rollback (`PUT /vm/rollback`)
 and epoch-fenced dual-port VirtioConsole multiplexing.

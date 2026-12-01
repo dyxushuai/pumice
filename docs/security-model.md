@@ -12,7 +12,7 @@ Pumice assumes the guest microVM runs untrusted code and that a coding agent may
 
 ## Hardware isolation, seccomp, and cgroups
 
-Every sandbox boots a dedicated Linux kernel under `/dev/kvm` inside `pumice-vmm`, an embedded derivative of Firecracker running with Firecracker's default production seccomp filter (acceptance benchmarks and tests never use `--no-seccomp`). `pumiced` assigns per-sandbox cgroup v2 limits (`src/pumice-daemon/src/cgroup/`), and `pumice daemon install` configures `Delegate=yes` in `systemd --user` so unprivileged hosts keep cgroup enforcement.
+Every sandbox boots a dedicated Linux kernel under `/dev/kvm` inside `pumice-vmm`, an embedded derivative of Firecracker running with Firecracker's default production seccomp filter (acceptance benchmarks and tests never use `--no-seccomp`). `pumiced` assigns per-sandbox cgroup v2 limits (`crates/pumice-daemon/src/cgroup/`), and `pumice daemon install` configures `Delegate=yes` in `systemd --user` so unprivileged hosts keep cgroup enforcement.
 
 ## Zero guest secrets (`pumice-proxy`)
 
@@ -28,7 +28,7 @@ On secret-bound routes, `pumice-proxy` forces `Accept-Encoding: identity`. If an
 
 Workspaces never mount host directories over FUSE or `virtiofs`. `pumice-cas` stores file trees in a host content-addressed store and syncs incremental deltas over `VirtioConsole` Port 0.
 
-On Linux, host reads, atomic writes, and deletes in `src/pumice-cas/src/host_fs.rs` use `SYS_openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, paired with `O_NOFOLLOW` and special-file checks. On non-Linux clients (such as macOS running `pumice workspace pull`) or older kernels without `openat2`, `host_fs.rs` enforces `O_NOFOLLOW`, per-component symlink rejection, and canonical root confinement.
+On Linux, host reads, atomic writes, and deletes in `crates/pumice-cas/src/host_fs.rs` use `SYS_openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`, paired with `O_NOFOLLOW` and special-file checks. On non-Linux clients (such as macOS running `pumice workspace pull`) or older kernels without `openat2`, `host_fs.rs` enforces `O_NOFOLLOW`, per-component symlink rejection, and canonical root confinement.
 
 `merge_guard` unconditionally rejects any pull or merge-back touching `.git`, `.git/**`, or any `.git` path segment (`UnsafeMergePath`), even when `--allow-high-risk` is passed. Changes touching host auto-execution surfaces raise security warnings and stay blocked on `pumice workspace pull` and `merge-back` until inspected with `--dry-run` and confirmed with `--allow-high-risk`:
 
