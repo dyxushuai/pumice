@@ -18,20 +18,23 @@ fn test_no_comparison_requirements() {
     // HashMap mapping crate -> [(violating dependency, specified version)]
     let mut violating_dependencies = HashMap::new();
 
-    let src_firecracker_path = std::env::var("CARGO_MANIFEST_DIR").unwrap();
-    let src_path = format!("{}/..", src_firecracker_path);
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates_dir = manifest_dir.join("..");
+    let src_dir = manifest_dir.join("../../src");
 
-    for fc_crate in std::fs::read_dir(src_path).unwrap() {
-        let fc_crate = fc_crate.unwrap();
-        if fc_crate.metadata().unwrap().is_dir() {
-            let violating_in_crate =
-                violating_dependencies_of_cargo_toml(fc_crate.path().join("Cargo.toml"));
+    for parent in [crates_dir, src_dir] {
+        for entry in std::fs::read_dir(&parent).unwrap() {
+            let entry = entry.unwrap();
+            if entry.metadata().unwrap().is_dir() {
+                let violating_in_crate =
+                    violating_dependencies_of_cargo_toml(entry.path().join("Cargo.toml"));
 
-            if !violating_in_crate.is_empty() {
-                violating_dependencies.insert(
-                    fc_crate.file_name().into_string().unwrap(),
-                    violating_in_crate,
-                );
+                if !violating_in_crate.is_empty() {
+                    violating_dependencies.insert(
+                        entry.file_name().into_string().unwrap(),
+                        violating_in_crate,
+                    );
+                }
             }
         }
     }

@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SDK_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 REPO_ROOT="$(cd "${SDK_DIR}/../.." && pwd)"
-PROTO_ROOT="${REPO_ROOT}/src/pumice-proto/proto"
+PROTO_ROOT="${REPO_ROOT}/crates/pumice-proto/proto"
 OUT_DIR="${SDK_DIR}/src/pumice/_proto"
 
 PYTHON_BIN="${PYTHON_BIN:-python3}"

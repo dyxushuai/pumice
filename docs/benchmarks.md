@@ -1,6 +1,6 @@
 # Benchmarks
 
-Measured with `tools/pumice-bench` against the static musl `pumice-vmm` release binary (default production seccomp, never `--no-seccomp`), `pumiced`, `pumice`, and verified offline Linux assets on `x86_64` (16 logical CPUs, Linux `7.0.14-30-pve`, `kvm.halt_poll_ns=200000`).
+Measured with `crates/pumice-bench` against the static musl `pumice-vmm` release binary (default production seccomp, never `--no-seccomp`), `pumiced`, `pumice`, and verified offline Linux assets on `x86_64` (16 logical CPUs, Linux `7.0.14-30-pve`, `kvm.halt_poll_ns=200000`).
 
 This container ran with competing external background load (`loadavg` `12.9` to `16.4`, flagged `CONTENDED` by `pumice-bench`). Acceptance thresholds were not relaxed.
 

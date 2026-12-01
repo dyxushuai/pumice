@@ -30,7 +30,7 @@ Pumice splits the runtime into a minimal KVM execution path (**Layer A**) and ho
 Cold-booting a kernel on every sandbox request takes too long for tree search or interactive agent retries. Instead:
 
 1. `pumice image import` flattens an OCI image offline into a 2 MiB-aligned read-only DAX `ext4` or `EROFS` image (`virtio-pmem`) with static musl `pumice-agent` as PID 1 and an in-guest `tmpfs` (`huge=always`) writable overlay.
-2. `SpareVmmPool` (`src/pumice-daemon/src/spare_pool.rs`) keeps idle `pumice-vmm` child processes pre-spawned.
+2. `SpareVmmPool` (`crates/pumice-daemon/src/spare_pool.rs`) keeps idle `pumice-vmm` child processes pre-spawned.
 3. Forking from a warm `C0` (or `C1`/`C2`) checkpoint pulls an idle VMM from `SpareVmmPool`, maps the parent's `MAP_PRIVATE` snapshot memory file, notifies `pumiced` over `ctrl.sock`, and resumes the already-running `pumice-agent` loop without booting a kernel or tearing down VirtIO sockets.
 4. Clean pages from the `C0` snapshot remain shared across concurrent siblings, yielding ~`0.22x` PSS-to-RSS memory density across 16 siblings.
 
@@ -58,12 +58,12 @@ In-place rollback (`PUT /vm/rollback`) resets dirty guest memory without copying
 | Area | Path | Purpose |
 | --- | --- | --- |
 | ADRs | [`docs/adr/`](adr/0001-fork-rollback-engine-base-with-host-side-platform-extensions.md) | Engine split (`0001`), offline OCI (`0002`), no guest FUSE (`0003`), proxy tunnel (`0004`) |
-| Embedded VMM | [`src/pumice-vmm/`](../src/pumice-vmm/), [`src/vmm/`](../src/vmm/) | `pumice-vmm` + VMM core: `MADV_DONTNEED` rollback, dirty tracking, `VirtioConsole` epochs |
-| Control plane | [`src/pumice-daemon/`](../src/pumice-daemon/) | gRPC + HTTP/OpenAPI + Prometheus daemon, `SpareVmmPool`, [`cgroup/`](../src/pumice-daemon/src/cgroup/) |
-| Guest PID 1 | [`src/pumice-agent/`](../src/pumice-agent/) | Static musl guest supervisor: Port 0 exec/PTY/copy/sync, Port 1 `127.0.0.1:3128` mux |
-| Host storage | [`src/pumice-cas/`](../src/pumice-cas/), [`src/pumice-disk/`](../src/pumice-disk/) | Workspace CAS & `ImageCasStore`, `openat2` / `merge_guard`, `FICLONE` sparse `ext4` CoW disks |
-| Host proxy | [`src/pumice-proxy/`](../src/pumice-proxy/) | Allowlist egress proxy, L7 capability rules, TLS/MITM Git CA, secret swap & scrubbing |
-| CLI & MCP | [`src/pumice-cli/`](../src/pumice-cli/) | `pumice` CLI (`setup`, `doctor`, `sandbox`, `workspace`, `image`, `disk`, `remote`, `token`, `mcp`) |
+| Embedded VMM | [`crates/pumice-vmm/`](../crates/pumice-vmm/), [`src/vmm/`](../src/vmm/) | `pumice-vmm` + VMM core: `MADV_DONTNEED` rollback, dirty tracking, `VirtioConsole` epochs |
+| Control plane | [`crates/pumice-daemon/`](../crates/pumice-daemon/) | gRPC + HTTP/OpenAPI + Prometheus daemon, `SpareVmmPool`, [`cgroup/`](../crates/pumice-daemon/src/cgroup/) |
+| Guest PID 1 | [`crates/pumice-agent/`](../crates/pumice-agent/) | Static musl guest supervisor: Port 0 exec/PTY/copy/sync, Port 1 `127.0.0.1:3128` mux |
+| Host storage | [`crates/pumice-cas/`](../crates/pumice-cas/), [`crates/pumice-disk/`](../crates/pumice-disk/) | Workspace CAS & `ImageCasStore`, `openat2` / `merge_guard`, `FICLONE` sparse `ext4` CoW disks |
+| Host proxy | [`crates/pumice-proxy/`](../crates/pumice-proxy/) | Allowlist egress proxy, L7 capability rules, TLS/MITM Git CA, secret swap & scrubbing |
+| CLI & MCP | [`crates/pumice-cli/`](../crates/pumice-cli/) | `pumice` CLI (`setup`, `doctor`, `sandbox`, `workspace`, `image`, `disk`, `remote`, `token`, `mcp`) |
 | SDKs & examples | [`sdk/python/`](../sdk/python/README.md), [`sdk/typescript/`](../sdk/typescript/README.md), [`examples/`](../examples/README.md) | Python gRPC SDK, TypeScript REST SDK, RL/SWE-bench/agent scripts |
-| Bench & release | [`tools/pumice-bench/`](../tools/pumice-bench/Cargo.toml), [`tools/pumice-assets/`](../tools/pumice-assets/README.md), [`tools/pumice-release/`](../tools/pumice-release/README.md) | Live KVM 6-gate & `--soak` suite, rootfs/kernel builder, tarball packager |
+| Bench & release | [`crates/pumice-bench/`](../crates/pumice-bench/Cargo.toml), [`tools/pumice-assets/`](../tools/pumice-assets/README.md), [`tools/pumice-release/`](../tools/pumice-release/README.md) | Live KVM 6-gate & `--soak` suite, rootfs/kernel builder, tarball packager |
 | CI | [`.github/workflows/pumice.yml`](../.github/workflows/pumice.yml) | Rust, embedded VMM, ARM64 cross-check, host matrix, Python, and TypeScript CI |

@@ -6,7 +6,7 @@ use std::path::Path;
 const ADVANCED_BINARY_FILTER_FILE_NAME: &str = "seccomp_filter.bpf";
 
 const JSON_DIR: &str = "../../resources/seccomp";
-const SECCOMPILER_SRC_DIR: &str = "../seccompiler/src";
+const SECCOMPILER_SRC_DIR: &str = "../../src/seccompiler/src";
 
 // This script is run on every modification in the target-specific JSON file in `resources/seccomp`.
 // It compiles the JSON seccomp policies into a serializable BPF format, using seccompiler-bin.
