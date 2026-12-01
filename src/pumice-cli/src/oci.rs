@@ -1301,8 +1301,9 @@ mod tests {
             false,
         );
 
+        let host_oci_arch = normalize_oci_arch(std::env::consts::ARCH);
         let config_json = serde_json::json!({
-            "architecture": "amd64",
+            "architecture": host_oci_arch,
             "os": "linux",
             "config": {
                 "Env": ["PATH=/opt/venv/bin:/usr/bin:/bin", "APP_ENV=prod"],
@@ -1353,7 +1354,7 @@ mod tests {
                 "mediaType": "application/vnd.oci.image.manifest.v1+json",
                 "digest": format!("sha256:{man_sha}"),
                 "size": manifest_json.len(),
-                "platform": { "architecture": "amd64", "os": "linux" }
+                "platform": { "architecture": host_oci_arch, "os": "linux" }
             }]
         });
         fs::write(
