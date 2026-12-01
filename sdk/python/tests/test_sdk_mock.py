@@ -17,6 +17,7 @@ import pytest
 from pumice import (
     AsyncPumiceClient,
     AsyncSandbox,
+    CacheBaseInfo,
     CheckpointInfo,
     CheckpointNode,
     CommandExitStatus,
@@ -124,6 +125,7 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
         self._next_disk_seq = 0
         self.disks: dict[str, pb.DiskInfo] = {}
         self.disk_snapshots: dict[str, dict[str, int]] = {}
+        self.caches: dict[str, pb.CacheBaseInfo] = {}
         self.last_interactive_start: pb.RunCommandRequest | None = None
         self.interactive_inputs: list[bytes] = []
         self.interactive_resizes: list[tuple[int, int]] = []
@@ -162,6 +164,18 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
     def _attach_disk_locked(
         self, disk_cfg: pb.PersistentDiskConfig, sb_id: str, context: grpc.ServicerContext
     ) -> pb.SandboxDiskInfo:
+        if disk_cfg.cache_key:
+            cache = self.caches.get(disk_cfg.cache_key)
+            if cache is None:
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown cache {disk_cfg.cache_key}")
+            return pb.SandboxDiskInfo(
+                disk_id=f"cache-{sb_id}",
+                mount_path=disk_cfg.mount_path or "/mnt/disk",
+                read_only=disk_cfg.read_only,
+                device_path="/dev/vdb",
+                cache_key=cache.key,
+                ephemeral=True,
+            )
         disk = self.disks.get(disk_cfg.disk_id)
         if disk is None:
             _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown disk {disk_cfg.disk_id}")
@@ -1274,6 +1288,47 @@ class MockSandboxServicer(pb_grpc.SandboxServiceServicer):
                 disk=disk,
                 clone_method=pb.DISK_CLONE_METHOD_SPARSE_COPY,
             )
+
+    def PromoteCacheBase(
+        self, request: pb.PromoteCacheBaseRequest, context: grpc.ServicerContext
+    ) -> pb.PromoteCacheBaseResponse:
+        with self._lock:
+            disk = self.disks.get(request.source_disk_id)
+            if disk is None:
+                _abort(
+                    context, grpc.StatusCode.NOT_FOUND, f"unknown disk {request.source_disk_id}"
+                )
+            if request.cache_key in self.caches:
+                _abort(
+                    context,
+                    grpc.StatusCode.FAILED_PRECONDITION,
+                    f"cache {request.cache_key} already exists",
+                )
+            info = pb.CacheBaseInfo(
+                key=request.cache_key,
+                digest_sha256="a" * 64,
+                logical_bytes=disk.logical_bytes,
+                allocated_bytes=disk.allocated_bytes,
+                block_size=4096,
+            )
+            self.caches[request.cache_key] = info
+            return pb.PromoteCacheBaseResponse(cache=info)
+
+    def ListCacheBases(
+        self, request: pb.ListCacheBasesRequest, context: grpc.ServicerContext
+    ) -> pb.ListCacheBasesResponse:
+        del request, context
+        with self._lock:
+            caches = sorted(self.caches.values(), key=lambda c: c.key)
+            return pb.ListCacheBasesResponse(caches=caches)
+
+    def DeleteCacheBase(
+        self, request: pb.DeleteCacheBaseRequest, context: grpc.ServicerContext
+    ) -> pb.DeleteCacheBaseResponse:
+        with self._lock:
+            if self.caches.pop(request.cache_key, None) is None:
+                _abort(context, grpc.StatusCode.NOT_FOUND, f"unknown cache {request.cache_key}")
+            return pb.DeleteCacheBaseResponse(cache_key=request.cache_key, deleted=True)
 
     def UpdateSandboxNetwork(
         self, request: pb.UpdateSandboxNetworkRequest, context: grpc.ServicerContext
@@ -3120,3 +3175,47 @@ async def test_async_update_sandbox_network_and_reload_secrets_preserve_pty(
 
     pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
     assert pending == []
+
+
+def test_persistent_disk_config_cache_key_validation_and_roundtrip(
+    mock_uds_server: MockServer,
+) -> None:
+    with pytest.raises(ValueError, match="either disk_id or cache_key"):
+        PersistentDiskConfig()
+    with pytest.raises(ValueError, match="both disk_id and cache_key"):
+        PersistentDiskConfig(disk_id="d1", cache_key="c1")
+
+    cfg = PersistentDiskConfig(cache_key="rust-deps", mount_path="/deps", read_only=True)
+    proto = cfg.to_proto()
+    assert proto.cache_key == "rust-deps"
+    assert proto.disk_id == ""
+
+    sock_path, _servicer = mock_uds_server
+    with PumiceClient(sock_path) as client:
+        client.create_disk("seed-py", size_bytes=64 * 1024 * 1024)
+        promoted = client.promote_cache_base("seed-py", "rust-deps")
+        assert isinstance(promoted, CacheBaseInfo)
+        assert promoted.key == "rust-deps"
+        assert [c.key for c in client.list_cache_bases()] == ["rust-deps"]
+
+        with client.create(name="cache-sb", disk=cfg) as sb:
+            assert sb.disk is not None
+            assert sb.disk.cache_key == "rust-deps"
+            assert sb.disk.ephemeral is True
+            assert sb.disk.mount_path == "/deps"
+            assert sb.disk.read_only is True
+
+        assert client.delete_cache_base("rust-deps") is True
+        assert client.list_cache_bases() == []
+
+
+@pytest.mark.asyncio
+async def test_async_client_cache_base_roundtrip(mock_uds_server: MockServer) -> None:
+    sock_path, _servicer = mock_uds_server
+    async with AsyncPumiceClient(sock_path) as client:
+        await client.create_disk("seed-async", size_bytes=64 * 1024 * 1024)
+        promoted = await client.promote_cache_base("seed-async", "node-deps")
+        assert promoted.key == "node-deps"
+        assert [c.key for c in await client.list_cache_bases()] == ["node-deps"]
+        assert await client.delete_cache_base("node-deps") is True
+        assert await client.list_cache_bases() == []

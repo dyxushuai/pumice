@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { afterEach, describe, it } from "node:test";
 import {
+  type CacheBaseInfo,
   type CheckpointInfo,
   CommandExitStatus,
   CopyFormat,
@@ -56,6 +57,7 @@ class MockPumiceHttpServer {
   sandboxes = new Map<string, SandboxInfo>();
   checkpoints = new Map<string, CheckpointInfo>();
   disks = new Map<string, DiskInfo>();
+  caches = new Map<string, CacheBaseInfo>();
   branches = new Map<string, WorkspaceBranchInfo>();
   ptySessions = new Map<string, PtySessionInfo[]>();
   files = new Map<string, { data: Buffer; format: CopyFormat; mode: number }>();
@@ -284,7 +286,7 @@ class MockPumiceHttpServer {
         | { branch?: string; mount_path?: string; host_repo_path?: string }
         | undefined;
       const diskCfg = body?.disk as
-        | { disk_id: string; mount_path?: string; read_only?: boolean }
+        | { disk_id?: string; cache_key?: string; mount_path?: string; read_only?: boolean }
         | undefined;
 
       const sandbox: SandboxInfo = {
@@ -315,10 +317,11 @@ class MockPumiceHttpServer {
           : null,
         disk: diskCfg
           ? {
-              disk_id: diskCfg.disk_id,
+              disk_id: diskCfg.disk_id ?? (diskCfg.cache_key ? `cache-${id}` : ""),
               mount_path: diskCfg.mount_path ?? "/mnt/persist",
               read_only: diskCfg.read_only ?? false,
               device_path: "/dev/vdb",
+              ...(diskCfg.cache_key ? { cache_key: diskCfg.cache_key, ephemeral: true } : {}),
             }
           : null,
       };
@@ -783,6 +786,41 @@ class MockPumiceHttpServer {
         this.sendJson(res, 200, { disk, clone_method: DiskCloneMethod.REFLINK });
         return;
       }
+    }
+
+    // --- Caches ---
+    if (method === "GET" && path === "/v1/caches") {
+      this.sendJson(res, 200, { caches: Array.from(this.caches.values()) });
+      return;
+    }
+    if (method === "POST" && path === "/v1/caches") {
+      const sourceDiskId = body?.source_disk_id as string;
+      const cacheKey = body?.cache_key as string;
+      const disk = this.disks.get(sourceDiskId);
+      if (!disk) {
+        this.sendError(res, 404, "NOT_FOUND", `disk ${sourceDiskId} not found`);
+        return;
+      }
+      const cache: CacheBaseInfo = {
+        key: cacheKey,
+        digest_sha256: "b".repeat(64),
+        logical_bytes: disk.logical_bytes,
+        allocated_bytes: disk.allocated_bytes,
+        block_size: 4096,
+      };
+      this.caches.set(cacheKey, cache);
+      this.sendJson(res, 201, { cache });
+      return;
+    }
+    const cacheMatch = path.match(/^\/v1\/caches\/([^/]+)$/);
+    if (cacheMatch && method === "DELETE") {
+      const cacheKey = decodeURIComponent(cacheMatch[1] ?? "");
+      if (!this.caches.delete(cacheKey)) {
+        this.sendError(res, 404, "NOT_FOUND", `cache ${cacheKey} not found`);
+        return;
+      }
+      this.sendJson(res, 200, { cache_key: cacheKey, deleted: true });
+      return;
     }
 
     // --- Workspaces ---
@@ -1487,6 +1525,35 @@ describe("@pumice-sh/sdk PumiceClient", () => {
     assert.equal(del1.deleted, true);
     await client.deleteDisk("build-cache-2");
     assert.deepEqual(await client.listDisks(), []);
+
+    // Caches (`promoteCache`, `listCaches`, `deleteCache`, ephemeral sandbox attach, validation)
+    await client.createDisk({
+      id: "cache-seed",
+      size_bytes: 32 * 1024 * 1024,
+    });
+    const cache = await client.promoteCache("cache-seed", "ts-deps");
+    assert.equal(cache.key, "ts-deps");
+    assert.equal((await client.listCaches()).length, 1);
+
+    await using cacheSb = await client.createSandbox({
+      disk: { cache_key: "ts-deps", mount_path: "/deps", read_only: true },
+    });
+    assert.equal(cacheSb.info.disk?.cache_key, "ts-deps");
+    assert.equal(cacheSb.info.disk?.ephemeral, true);
+    assert.equal(cacheSb.info.disk?.mount_path, "/deps");
+    assert.equal(cacheSb.info.disk?.read_only, true);
+
+    await assert.rejects(() => client.createSandbox({ disk: {} }), InvalidArgumentError);
+    await assert.rejects(
+      () => client.createSandbox({ disk: { disk_id: "cache-seed", cache_key: "ts-deps" } }),
+      InvalidArgumentError,
+    );
+
+    const delCache = await client.deleteCache("ts-deps");
+    assert.equal(delCache.cache_key, "ts-deps");
+    assert.equal(delCache.deleted, true);
+    assert.deepEqual(await client.listCaches(), []);
+    await client.deleteDisk("cache-seed");
 
     // Workspaces
     const wsSnap = await client.snapshotWorkspace({

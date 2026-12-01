@@ -12,6 +12,7 @@ import * as resources from "./resources.js";
 import type { SandboxHandle } from "./sandbox.js";
 import * as sandboxOps from "./sandbox_ops.js";
 import {
+  type CacheBaseInfo,
   type Capabilities,
   type CheckpointInfo,
   type CheckpointNode,
@@ -23,6 +24,7 @@ import {
   type CreateCheckpointResult,
   type CreateDiskRequest,
   type CreateSandboxRequest,
+  type DeleteCacheBaseResult,
   type DeleteDiskResult,
   type DeleteWorkspaceBranchResult,
   type DiffWorkspaceRequest,
@@ -390,6 +392,22 @@ export class PumiceClient implements AsyncDisposable {
     options?: RequestOptions,
   ): Promise<DiskRollbackResult> {
     return await resources.rollbackDisk(this.http, diskId, snapshotId, options);
+  }
+
+  // --- Caches ---
+
+  async listCaches(options?: RequestOptions): Promise<CacheBaseInfo[]> {
+    return await resources.listCaches(this.http, options);
+  }
+  async promoteCache(
+    sourceDiskId: string,
+    cacheKey: string,
+    options?: RequestOptions,
+  ): Promise<CacheBaseInfo> {
+    return await resources.promoteCache(this.http, sourceDiskId, cacheKey, options);
+  }
+  async deleteCache(cacheKey: string, options?: RequestOptions): Promise<DeleteCacheBaseResult> {
+    return await resources.deleteCache(this.http, cacheKey, options);
   }
 
   // --- Workspaces ---

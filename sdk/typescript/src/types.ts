@@ -166,9 +166,10 @@ export interface WorkspaceConfig {
 }
 
 export interface PersistentDiskConfig {
-  disk_id: string;
+  disk_id?: string;
   mount_path?: string;
   read_only?: boolean;
+  cache_key?: string;
 }
 
 export interface SandboxNetworkInfo {
@@ -199,6 +200,8 @@ export interface SandboxDiskInfo {
   mount_path: string;
   read_only: boolean;
   device_path: string;
+  cache_key?: string;
+  ephemeral?: boolean;
 }
 
 export interface SandboxInfo {
@@ -491,4 +494,22 @@ export interface RollbackDiskRequest {
 export interface DiskRollbackResult {
   disk: DiskInfo;
   clone_method: DiskCloneMethod;
+}
+
+export interface CacheBaseInfo {
+  key: string;
+  digest_sha256: string;
+  logical_bytes: number;
+  allocated_bytes: number;
+  block_size: number;
+}
+
+export interface PromoteCacheBaseRequest {
+  source_disk_id: string;
+  cache_key: string;
+}
+
+export interface DeleteCacheBaseResult {
+  cache_key: string;
+  deleted: boolean;
 }

@@ -1,8 +1,10 @@
 import { InvalidArgumentError } from "./errors.js";
 import type { HttpTransport, RequestOptions } from "./http.js";
 import {
+  type CacheBaseInfo,
   type CloneDiskRequest,
   type CreateDiskRequest,
+  type DeleteCacheBaseResult,
   type DeleteDiskResult,
   type DeleteWorkspaceBranchResult,
   type DiffWorkspaceRequest,
@@ -11,6 +13,7 @@ import {
   type DiskRollbackResult,
   type DiskSnapshotResult,
   type MergeBackWorkspaceRequest,
+  type PromoteCacheBaseRequest,
   type RollbackDiskRequest,
   type SnapshotDiskRequest,
   type SnapshotWorkspaceRequest,
@@ -154,6 +157,48 @@ export async function rollbackDisk(
       body,
       requestOptions: options,
     },
+  );
+}
+
+export async function listCaches(
+  http: HttpTransport,
+  options?: RequestOptions,
+): Promise<CacheBaseInfo[]> {
+  const resp = await http.requestJson<{ caches: CacheBaseInfo[] }>("GET", "/v1/caches", {
+    requestOptions: options,
+  });
+  return resp.caches;
+}
+
+export async function promoteCache(
+  http: HttpTransport,
+  sourceDiskId: string,
+  cacheKey: string,
+  options?: RequestOptions,
+): Promise<CacheBaseInfo> {
+  assertNonEmptyIdentifier(sourceDiskId, "source_disk_id");
+  assertNonEmptyIdentifier(cacheKey, "cache_key");
+  const body: PromoteCacheBaseRequest = {
+    source_disk_id: sourceDiskId,
+    cache_key: cacheKey,
+  };
+  const resp = await http.requestJson<{ cache: CacheBaseInfo }>("POST", "/v1/caches", {
+    body,
+    requestOptions: options,
+  });
+  return resp.cache;
+}
+
+export async function deleteCache(
+  http: HttpTransport,
+  cacheKey: string,
+  options?: RequestOptions,
+): Promise<DeleteCacheBaseResult> {
+  assertNonEmptyIdentifier(cacheKey, "cache_key");
+  return await http.requestJson<DeleteCacheBaseResult>(
+    "DELETE",
+    `/v1/caches/${encodeURIComponent(cacheKey)}`,
+    { requestOptions: options },
   );
 }
 

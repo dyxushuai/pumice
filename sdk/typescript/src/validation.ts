@@ -362,8 +362,13 @@ export function validatePersistentDiskConfig(disk: PersistentDiskConfig): Persis
   if (!disk || typeof disk !== "object") {
     failValidation("PersistentDiskConfig must be an object");
   }
-  if (typeof disk.disk_id !== "string" || disk.disk_id.trim().length === 0) {
-    failValidation("PersistentDiskConfig.disk_id must not be empty");
+  const hasDiskId = typeof disk.disk_id === "string" && disk.disk_id.trim().length > 0;
+  const hasCacheKey = typeof disk.cache_key === "string" && disk.cache_key.trim().length > 0;
+  if (!hasDiskId && !hasCacheKey) {
+    failValidation("PersistentDiskConfig requires either disk_id or cache_key");
+  }
+  if (hasDiskId && hasCacheKey) {
+    failValidation("PersistentDiskConfig cannot set both disk_id and cache_key");
   }
   if (
     disk.mount_path !== undefined &&
@@ -373,7 +378,8 @@ export function validatePersistentDiskConfig(disk: PersistentDiskConfig): Persis
     failValidation("PersistentDiskConfig.mount_path must not be whitespace");
   }
   return {
-    disk_id: disk.disk_id,
+    ...(hasDiskId && disk.disk_id !== undefined ? { disk_id: disk.disk_id } : {}),
+    ...(hasCacheKey && disk.cache_key !== undefined ? { cache_key: disk.cache_key } : {}),
     ...(disk.mount_path !== undefined ? { mount_path: disk.mount_path } : {}),
     ...(disk.read_only !== undefined ? { read_only: disk.read_only } : {}),
   };
