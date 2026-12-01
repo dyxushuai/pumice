@@ -1,7 +1,8 @@
 //! Canonical slim Streamable HTTP MCP JSON-RPC 2.0 endpoint (`POST /mcp`).
 //!
 //! Exposes strictly the 7 policy-safe, zero-`host_path` agent tools and enforces
-//! [`AgentTokenScope`] confinement (`-32003` on sandbox or workspace branch scope mismatch).
+//! [`super::auth::AgentTokenScope`] confinement (`-32003` on sandbox or workspace branch scope
+//! mismatch).
 
 use std::collections::HashMap;
 
