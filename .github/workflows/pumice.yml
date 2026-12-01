@@ -27,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      site: ${{ steps.filter.outputs.site }}
       python: ${{ steps.filter.outputs.python }}
       typescript: ${{ steps.filter.outputs.typescript }}
       proto: ${{ steps.filter.outputs.proto }}
@@ -57,6 +58,9 @@ jobs:
               - 'deny.toml'
               - 'rust-toolchain.toml'
               - 'rustfmt.toml'
+              - '.github/workflows/pumice.yml'
+            site:
+              - 'site/**'
               - '.github/workflows/pumice.yml'
             python:
               - 'sdk/python/**'
@@ -524,14 +528,61 @@ jobs:
           PUMICE_LIVE_CHECKPOINT="${CP_ID}" \
             uv run --no-sync pytest tests/test_live_kvm.py -v
 
+  macos-cli:
+    name: macOS CLI (arm64 test & x64 check)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: macos-14
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install protobuf
+        run: brew install protobuf
+
+      - name: Setup Rust toolchain (with x86_64-apple-darwin cross target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Setup Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check pumice-cli on macOS x86_64
+        run: cargo check -p pumice-cli --all-targets --target x86_64-apple-darwin
+
+      - name: Run pumice-cli unit tests on macOS arm64
+        run: cargo test -p pumice-cli --lib
+
+  site:
+    name: Site & Installer (shellcheck, node)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate installer shell syntax & JS
+        run: |
+          bash -n site/install.sh
+          sh -n site/install.sh
+          shellcheck -s sh site/install.sh
+          node --check site/app.js
+
   alls-green:
     name: CI Status
-    needs: [changes, rust, host-matrix, aarch64-cross, python, typescript]
+    needs: [changes, rust, host-matrix, aarch64-cross, macos-cli, site, python, typescript]
     if: always()
     runs-on: ubuntu-latest
     steps:
       - name: Check all required jobs succeeded
         uses: re-actors/alls-green@release/v1
         with:
-          allowed-skips: rust,host-matrix,aarch64-cross,python,typescript
+          allowed-skips: rust,host-matrix,aarch64-cross,macos-cli,site,python,typescript
           jobs: ${{ toJSON(needs) }}
