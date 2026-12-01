@@ -1,6 +1,6 @@
 [package]
 name = "pumice-bench"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Reproducible live KVM acceptance and 6-gate benchmark suite for Pumice MVP 1."
 license = "Apache-2.0"

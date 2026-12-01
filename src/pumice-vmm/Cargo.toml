@@ -1,6 +1,6 @@
 [package]
 name = "pumice-vmm"
-version = "0.4.0"
+version = "0.5.0"
 authors = ["Pumice Contributors", "Amazon Firecracker team <firecracker-devel@amazon.com>"]
 edition = "2024"
 build = "build.rs"

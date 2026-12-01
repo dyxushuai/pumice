@@ -1,6 +1,6 @@
 [package]
 name = "pumice-cli"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Unified CLI and stdio MCP server for the Pumice sandbox engine."
 license = "Apache-2.0"
@@ -29,8 +29,8 @@ http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 libc = "0.2.191"
-pumice-cas = { version = "0.4.0", path = "../pumice-cas" }
-pumice-proto = { version = "0.4.0", path = "../pumice-proto" }
+pumice-cas = { version = "0.5.0", path = "../pumice-cas" }
+pumice-proto = { version = "0.5.0", path = "../pumice-proto" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 rustls-pki-types = "1.16"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -67,7 +67,7 @@ tonic = { version = "0.14.9", default-features = false, features = [
 ] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-pumice-daemon = { version = "0.4.0", path = "../pumice-daemon" }
+pumice-daemon = { version = "0.5.0", path = "../pumice-daemon" }
 
 [lints]
 workspace = true

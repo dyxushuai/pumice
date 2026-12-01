@@ -1,6 +1,6 @@
 [package]
 name = "pumice-cas"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Host-side content-addressed workspace storage, zero-copy branching, incremental delta sync, and safe merge-back for Pumice."
 license = "Apache-2.0"

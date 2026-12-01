@@ -29,7 +29,16 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev musl-tools
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev musl-tools linux-libc-dev
+          sudo mkdir -p /usr/include/x86_64-linux-musl
+          for inc in linux asm-generic; do
+            if [[ ! -e "/usr/include/x86_64-linux-musl/${inc}" ]]; then
+              sudo ln -s "/usr/include/${inc}" "/usr/include/x86_64-linux-musl/${inc}"
+            fi
+          done
+          if [[ ! -e /usr/include/x86_64-linux-musl/asm ]]; then
+            sudo ln -s /usr/include/x86_64-linux-gnu/asm /usr/include/x86_64-linux-musl/asm
+          fi
 
       - name: Setup Rust toolchain (with musl target)
         uses: dtolnay/rust-toolchain@stable
