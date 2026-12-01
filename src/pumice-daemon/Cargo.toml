@@ -1,11 +1,11 @@
 [package]
 name = "pumice-daemon"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Local microVM sandbox daemon (`pumiced`) for the Pumice engine."
-license = "Apache-2.0"
-homepage = "https://pumice.sh"
-repository = "https://github.com/pumice-sh/pumice"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 keywords = ["kvm", "microvm", "sandbox", "ai-agents", "pumice"]
 categories = ["virtualization"]
 
@@ -19,22 +19,22 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-anyhow = "1.0.105"
+anyhow.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-bytes = "1.12.2"
-clap = { version = "4.6.7", features = ["derive", "env"] }
-flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
-libc = "0.2.191"
-pumice-cas = { version = "0.5.0", path = "../pumice-cas" }
-pumice-disk = { version = "0.5.0", path = "../pumice-disk" }
-pumice-proto = { version = "0.5.0", path = "../pumice-proto" }
-pumice-proxy = { version = "0.5.0", path = "../pumice-proxy" }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.10.9"
-tar = { version = "0.4.46", default-features = false }
-thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = [
+bytes.workspace = true
+clap.workspace = true
+flate2.workspace = true
+libc.workspace = true
+pumice-cas.workspace = true
+pumice-disk.workspace = true
+pumice-proto = { workspace = true, features = ["grpc"] }
+pumice-proxy.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
     "fs",
     "io-util",
     "macros",
@@ -45,29 +45,29 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time",
 ] }
-tokio-stream = { version = "0.1.19", features = ["net"] }
-tonic = { version = "0.14.9", default-features = false, features = [
+tokio-stream.workspace = true
+tonic = { workspace = true, features = [
     "codegen",
     "router",
     "server",
     "transport",
 ] }
 tonic-reflection = "0.14.9"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter"] }
-uuid = { version = "1.29.0", features = ["v4"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
-hyper-util = { version = "0.1.21", features = ["tokio"] }
-tempfile = "3.27.0"
-tonic = { version = "0.14.9", default-features = false, features = [
+hyper-util.workspace = true
+tempfile.workspace = true
+tonic = { workspace = true, features = [
     "codegen",
     "router",
     "server",
     "channel",
     "transport",
 ] }
-tower = { version = "0.5.3", features = ["util"] }
+tower.workspace = true
 
 [lints]
 workspace = true

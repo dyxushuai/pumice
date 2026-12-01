@@ -1,11 +1,11 @@
 [package]
 name = "pumice-disk"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Host-side CoW persistent workspace disk tier for Pumice."
-license = "Apache-2.0"
-homepage = "https://pumice.sh"
-repository = "https://github.com/pumice-sh/pumice"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 keywords = ["cow", "reflink", "sandbox", "virtualization", "pumice"]
 categories = ["filesystem", "virtualization"]
 
@@ -14,11 +14,11 @@ name = "pumice_disk"
 path = "src/lib.rs"
 
 [dependencies]
-libc = "0.2.191"
-thiserror = "2.0.21"
+libc.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
 
 [lints]
 workspace = true

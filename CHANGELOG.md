@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to Pumice are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+- Centralize shared Rust crate metadata (`[workspace.package]`) and shared dependency versions (`[workspace.dependencies]`) in root `Cargo.toml`.
+- Add `tools/pumice-release` `bash -n` and `shellcheck` checks to CI (`Pumice CI`).
+- Add root `SECURITY.md` and `CHANGELOG.md`.
+
+## [0.5.0] - 2026-12-01
+
+"Agent Out of Sandbox" release — decouples laptop/remote coding agents from Linux KVM host execution and host CAS workspace storage.
+
+### Added
+
+- **Remote Auth, CAS Sync & MCP (`pumice-daemon`, `pumice-cli`)**:
+  - Dual-role `Operator` / scoped `Agent` bearer authentication (`--http-allow-remote` with `>=32`-char operator token and `/v1/agent-tokens` mint/list/revoke).
+  - Operator-only remote CAS delta sync endpoints (`/v1/cas/{missing-blobs,blobs/{digest},commits,export-delta}`) and `pumice workspace push|pull --remote` with `old_digest` drift detection.
+  - Slim 7-tool Streamable HTTP `POST /mcp` endpoint (`-32003` scope enforcement) and `pumice mcp --remote-url` stdio-to-HTTP bridge with `--profile agent`.
+  - Custom TLS trust support (`--ca-cert` / `PUMICE_CA_CERT`).
+  - Ergonomic CLI profile & MCP helpers: `pumice remote add|use|ls|rm`, `pumice token mint|ls|revoke`, and `pumice mcp config --client claude-code|cursor|codex|generic`.
+- **Host & Proxy Hardening (`pumice-cas`, `pumice-disk`, `pumice-proxy`)**:
+  - `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` host filesystem traversal defense with `ENOSYS`/non-Linux `O_NOFOLLOW` fallback.
+  - Unconditional `.git` merge-back block and fail-closed Host-RCE manifest/hook guard (`MergeBackOptions.allow_high_risk_paths`).
+  - L7 HTTP capability rules (`read_only_hosts`, `HttpCapabilityRule` with encoded/matrix-parameter path normalization) and per-secret `allowed_methods` / `allowed_path_prefixes`.
+  - Anti-poisoning read-only (`0o444`) cache bases with per-session `FICLONE` CoW clones (`pumice-disk`).
+- **Distribution, macOS & Website**:
+  - Cross-platform CLI support and CI checks on macOS (`aarch64-apple-darwin` & `x86_64-apple-darwin`).
+  - Cross-platform release workflow publishing Linux `x86_64` and macOS `aarch64`/`x86_64` tarballs with `SHA256SUMS`.
+  - User-focused documentation suite (`docs/`) and landing site at `https://pumice.sh` (`site/`).
+
+### Changed
+
+- Migrated repository, package metadata, and homepage to `https://github.com/pumice-sh/pumice` and `https://pumice.sh`.
+
+## [0.4.0] - 2026-11-30
+
+Initial public crates.io release of the Pumice microVM sandbox engine (`pumice-proto`, `pumice-cas`, `pumice-disk`, `pumice-proxy`, `pumice-agent`, `pumice-daemon`, `pumice-cli`).
+
+### Added
+
+- Embedded Firecracker-based KVM VMM (`pumice-vmm`) with coalesced `MADV_DONTNEED` sub-millisecond memory rollback and epoch-fenced dual-port `VirtioConsole` (command/CAS + proxy tunnel).
+- Minimal static musl PID 1 guest agent (`pumice-agent`), host daemon (`pumiced`), unified CLI + stdio MCP server (`pumice`), host CAS workspaces (`pumice-cas`), CoW persistent disks (`pumice-disk`), and zero-trust egress proxy with secret placeholders (`pumice-proxy`).
+- Loopback HTTP / OpenAPI 3.1 gateway with streaming execution and file transfer endpoints, plus Python (`sdk/python`) and TypeScript (`sdk/typescript`) SDKs.

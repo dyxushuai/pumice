@@ -61,6 +61,7 @@ jobs:
               - '.github/workflows/pumice.yml'
             site:
               - 'site/**'
+              - 'tools/pumice-release/**'
               - '.github/workflows/pumice.yml'
             python:
               - 'sdk/python/**'
@@ -577,6 +578,8 @@ jobs:
           bash -n site/install.sh
           sh -n site/install.sh
           shellcheck -s sh site/install.sh
+          bash -n tools/pumice-release/install.sh tools/pumice-release/package-release.sh
+          shellcheck -s bash tools/pumice-release/install.sh tools/pumice-release/package-release.sh
           node --check site/app.js
 
   alls-green:
