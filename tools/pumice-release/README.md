@@ -31,7 +31,7 @@ Reproducible release packaging, checksum verification, and zero-root user-local 
 
 Supported flags:
 
-- `--version <ver>`: Release label for the tarball and folder (defaults to `version` in `src/pumice-cli/Cargo.toml`).
+- `--version <ver>`: Release label for the tarball and folder (defaults to `[workspace.package].version` in root `Cargo.toml`).
 - `--arch <arch>`: Target architecture (`x86_64` default, or `aarch64`).
 - `--output-dir <dir>`: Destination directory (default: `build/release`).
 - `--assets-dir <dir>`: Bundle verified offline assets (`vmlinux`, `manifest.json`, and `rootfs.ext4` / `rootfs.erofs`).
@@ -40,6 +40,8 @@ Supported flags:
 - `--verify`: Extract the tarball to a temporary directory, run `sha256sum -c SHA256SUMS`, smoke-test packaged binaries (`--help`/`--version` and static ELF check on `pumice-agent`), test `--dry-run`, and execute `install.sh --prefix <tmp> --no-systemd`.
 
 ## Installing from a Release Bundle (Zero-Root)
+
+> **Two-stage installer design:** [`site/install.sh`](../../site/install.sh) (`https://pumice.sh/install.sh`) is the POSIX-`sh` remote bootstrapper that downloads and verifies release tarballs, then delegates Linux full-bundle installs to the packaged `install.sh` from this directory (while macOS CLI-only tarballs install `bin/pumice` directly).
 
 ```bash
 tar -xzf pumice-0.3.0-linux-x86_64.tar.gz

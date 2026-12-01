@@ -1,11 +1,11 @@
 [package]
 name = "pumice-agent"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Minimal static PID 1 guest agent for Pumice microVMs."
-license = "Apache-2.0"
-homepage = "https://pumice.sh"
-repository = "https://github.com/pumice-sh/pumice"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 keywords = ["kvm", "microvm", "guest-agent", "sandbox", "pumice"]
 categories = ["virtualization"]
 
@@ -15,10 +15,10 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
-libc = "0.2.186"
-pumice-proto = { version = "0.5.0", path = "../pumice-proto", default-features = false }
-tar = { version = "0.4.46", default-features = false }
+flate2.workspace = true
+libc.workspace = true
+pumice-proto.workspace = true
+tar.workspace = true
 
 [lints]
 workspace = true

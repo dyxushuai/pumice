@@ -1,11 +1,11 @@
 [package]
 name = "pumice-proto"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Shared wire protocol and gRPC schema for the Pumice sandbox engine."
-license = "Apache-2.0"
-homepage = "https://pumice.sh"
-repository = "https://github.com/pumice-sh/pumice"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 keywords = ["kvm", "microvm", "sandbox", "grpc", "pumice"]
 categories = ["virtualization", "network-programming"]
 
@@ -19,7 +19,7 @@ grpc = [
 
 [dependencies]
 prost = { version = "0.14.6", optional = true }
-tonic = { version = "0.14.9", optional = true, default-features = false, features = ["codegen", "router", "server", "channel", "transport"] }
+tonic = { workspace = true, optional = true, features = ["codegen", "router", "server", "channel", "transport"] }
 tonic-prost = { version = "0.14.9", optional = true }
 
 [build-dependencies]

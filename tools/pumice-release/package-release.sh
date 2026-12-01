@@ -10,7 +10,15 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-DEFAULT_VERSION="$(awk -F'"' '/^version = / {print $2; exit}' "${REPO_ROOT}/src/pumice-cli/Cargo.toml")"
+DEFAULT_VERSION="$(awk '
+    /^\[workspace\.package\]/ { in_section = 1; next }
+    /^\[/ { in_section = 0 }
+    in_section && /^version[[:space:]]*=/ {
+        split($0, parts, "\"")
+        print parts[2]
+        exit
+    }
+' "${REPO_ROOT}/Cargo.toml")"
 if [[ -z "${DEFAULT_VERSION}" ]]; then
     DEFAULT_VERSION="0.1.0"
 fi

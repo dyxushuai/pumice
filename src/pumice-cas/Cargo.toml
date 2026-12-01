@@ -1,11 +1,11 @@
 [package]
 name = "pumice-cas"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Host-side content-addressed workspace storage, zero-copy branching, incremental delta sync, and safe merge-back for Pumice."
-license = "Apache-2.0"
-homepage = "https://pumice.sh"
-repository = "https://github.com/pumice-sh/pumice"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 keywords = ["cas", "sandbox", "workspace", "virtualization", "pumice"]
 categories = ["filesystem", "virtualization"]
 
@@ -14,16 +14,16 @@ name = "pumice_cas"
 path = "src/lib.rs"
 
 [dependencies]
-flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
-libc = "0.2.191"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-sha2 = "0.10.9"
-tar = { version = "0.4.46", default-features = false }
-thiserror = "2.0.21"
+flate2.workspace = true
+libc.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+tar.workspace = true
+thiserror.workspace = true
 
 [dev-dependencies]
-tempfile = "3.27.0"
+tempfile.workspace = true
 
 [lints]
 workspace = true

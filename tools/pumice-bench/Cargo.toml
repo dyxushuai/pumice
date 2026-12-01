@@ -1,9 +1,11 @@
 [package]
 name = "pumice-bench"
-version = "0.5.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 description = "Reproducible live KVM acceptance and 6-gate benchmark suite for Pumice MVP 1."
-license = "Apache-2.0"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "pumice-bench"
@@ -11,16 +13,16 @@ path = "src/main.rs"
 bench = false
 
 [dependencies]
-anyhow = "1.0.105"
-clap = { version = "4.6.7", features = ["derive", "env"] }
-hyper-util = { version = "0.1.21", features = ["tokio"] }
-libc = "0.2.191"
-pumice-cas = { path = "../../src/pumice-cas" }
-pumice-proto = { path = "../../src/pumice-proto" }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
-tempfile = "3.27.0"
-tokio = { version = "1.54.1", features = [
+anyhow.workspace = true
+clap.workspace = true
+hyper-util.workspace = true
+libc.workspace = true
+pumice-cas.workspace = true
+pumice-proto = { workspace = true, features = ["grpc"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = [
     "fs",
     "io-util",
     "macros",
@@ -30,14 +32,14 @@ tokio = { version = "1.54.1", features = [
     "sync",
     "time",
 ] }
-tokio-stream = { version = "0.1.19", features = ["net"] }
-tonic = { version = "0.14.9", default-features = false, features = [
+tokio-stream.workspace = true
+tonic = { workspace = true, features = [
     "codegen",
     "router",
     "channel",
     "transport",
 ] }
-tower = { version = "0.5.3", features = ["util"] }
+tower.workspace = true
 
 [lints]
 workspace = true
