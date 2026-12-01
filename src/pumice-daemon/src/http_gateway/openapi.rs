@@ -215,7 +215,7 @@ fn build_paths() -> Value {
     let id_cp = param_path("id", "Checkpoint ID");
     let id_disk = param_path("id", "Disk ID");
 
-    json!({
+    let Value::Object(mut paths) = json!({
         "/v1/healthz": {
             "get": op("getHealthz", "Liveness probe (exempt from bearer auth)", vec![], None, "200", "HealthzResponse", true)
         },
@@ -394,7 +394,85 @@ fn build_paths() -> Value {
         "/v1/workspaces/merge-back": {
             "post": op("mergeBackWorkspace", "Drift-checked merge-back from CAS branch to host", vec![], Some(req_body("MergeBackWorkspaceRequest", true)), "200", "MergeBackWorkspaceResponse", false)
         }
-    })
+    }) else {
+        unreachable!("json object literal is always Value::Object");
+    };
+    insert_remote_gateway_paths(&mut paths);
+    Value::Object(paths)
+}
+
+fn insert_remote_gateway_paths(paths: &mut Map<String, Value>) {
+    let Value::Object(extra) = json!({
+        "/v1/agent-tokens": {
+            "get": op("listAgentTokens", "List redacted metadata for issued agent bearer tokens", vec![], None, "200", "ListAgentTokensResponse", false),
+            "post": op("mintAgentToken", "Mint a scoped agent bearer token for POST /mcp", vec![], Some(req_body("MintAgentTokenRequest", false)), "201", "MintAgentTokenResponse", false)
+        },
+        "/v1/agent-tokens/{id}": {
+            "delete": op("revokeAgentToken", "Revoke an issued agent bearer token", vec![param_path("id", "Agent token ID")], None, "200", "DeletedResponse", false)
+        },
+        "/v1/cas/missing-blobs": {
+            "post": op("casMissingBlobs", "Query which SHA-256 blob digests are absent from the remote CAS store", vec![], Some(req_body("CasMissingBlobsRequest", true)), "200", "CasMissingBlobsResponse", false)
+        },
+        "/v1/cas/blobs/{digest}": {
+            "get": op_with_ok(
+                "casGetBlob",
+                "Download a verified raw CAS blob by SHA-256 digest",
+                vec![param_path("digest", "64-character lowercase SHA-256 hex digest")],
+                None,
+                "200",
+                json!({
+                    "description": "Raw blob bytes",
+                    "content": {
+                        "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                }),
+                &[("404", "Blob not found")],
+            ),
+            "put": op_with_ok(
+                "casPutBlob",
+                "Upload a SHA-256 verified raw CAS blob (64 MiB max)",
+                vec![param_path("digest", "64-character lowercase SHA-256 hex digest")],
+                Some(json!({
+                    "required": true,
+                    "content": {
+                        "application/octet-stream": { "schema": { "type": "string", "format": "binary" } }
+                    }
+                })),
+                "200",
+                json_resp("Blob verified and stored", "CasPutBlobResponse"),
+                &[("413", "Blob exceeds 64 MiB limit")],
+            )
+        },
+        "/v1/cas/commits": {
+            "post": op("casCommitFlatTree", "Commit a validated flat tree manifest to a CAS branch", vec![], Some(req_body("CasCommitRequest", true)), "201", "CasCommitResponse", false)
+        },
+        "/v1/cas/export-delta": {
+            "post": op("casExportDelta", "Export a gzip delta bundle between base commit/branch and target branch", vec![], Some(req_body("CasExportDeltaRequest", true)), "200", "CasExportDeltaResponse", false)
+        },
+        "/mcp": {
+            "post": {
+                "operationId": "mcpJsonRpc",
+                "summary": "Canonical slim Streamable HTTP MCP JSON-RPC 2.0 endpoint (7 policy-safe agent tools)",
+                "requestBody": req_body("McpJsonRpcRequest", true),
+                "responses": {
+                    "200": {
+                        "description": "JSON-RPC 2.0 response",
+                        "content": {
+                            "application/json": { "schema": ref_s("McpJsonRpcResponse") }
+                        }
+                    },
+                    "202": {
+                        "description": "JSON-RPC notification accepted"
+                    },
+                    "400": json_resp("Invalid JSON-RPC request or parse error", "ErrorEnvelope"),
+                    "401": json_resp("Missing or invalid bearer token", "ErrorEnvelope")
+                }
+            }
+        }
+    }) else {
+        unreachable!("json object literal is always Value::Object");
+    };
+    paths.extend(extra);
 }
 
 fn build_schemas() -> Value {

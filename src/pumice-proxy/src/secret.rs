@@ -23,7 +23,11 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::error::{SecretError, SecretInjectionError};
-use crate::policy::{HostPattern, normalize_host};
+use crate::policy::{
+    HostPattern, normalize_and_validate_http_method, normalize_and_validate_methods,
+    normalize_host, normalize_http_path, path_matches_prefix, sanitize_path_for_error,
+    validate_path_prefixes,
+};
 
 /// Minimum length in bytes for a caller-provided placeholder token to prevent accidental
 /// matching of short common words.
@@ -281,7 +285,7 @@ pub enum PlaceholderMismatchAction {
 }
 
 /// Binding between a logical secret name, an opaque guest placeholder, the host-side real
-/// credential, and the exact host allowlist where injection is permitted.
+/// credential, and the exact host/method/path allowlist where injection is permitted.
 #[derive(Clone)]
 pub struct SecretBinding {
     name: String,
@@ -289,6 +293,8 @@ pub struct SecretBinding {
     secret: SecretValue,
     allowed_hosts: Vec<HostPattern>,
     targets: InjectionTargets,
+    allowed_methods: Vec<String>,
+    allowed_path_prefixes: Vec<String>,
 }
 
 impl SecretBinding {
@@ -324,7 +330,63 @@ impl SecretBinding {
             secret,
             allowed_hosts,
             targets,
+            allowed_methods: Vec::new(),
+            allowed_path_prefixes: Vec::new(),
         })
+    }
+
+    /// Construct a validated [`SecretBinding`] scoped to explicit HTTP methods and URL path
+    /// prefixes.
+    ///
+    /// Empty `allowed_methods` permits all HTTP methods; empty `allowed_path_prefixes` permits all
+    /// paths.
+    ///
+    /// # Errors
+    /// Returns [`SecretError`] if `name`, `allowed_hosts`, `allowed_methods`, or
+    /// `allowed_path_prefixes` are invalid.
+    pub fn try_new_scoped(
+        name: impl Into<String>,
+        placeholder: PlaceholderToken,
+        secret: SecretValue,
+        allowed_hosts: Vec<HostPattern>,
+        targets: InjectionTargets,
+        allowed_methods: Vec<String>,
+        allowed_path_prefixes: Vec<String>,
+    ) -> Result<Self, SecretError> {
+        Self::try_new(name, placeholder, secret, allowed_hosts, targets)?
+            .with_scope(allowed_methods, allowed_path_prefixes)
+    }
+
+    /// Restrict this [`SecretBinding`] to specific HTTP methods (normalized to uppercase ASCII)
+    /// and URL path prefixes (each starting with `/`).
+    ///
+    /// Empty `allowed_methods` permits any HTTP method; empty `allowed_path_prefixes` permits any
+    /// URL path.
+    ///
+    /// # Errors
+    /// Returns [`SecretError::InvalidScope`] if any method token or path prefix is invalid.
+    pub fn with_scope(
+        mut self,
+        allowed_methods: Vec<String>,
+        allowed_path_prefixes: Vec<String>,
+    ) -> Result<Self, SecretError> {
+        let normalized_methods =
+            normalize_and_validate_methods(&allowed_methods).map_err(|(_, reason)| {
+                SecretError::InvalidScope {
+                    name: self.name.clone(),
+                    reason,
+                }
+            })?;
+        let validated_prefixes =
+            validate_path_prefixes(&allowed_path_prefixes).map_err(|(_, reason)| {
+                SecretError::InvalidScope {
+                    name: self.name.clone(),
+                    reason,
+                }
+            })?;
+        self.allowed_methods = normalized_methods;
+        self.allowed_path_prefixes = validated_prefixes;
+        Ok(self)
     }
 
     /// Logical name of this secret (for example `OPENAI_API_KEY`).
@@ -351,12 +413,61 @@ impl SecretBinding {
         self.targets
     }
 
+    /// Allowed HTTP methods for this secret (empty = all methods).
+    #[must_use]
+    pub fn allowed_methods(&self) -> &[String] {
+        &self.allowed_methods
+    }
+
+    /// Allowed URL path prefixes for this secret (empty = all paths).
+    #[must_use]
+    pub fn allowed_path_prefixes(&self) -> &[String] {
+        &self.allowed_path_prefixes
+    }
+
     /// Return `true` if this secret is authorized for injection on `target_host`.
     #[must_use]
     pub fn allows_host(&self, target_host: &str) -> bool {
         self.allowed_hosts
             .iter()
             .any(|pattern| pattern.matches_host(target_host))
+    }
+
+    /// Return `true` if this secret is authorized for HTTP `method`.
+    #[must_use]
+    pub fn allows_method(&self, method: &str) -> bool {
+        self.allows_method_opt(Some(method))
+    }
+
+    /// Return `true` if this secret is authorized for request `path` (query string stripped).
+    #[must_use]
+    pub fn allows_path(&self, path: &str) -> bool {
+        if self.allowed_path_prefixes.is_empty() {
+            return true;
+        }
+        let Ok(norm_path) = normalize_http_path(path) else {
+            return false;
+        };
+        self.allowed_path_prefixes
+            .iter()
+            .any(|prefix| path_matches_prefix(&norm_path, prefix))
+    }
+
+    fn allows_method_opt(&self, method: Option<&str>) -> bool {
+        if self.allowed_methods.is_empty() {
+            return true;
+        }
+        let Some(raw_method) = method else {
+            return false;
+        };
+        let Ok(upper) = normalize_and_validate_http_method(raw_method) else {
+            return false;
+        };
+        self.allowed_methods.iter().any(|m| m == &upper)
+    }
+
+    fn allows_scope_opt(&self, method: Option<&str>, path: &str) -> bool {
+        self.allows_method_opt(method) && self.allows_path(path)
     }
 }
 
@@ -368,6 +479,8 @@ impl fmt::Debug for SecretBinding {
             .field("secret", &"[REDACTED]")
             .field("allowed_hosts", &self.allowed_hosts)
             .field("targets", &self.targets)
+            .field("allowed_methods", &self.allowed_methods)
+            .field("allowed_path_prefixes", &self.allowed_path_prefixes)
             .finish()
     }
 }
@@ -446,6 +559,13 @@ impl fmt::Debug for SecretVault {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RequestScope<'a> {
+    host: &'a str,
+    method: Option<&'a str>,
+    raw_path: &'a str,
+}
+
 impl SecretVault {
     /// Create an empty vault with no registered secrets.
     #[must_use]
@@ -510,12 +630,42 @@ impl SecretVault {
     /// without mutating the request or materializing any real secret values.
     ///
     /// # Errors
-    /// Returns [`SecretInjectionError::HostMismatch`] or
-    /// [`SecretInjectionError::TargetDisallowed`] when [`PlaceholderMismatchAction::RejectRequest`]
-    /// is active and a placeholder violates host or component scope.
+    /// Returns [`SecretInjectionError::HostMismatch`],
+    /// [`SecretInjectionError::ScopeDenied`], or
+    /// [`SecretInjectionError::TargetDisallowed`] when a placeholder violates host, method/path
+    /// scope, or component scope.
     pub fn validate_request(
         &self,
         target_host: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+        body: &[u8],
+    ) -> Result<(), SecretInjectionError> {
+        self.validate_request_inner(target_host, None, headers, uri, body)
+    }
+
+    /// Validate an outbound HTTP request targeting `(target_host, method, uri)` for placeholder
+    /// host, method, path prefix, and component scope violations without mutating the request.
+    ///
+    /// # Errors
+    /// Returns [`SecretInjectionError::HostMismatch`],
+    /// [`SecretInjectionError::ScopeDenied`], or
+    /// [`SecretInjectionError::TargetDisallowed`] when a placeholder violates authorization.
+    pub fn validate_request_for_method(
+        &self,
+        target_host: &str,
+        method: &str,
+        headers: &HeaderMap,
+        uri: &Uri,
+        body: &[u8],
+    ) -> Result<(), SecretInjectionError> {
+        self.validate_request_inner(target_host, Some(method), headers, uri, body)
+    }
+
+    fn validate_request_inner(
+        &self,
+        target_host: &str,
+        method: Option<&str>,
         headers: &HeaderMap,
         uri: &Uri,
         body: &[u8],
@@ -526,17 +676,25 @@ impl SecretVault {
 
         let normalized_host =
             normalize_host(target_host).unwrap_or_else(|_| target_host.to_ascii_lowercase());
+        let raw_path = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let scope = RequestScope {
+            host: &normalized_host,
+            method,
+            raw_path,
+        };
 
-        self.validate_headers(matcher, &normalized_host, headers)?;
+        self.validate_headers(matcher, scope, headers)?;
         if let Some(pq) = uri.path_and_query() {
             self.validate_bytes(
                 matcher,
-                &normalized_host,
+                scope,
                 RequestLocation::Query,
                 pq.as_str().as_bytes(),
             )?;
         }
-        self.validate_bytes(matcher, &normalized_host, RequestLocation::Body, body)?;
+        self.validate_bytes(matcher, scope, RequestLocation::Body, body)?;
         Ok(())
     }
 
@@ -547,14 +705,45 @@ impl SecretVault {
     /// rejected or malformed request is never partially mutated with real secrets.
     ///
     /// # Errors
-    /// Returns [`SecretInjectionError::HostMismatch`] or
-    /// [`SecretInjectionError::TargetDisallowed`] when [`PlaceholderMismatchAction::RejectRequest`]
-    /// is active and a placeholder violates scope, or
-    /// [`SecretInjectionError::InvalidRewrittenHttp`] if substituting a secret produces invalid
-    /// HTTP framing.
+    /// Returns [`SecretInjectionError::HostMismatch`],
+    /// [`SecretInjectionError::ScopeDenied`],
+    /// [`SecretInjectionError::TargetDisallowed`], or
+    /// [`SecretInjectionError::InvalidRewrittenHttp`] if substituting a secret fails or violates
+    /// scope.
     pub fn inject_request(
         &self,
         target_host: &str,
+        headers: &mut HeaderMap,
+        uri: &mut Uri,
+        body: &mut Bytes,
+    ) -> Result<InjectionReport, SecretInjectionError> {
+        self.inject_request_inner(target_host, None, headers, uri, body)
+    }
+
+    /// Inspect an outbound HTTP request targeting `(target_host, method, uri)`, enforce per-secret
+    /// host, HTTP method, URL path prefix, and component authorization, and substitute authorized
+    /// placeholders with real secrets in-flight.
+    ///
+    /// # Errors
+    /// Returns [`SecretInjectionError::HostMismatch`],
+    /// [`SecretInjectionError::ScopeDenied`],
+    /// [`SecretInjectionError::TargetDisallowed`], or
+    /// [`SecretInjectionError::InvalidRewrittenHttp`].
+    pub fn inject_request_for_method(
+        &self,
+        target_host: &str,
+        method: &str,
+        headers: &mut HeaderMap,
+        uri: &mut Uri,
+        body: &mut Bytes,
+    ) -> Result<InjectionReport, SecretInjectionError> {
+        self.inject_request_inner(target_host, Some(method), headers, uri, body)
+    }
+
+    fn inject_request_inner(
+        &self,
+        target_host: &str,
+        method: Option<&str>,
         headers: &mut HeaderMap,
         uri: &mut Uri,
         body: &mut Bytes,
@@ -565,23 +754,26 @@ impl SecretVault {
 
         let normalized_host =
             normalize_host(target_host).unwrap_or_else(|_| target_host.to_ascii_lowercase());
+        let raw_path = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let scope = RequestScope {
+            host: &normalized_host,
+            method,
+            raw_path,
+        };
 
         // Phase 1: scan headers (including decoded Basic auth), URI path+query, and body.
-        self.validate_headers(matcher, &normalized_host, headers)?;
+        self.validate_headers(matcher, scope, headers)?;
         if let Some(pq) = uri.path_and_query() {
             self.validate_bytes(
                 matcher,
-                &normalized_host,
+                scope,
                 RequestLocation::Query,
                 pq.as_str().as_bytes(),
             )?;
         }
-        self.validate_bytes(
-            matcher,
-            &normalized_host,
-            RequestLocation::Body,
-            body.as_ref(),
-        )?;
+        self.validate_bytes(matcher, scope, RequestLocation::Body, body.as_ref())?;
 
         // Phase 2: prepare all authorized substitutions before mutating caller buffers.
         let mut injected = BTreeSet::new();
@@ -589,19 +781,14 @@ impl SecretVault {
 
         let new_headers = self.prepare_rewritten_headers(
             matcher,
-            &normalized_host,
+            scope,
             headers,
             &mut injected,
             &mut encoded_pairs,
         )?;
-        let new_uri = self.prepare_rewritten_uri(matcher, &normalized_host, uri, &mut injected)?;
+        let new_uri = self.prepare_rewritten_uri(matcher, scope, uri, &mut injected)?;
         let new_body = self
-            .replace_authorized(
-                matcher,
-                &normalized_host,
-                RequestLocation::Body,
-                body.as_ref(),
-            )
+            .replace_authorized(matcher, scope, RequestLocation::Body, body.as_ref())
             .map(|(rewritten, names)| {
                 injected.extend(names);
                 Bytes::from(rewritten)
@@ -783,14 +970,14 @@ impl SecretVault {
     fn validate_headers(
         &self,
         matcher: &AhoCorasick,
-        target_host: &str,
+        scope: RequestScope<'_>,
         headers: &HeaderMap,
     ) -> Result<(), SecretInjectionError> {
         for (name, value) in headers {
             let raw = value.as_bytes();
-            self.validate_bytes(matcher, target_host, RequestLocation::Headers, raw)?;
+            self.validate_bytes(matcher, scope, RequestLocation::Headers, raw)?;
             if let Some((_, decoded)) = decode_basic_auth_header(name, raw) {
-                self.validate_bytes(matcher, target_host, RequestLocation::Headers, &decoded)?;
+                self.validate_bytes(matcher, scope, RequestLocation::Headers, &decoded)?;
             }
         }
         Ok(())
@@ -799,20 +986,84 @@ impl SecretVault {
     fn validate_bytes(
         &self,
         matcher: &AhoCorasick,
-        target_host: &str,
+        scope: RequestScope<'_>,
         location: RequestLocation,
         haystack: &[u8],
     ) -> Result<(), SecretInjectionError> {
         for m in matcher.find_iter(haystack) {
             let binding = &self.bindings[m.pattern().as_usize()];
-            if !binding.allows_host(target_host) {
+            if !binding.allows_host(scope.host) {
                 if self.mismatch_action == PlaceholderMismatchAction::RejectRequest {
                     return Err(SecretInjectionError::HostMismatch {
                         secret_name: binding.name.clone(),
-                        target_host: target_host.to_owned(),
+                        target_host: scope.host.to_owned(),
                     });
                 }
                 continue;
+            }
+            // Secret method/path scope violations ALWAYS fail closed (403, never leave opaque or
+            // pass placeholder through).
+            if !binding.allowed_methods.is_empty() {
+                let Some(raw_method) = scope.method else {
+                    return Err(SecretInjectionError::ScopeDenied {
+                        secret_name: binding.name.clone(),
+                        target_host: scope.host.to_owned(),
+                        method: String::new(),
+                        path: sanitize_path_for_error(scope.raw_path),
+                        reason: "HTTP method required for method-scoped secret",
+                    });
+                };
+                let normalized_method =
+                    normalize_and_validate_http_method(raw_method).map_err(|reason| {
+                        SecretInjectionError::ScopeDenied {
+                            secret_name: binding.name.clone(),
+                            target_host: scope.host.to_owned(),
+                            method: raw_method.to_owned(),
+                            path: sanitize_path_for_error(scope.raw_path),
+                            reason,
+                        }
+                    })?;
+                if !binding
+                    .allowed_methods
+                    .iter()
+                    .any(|m| m == &normalized_method)
+                {
+                    return Err(SecretInjectionError::ScopeDenied {
+                        secret_name: binding.name.clone(),
+                        target_host: scope.host.to_owned(),
+                        method: normalized_method,
+                        path: sanitize_path_for_error(scope.raw_path),
+                        reason: "HTTP method not permitted by secret scope",
+                    });
+                }
+            }
+            if !binding.allowed_path_prefixes.is_empty() {
+                let method_str = scope
+                    .method
+                    .and_then(|m| normalize_and_validate_http_method(m).ok())
+                    .unwrap_or_default();
+                let norm_path = normalize_http_path(scope.raw_path).map_err(|reason| {
+                    SecretInjectionError::ScopeDenied {
+                        secret_name: binding.name.clone(),
+                        target_host: scope.host.to_owned(),
+                        method: method_str.clone(),
+                        path: sanitize_path_for_error(scope.raw_path),
+                        reason,
+                    }
+                })?;
+                if !binding
+                    .allowed_path_prefixes
+                    .iter()
+                    .any(|prefix| path_matches_prefix(&norm_path, prefix))
+                {
+                    return Err(SecretInjectionError::ScopeDenied {
+                        secret_name: binding.name.clone(),
+                        target_host: scope.host.to_owned(),
+                        method: method_str,
+                        path: norm_path,
+                        reason: "request path not permitted by secret scope",
+                    });
+                }
             }
             if !binding.targets.allows_location(location)
                 && self.mismatch_action == PlaceholderMismatchAction::RejectRequest
@@ -829,7 +1080,7 @@ impl SecretVault {
     fn prepare_rewritten_headers(
         &self,
         matcher: &AhoCorasick,
-        target_host: &str,
+        scope: RequestScope<'_>,
         headers: &HeaderMap,
         injected: &mut BTreeSet<String>,
         encoded_pairs: &mut Vec<EncodedScrubPair>,
@@ -839,12 +1090,8 @@ impl SecretVault {
         for (idx, (name, value)) in headers.iter().enumerate() {
             let raw = value.as_bytes();
             if let Some((prefix, decoded)) = decode_basic_auth_header(name, raw)
-                && let Some((rewritten, names)) = self.replace_authorized(
-                    matcher,
-                    target_host,
-                    RequestLocation::Headers,
-                    &decoded,
-                )
+                && let Some((rewritten, names)) =
+                    self.replace_authorized(matcher, scope, RequestLocation::Headers, &decoded)
             {
                 let original_b64 = BASE64_STD.encode(&decoded);
                 let real_b64 = BASE64_STD.encode(&rewritten);
@@ -894,7 +1141,7 @@ impl SecretVault {
             }
 
             if let Some((rewritten, names)) =
-                self.replace_authorized(matcher, target_host, RequestLocation::Headers, raw)
+                self.replace_authorized(matcher, scope, RequestLocation::Headers, raw)
             {
                 let hv = HeaderValue::from_bytes(&rewritten).map_err(|_| {
                     SecretInjectionError::InvalidRewrittenHttp {
@@ -922,7 +1169,7 @@ impl SecretVault {
     fn prepare_rewritten_uri(
         &self,
         matcher: &AhoCorasick,
-        target_host: &str,
+        scope: RequestScope<'_>,
         uri: &Uri,
         injected: &mut BTreeSet<String>,
     ) -> Result<Option<Uri>, SecretInjectionError> {
@@ -931,7 +1178,7 @@ impl SecretVault {
         };
         let Some((rewritten, names)) = self.replace_authorized(
             matcher,
-            target_host,
+            scope,
             RequestLocation::Query,
             pq.as_str().as_bytes(),
         ) else {
@@ -958,7 +1205,7 @@ impl SecretVault {
     fn replace_authorized(
         &self,
         matcher: &AhoCorasick,
-        target_host: &str,
+        scope: RequestScope<'_>,
         location: RequestLocation,
         input: &[u8],
     ) -> Option<(Vec<u8>, Vec<String>)> {
@@ -968,7 +1215,10 @@ impl SecretVault {
 
         for m in matcher.find_iter(input) {
             let binding = &self.bindings[m.pattern().as_usize()];
-            if !binding.allows_host(target_host) || !binding.targets.allows_location(location) {
+            if !binding.allows_host(scope.host)
+                || !binding.allows_scope_opt(scope.method, scope.raw_path)
+                || !binding.targets.allows_location(location)
+            {
                 continue;
             }
             let buf = out.get_or_insert_with(|| Vec::with_capacity(input.len() + 32));
@@ -1669,6 +1919,117 @@ mod tests {
                         "case {case_idx}: encoded secret pair leaked in header {hdr_name}"
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn scoped_secret_enforces_allowed_methods_and_path_prefixes_even_under_leave_opaque() {
+        let gh_ph = PlaceholderToken::generate();
+        let real_gh = "ghp_scopedSecretToken987654321";
+
+        let scoped_binding = SecretBinding::try_new_scoped(
+            "GITHUB_TOKEN",
+            gh_ph.clone(),
+            SecretValue::try_new("GITHUB_TOKEN", real_gh).expect("valid secret"),
+            vec!["api.github.com".parse().expect("valid host")],
+            InjectionTargets::headers_only(),
+            vec!["get".into(), "head".into()],
+            vec!["/repos/myorg".into()],
+        )
+        .expect("valid scoped binding");
+        assert_eq!(scoped_binding.allowed_methods(), &["GET", "HEAD"]);
+        assert_eq!(scoped_binding.allowed_path_prefixes(), &["/repos/myorg"]);
+
+        // Invalid scope is rejected.
+        assert!(matches!(
+            SecretBinding::try_new_scoped(
+                "BAD",
+                PlaceholderToken::generate(),
+                SecretValue::try_new("BAD", "val-12345678").expect("secret"),
+                vec!["api.github.com".parse().expect("host")],
+                InjectionTargets::headers_only(),
+                vec!["GET".into()],
+                vec!["repos/myorg".into()],
+            ),
+            Err(SecretError::InvalidScope { .. })
+        ));
+
+        for action in [
+            PlaceholderMismatchAction::RejectRequest,
+            PlaceholderMismatchAction::LeaveOpaque,
+        ] {
+            let mut builder = SecretVault::builder();
+            builder
+                .add_binding(scoped_binding.clone())
+                .mismatch_action(action);
+            let vault = builder.build().expect("vault");
+
+            // Matching GET /repos/myorg/pulls?state=open -> injects real secret.
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {gh_ph}")).expect("hdr"),
+            );
+            let mut uri: Uri = "/repos/myorg/pulls?state=open".parse().expect("uri");
+            let mut body = Bytes::new();
+            let report = vault
+                .inject_request_for_method(
+                    "api.github.com",
+                    "GET",
+                    &mut headers,
+                    &mut uri,
+                    &mut body,
+                )
+                .expect("matching method and path should inject");
+            assert_eq!(report.injected_secret_names, vec!["GITHUB_TOKEN"]);
+            assert_eq!(
+                headers.get(AUTHORIZATION).expect("auth"),
+                &format!("Bearer {real_gh}")
+            );
+
+            // Disallowed method POST /repos/myorg/issues -> ScopeDenied (never leaks or passes through!).
+            let mut post_headers = HeaderMap::new();
+            post_headers.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {gh_ph}")).expect("hdr"),
+            );
+            let mut post_uri: Uri = "/repos/myorg/issues".parse().expect("uri");
+            let mut post_body = Bytes::new();
+            let err = vault
+                .inject_request_for_method(
+                    "api.github.com",
+                    "POST",
+                    &mut post_headers,
+                    &mut post_uri,
+                    &mut post_body,
+                )
+                .expect_err("disallowed method must be rejected");
+            assert!(matches!(err, SecretInjectionError::ScopeDenied { .. }));
+            assert_eq!(
+                post_headers.get(AUTHORIZATION).expect("hdr"),
+                &format!("Bearer {gh_ph}")
+            );
+
+            // Disallowed path GET /repos/myorg-evil or traversal /repos/myorg/../other -> ScopeDenied.
+            for bad_path in ["/repos/myorg-evil", "/repos/myorg/../other", "/user"] {
+                let mut bad_headers = HeaderMap::new();
+                bad_headers.insert(
+                    AUTHORIZATION,
+                    HeaderValue::from_str(&format!("Bearer {gh_ph}")).expect("hdr"),
+                );
+                let mut bad_uri: Uri = bad_path.parse().expect("uri");
+                let mut bad_body = Bytes::new();
+                let err = vault
+                    .inject_request_for_method(
+                        "api.github.com",
+                        "GET",
+                        &mut bad_headers,
+                        &mut bad_uri,
+                        &mut bad_body,
+                    )
+                    .expect_err("disallowed path must be rejected");
+                assert!(matches!(err, SecretInjectionError::ScopeDenied { .. }));
             }
         }
     }

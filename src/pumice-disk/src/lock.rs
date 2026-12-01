@@ -22,6 +22,23 @@ impl DiskLock {
     /// Returns [`DiskError::Locked`] if another holder already owns the lock, or
     /// [`DiskError::UnsafePath`] / [`DiskError::Io`] on path or OS errors.
     pub fn try_acquire(lock_dir: &Path, lock_file_name: &str) -> Result<Self> {
+        Self::try_acquire_with_op(lock_dir, lock_file_name, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    /// Acquire a non-blocking shared advisory lock at `lock_dir/lock_file_name`.
+    ///
+    /// # Errors
+    /// Returns [`DiskError::Locked`] if an exclusive holder already owns the lock, or
+    /// [`DiskError::UnsafePath`] / [`DiskError::Io`] on path or OS errors.
+    pub fn try_acquire_shared(lock_dir: &Path, lock_file_name: &str) -> Result<Self> {
+        Self::try_acquire_with_op(lock_dir, lock_file_name, libc::LOCK_SH | libc::LOCK_NB)
+    }
+
+    fn try_acquire_with_op(
+        lock_dir: &Path,
+        lock_file_name: &str,
+        flock_op: libc::c_int,
+    ) -> Result<Self> {
         let path = resolve_single_child(lock_dir, lock_file_name)?;
         let file = OpenOptions::new()
             .create(true)
@@ -43,7 +60,7 @@ impl DiskLock {
         }
 
         // SAFETY: `file.as_raw_fd()` is an open file descriptor owned by `file`.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        let rc = unsafe { libc::flock(file.as_raw_fd(), flock_op) };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EWOULDBLOCK) {

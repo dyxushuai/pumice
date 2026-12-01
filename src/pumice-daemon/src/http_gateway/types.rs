@@ -64,8 +64,18 @@ impl HttpGatewayError {
     }
 
     #[must_use]
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "permission_denied", message)
+    }
+
+    #[must_use]
     pub fn not_found(message: impl Into<String>) -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    #[must_use]
+    pub fn conflict(code: &'static str, message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, message)
     }
 
     #[must_use]
@@ -79,6 +89,7 @@ impl From<tonic::Status> for HttpGatewayError {
         let (http_status, code) = match status.code() {
             Code::InvalidArgument => (StatusCode::BAD_REQUEST, "invalid_argument"),
             Code::Unauthenticated => (StatusCode::UNAUTHORIZED, "unauthenticated"),
+            Code::PermissionDenied => (StatusCode::FORBIDDEN, "permission_denied"),
             Code::NotFound => (StatusCode::NOT_FOUND, "not_found"),
             Code::AlreadyExists => (StatusCode::CONFLICT, "already_exists"),
             Code::FailedPrecondition => (StatusCode::PRECONDITION_FAILED, "failed_precondition"),
@@ -655,6 +666,10 @@ pub struct WorkspaceDiffEntryJson {
     pub new_kind: String,
     pub old_size: u64,
     pub new_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

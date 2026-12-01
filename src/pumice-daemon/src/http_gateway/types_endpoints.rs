@@ -372,6 +372,14 @@ pub struct MergeBackWorkspaceRequestJson {
     pub author_name: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub author_email: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub allow_high_risk_paths: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MergeSecurityWarningJson {
+    pub path: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -386,6 +394,8 @@ pub struct MergeBackWorkspaceResponseJson {
     pub non_conflicting_drift: Vec<WorkspaceDriftEntryJson>,
     pub git_branch: String,
     pub git_commit_oid: String,
+    #[serde(default)]
+    pub security_warnings: Vec<MergeSecurityWarningJson>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

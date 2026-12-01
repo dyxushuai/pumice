@@ -132,13 +132,15 @@ pub(crate) fn create_dir_chain_no_symlinks(
 
 /// Open an existing regular file under `canonical_root` for reading with `O_NOFOLLOW`.
 pub(crate) fn open_file_nofollow_read(canonical_root: &Path, rel: &RelPath) -> Result<File> {
-    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Reject)?;
     let full = canonical_root.join(rel.to_path_buf());
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&full)
-        .map_err(|e| CasError::io(format!("open file with O_NOFOLLOW {}", full.display()), e))?;
+    #[cfg(target_os = "linux")]
+    let file = match linux_openat2::open_file_beneath(canonical_root, rel)? {
+        Some(file) => file,
+        None => open_file_nofollow_read_fallback(canonical_root, rel, &full)?,
+    };
+    #[cfg(not(target_os = "linux"))]
+    let file = open_file_nofollow_read_fallback(canonical_root, rel, &full)?;
+
     let meta = file
         .metadata()
         .map_err(|e| CasError::io(format!("fstat {}", full.display()), e))?;
@@ -152,6 +154,25 @@ pub(crate) fn open_file_nofollow_read(canonical_root: &Path, rel: &RelPath) -> R
     Ok(file)
 }
 
+fn open_file_nofollow_read_fallback(
+    canonical_root: &Path,
+    rel: &RelPath,
+    full: &Path,
+) -> Result<File> {
+    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Reject)?;
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(full)
+        .map_err(|e| {
+            if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
+                CasError::UnsafePath(format!("O_NOFOLLOW rejected {}: {e}", full.display()))
+            } else {
+                CasError::io(format!("open file with O_NOFOLLOW {}", full.display()), e)
+            }
+        })
+}
+
 /// Atomically write a regular file under `canonical_root` using `O_NOFOLLOW` temp file + rename.
 pub(crate) fn write_file_atomic_nofollow(
     canonical_root: &Path,
@@ -160,13 +181,40 @@ pub(crate) fn write_file_atomic_nofollow(
     mode: EntryMode,
 ) -> Result<()> {
     ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Reject)?;
-    let parent_dir = match rel.parent() {
-        Some(parent) => create_dir_chain_no_symlinks(canonical_root, &parent)?,
+    let parent_rel = rel.parent();
+    let parent_dir = match parent_rel.as_ref() {
+        Some(parent) => create_dir_chain_no_symlinks(canonical_root, parent)?,
         None => canonical_root.to_path_buf(),
     };
     let target = parent_dir.join(rel.file_name());
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".pumice-cas-tmp-{}-{seq}", std::process::id());
 
-    if let Ok(meta) = fs::symlink_metadata(&target) {
+    #[cfg(target_os = "linux")]
+    if let Some(parent_fd) =
+        linux_openat2::open_parent_dir_beneath(canonical_root, parent_rel.as_ref())?
+    {
+        return linux_openat2::write_file_atomic_in_dir(
+            &parent_fd,
+            rel.file_name(),
+            &tmp_name,
+            content,
+            mode,
+            &target,
+        );
+    }
+
+    write_file_atomic_nofollow_fallback(&parent_dir, &target, &tmp_name, content, mode)
+}
+
+fn write_file_atomic_nofollow_fallback(
+    parent_dir: &Path,
+    target: &Path,
+    tmp_name: &str,
+    content: &[u8],
+    mode: EntryMode,
+) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
         if meta.file_type().is_symlink() {
             return Err(CasError::UnsafePath(format!(
                 "refusing to overwrite symlink {}",
@@ -181,8 +229,7 @@ pub(crate) fn write_file_atomic_nofollow(
         }
     }
 
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent_dir.join(format!(".pumice-cas-tmp-{}-{seq}", std::process::id()));
+    let tmp_path = parent_dir.join(tmp_name);
 
     let write_res = (|| -> Result<()> {
         let mut out = OpenOptions::new()
@@ -197,7 +244,7 @@ pub(crate) fn write_file_atomic_nofollow(
             .map_err(|e| CasError::io(format!("chmod temp file {}", tmp_path.display()), e))?;
         drop(out);
 
-        fs::rename(&tmp_path, &target).map_err(|e| {
+        fs::rename(&tmp_path, target).map_err(|e| {
             CasError::io(
                 format!(
                     "atomic rename {} -> {}",
@@ -445,12 +492,31 @@ pub(crate) fn ensure_dir_owner_writable(
 
 /// Remove a file, symlink, or empty directory under `canonical_root` without following symlinks.
 pub(crate) fn remove_path_nofollow(canonical_root: &Path, rel: &RelPath) -> Result<()> {
-    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Allow)?;
     let full = canonical_root.join(rel.to_path_buf());
-    match fs::symlink_metadata(&full) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent_rel = rel.parent();
+        match linux_openat2::open_parent_dir_beneath(canonical_root, parent_rel.as_ref()) {
+            Ok(Some(parent_fd)) => {
+                return linux_openat2::remove_path_in_dir(&parent_fd, rel.file_name(), &full);
+            }
+            Ok(None) => {}
+            Err(CasError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    remove_path_nofollow_fallback(canonical_root, rel, &full)
+}
+
+fn remove_path_nofollow_fallback(canonical_root: &Path, rel: &RelPath, full: &Path) -> Result<()> {
+    ensure_no_symlink_components(canonical_root, rel, LeafSymlinkCheck::Allow)?;
+    match fs::symlink_metadata(full) {
         Ok(meta) => {
             if meta.is_dir() && !meta.file_type().is_symlink() {
-                match fs::remove_dir(&full) {
+                match fs::remove_dir(full) {
                     Ok(()) => Ok(()),
                     Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => Ok(()),
                     Err(err) => Err(CasError::io(
@@ -459,7 +525,7 @@ pub(crate) fn remove_path_nofollow(canonical_root: &Path, rel: &RelPath) -> Resu
                     )),
                 }
             } else {
-                fs::remove_file(&full)
+                fs::remove_file(full)
                     .map_err(|e| CasError::io(format!("remove file {}", full.display()), e))
             }
         }
@@ -661,4 +727,430 @@ where
         }
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod linux_openat2 {
+    use std::ffi::CString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io::{self, Write};
+    use std::mem::{size_of, zeroed};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
+
+    use crate::error::{CasError, Result};
+    use crate::types::{EntryMode, RelPath};
+
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const RESOLVE_CONFINED: u64 = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS;
+
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+
+    fn cstr(value: &str) -> Result<CString> {
+        CString::new(value)
+            .map_err(|_| CasError::InvalidPath(format!("NUL byte in path component {value:?}")))
+    }
+
+    fn open_root_dir(canonical_root: &Path) -> Result<File> {
+        OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(canonical_root)
+            .map_err(|e| CasError::io(format!("open root dir {}", canonical_root.display()), e))
+    }
+
+    /// Safe wrapper around `SYS_openat2` enforcing `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`.
+    ///
+    /// Returns `Ok(None)` when the kernel returns `ENOSYS` so callers can fall back to the
+    /// component-wise `O_NOFOLLOW` walk on older/container kernels.
+    pub(super) fn openat2_beneath(
+        dir_fd: RawFd,
+        rel: &str,
+        flags: libc::c_int,
+    ) -> std::result::Result<Option<File>, io::Error> {
+        let c_rel = CString::new(rel).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in relative path")
+        })?;
+        let raw_flags = u32::try_from(flags)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid open flags"))?;
+        let how = OpenHow {
+            flags: u64::from(raw_flags),
+            mode: 0,
+            resolve: RESOLVE_CONFINED,
+        };
+        // SAFETY: `dir_fd` is an open directory descriptor, `c_rel` is NUL-terminated, and
+        // `how` points to an initialized `OpenHow` struct matching `size_of::<OpenHow>()`.
+        let ret = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir_fd,
+                c_rel.as_ptr(),
+                std::ptr::from_ref(&how),
+                size_of::<OpenHow>(),
+            )
+        };
+        if ret < 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOSYS) {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+        let fd = RawFd::try_from(ret)
+            .map_err(|_| io::Error::other("openat2 returned out-of-range file descriptor"))?;
+        // SAFETY: `openat2` succeeded and returned a newly owned fd opened with `O_CLOEXEC`.
+        let file = unsafe { File::from_raw_fd(fd) };
+        Ok(Some(file))
+    }
+
+    fn map_openat2_error(err: io::Error, context: &str, rel_desc: &str) -> CasError {
+        if matches!(
+            err.raw_os_error(),
+            Some(libc::ELOOP | libc::EXDEV | libc::ENOTDIR)
+        ) {
+            CasError::UnsafePath(format!("openat2 rejected {rel_desc}: {err}"))
+        } else {
+            CasError::io(context.to_owned(), err)
+        }
+    }
+
+    pub(super) fn open_file_beneath(canonical_root: &Path, rel: &RelPath) -> Result<Option<File>> {
+        let root_fd = open_root_dir(canonical_root)?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+        match openat2_beneath(root_fd.as_raw_fd(), rel.as_str(), flags) {
+            Ok(opt) => Ok(opt),
+            Err(err) => {
+                let full = canonical_root.join(rel.to_path_buf());
+                Err(map_openat2_error(
+                    err,
+                    &format!("open file with openat2 {}", full.display()),
+                    rel.as_str(),
+                ))
+            }
+        }
+    }
+
+    pub(super) fn open_parent_dir_beneath(
+        canonical_root: &Path,
+        parent: Option<&RelPath>,
+    ) -> Result<Option<File>> {
+        let root_fd = open_root_dir(canonical_root)?;
+        let Some(parent_rel) = parent else {
+            return Ok(Some(root_fd));
+        };
+        let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        match openat2_beneath(root_fd.as_raw_fd(), parent_rel.as_str(), flags) {
+            Ok(opt) => Ok(opt),
+            Err(err) => {
+                let full = canonical_root.join(parent_rel.to_path_buf());
+                Err(map_openat2_error(
+                    err,
+                    &format!("open parent dir with openat2 {}", full.display()),
+                    parent_rel.as_str(),
+                ))
+            }
+        }
+    }
+
+    fn fstatat_nofollow(
+        parent_fd: &File,
+        name: &CString,
+    ) -> std::result::Result<Option<libc::stat>, io::Error> {
+        // SAFETY: `libc::stat` is a plain C struct; zero-initialization before `fstatat` is valid.
+        let mut st: libc::stat = unsafe { zeroed() };
+        // SAFETY: `parent_fd` is an open directory fd, `name` is NUL-terminated, and `st` is valid
+        // writable memory for `libc::stat`.
+        let rc = unsafe {
+            libc::fstatat(
+                parent_fd.as_raw_fd(),
+                name.as_ptr(),
+                std::ptr::from_mut(&mut st),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            return Ok(Some(st));
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENOENT) {
+            Ok(None)
+        } else {
+            Err(err)
+        }
+    }
+
+    pub(super) fn write_file_atomic_in_dir(
+        parent_fd: &File,
+        leaf: &str,
+        tmp_name: &str,
+        content: &[u8],
+        mode: EntryMode,
+        target_display: &Path,
+    ) -> Result<()> {
+        let c_leaf = cstr(leaf)?;
+        let c_tmp = cstr(tmp_name)?;
+
+        match fstatat_nofollow(parent_fd, &c_leaf) {
+            Ok(Some(st)) => {
+                let kind = st.st_mode & libc::S_IFMT;
+                if kind == libc::S_IFLNK {
+                    return Err(CasError::UnsafePath(format!(
+                        "refusing to overwrite symlink {}",
+                        target_display.display()
+                    )));
+                }
+                if kind == libc::S_IFDIR {
+                    return Err(CasError::UnsafePath(format!(
+                        "refusing to overwrite directory with file at {}",
+                        target_display.display()
+                    )));
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(CasError::io(
+                    format!("stat target {}", target_display.display()),
+                    err,
+                ));
+            }
+        }
+
+        // SAFETY: `parent_fd` is an open directory fd and `c_tmp` is a valid NUL-terminated name.
+        let fd = unsafe {
+            libc::openat(
+                parent_fd.as_raw_fd(),
+                c_tmp.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(CasError::io(
+                format!("create temp file in {}", target_display.display()),
+                io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: `openat` succeeded and returned a newly owned fd opened with `O_CLOEXEC`.
+        let mut out = unsafe { File::from_raw_fd(fd) };
+
+        let write_res = (|| -> Result<()> {
+            out.write_all(content).map_err(|e| {
+                CasError::io(
+                    format!("write temp file for {}", target_display.display()),
+                    e,
+                )
+            })?;
+            out.set_permissions(fs::Permissions::from_mode(mode.bits()))
+                .map_err(|e| {
+                    CasError::io(
+                        format!("chmod temp file for {}", target_display.display()),
+                        e,
+                    )
+                })?;
+            drop(out);
+
+            // SAFETY: `parent_fd` is an open directory fd and both names are NUL-terminated.
+            let rc = unsafe {
+                libc::renameat(
+                    parent_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    parent_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                )
+            };
+            if rc != 0 {
+                return Err(CasError::io(
+                    format!("atomic rename to {}", target_display.display()),
+                    io::Error::last_os_error(),
+                ));
+            }
+            Ok(())
+        })();
+
+        if write_res.is_err() {
+            // SAFETY: Best-effort cleanup of temp file inside `parent_fd`.
+            unsafe {
+                let _ = libc::unlinkat(parent_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+            }
+        }
+        write_res
+    }
+
+    pub(super) fn remove_path_in_dir(
+        parent_fd: &File,
+        leaf: &str,
+        target_display: &Path,
+    ) -> Result<()> {
+        let c_leaf = cstr(leaf)?;
+        let st = match fstatat_nofollow(parent_fd, &c_leaf) {
+            Ok(Some(st)) => st,
+            Ok(None) => return Ok(()),
+            Err(err) => {
+                return Err(CasError::io(
+                    format!("inspect path for removal {}", target_display.display()),
+                    err,
+                ));
+            }
+        };
+
+        let is_dir = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR;
+        let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+        // SAFETY: `parent_fd` is an open directory fd and `c_leaf` is NUL-terminated.
+        let rc = unsafe { libc::unlinkat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        if is_dir
+            && (err.kind() == io::ErrorKind::DirectoryNotEmpty
+                || matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)))
+        {
+            return Ok(());
+        }
+        Err(CasError::io(
+            format!("remove path {}", target_display.display()),
+            err,
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn openat2_and_nofollow_helpers_enforce_beneath_and_no_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("ws");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir_all(root.join("sub")).expect("mkdir");
+        fs::write(&outside, b"secret").expect("write outside");
+        fs::write(root.join("sub/ok.txt"), b"ok").expect("write ok");
+        symlink(&outside, root.join("sub/link.txt")).expect("symlink leaf");
+        symlink(tmp.path(), root.join("esc_dir")).expect("symlink dir");
+
+        let canonical_root = canonicalize_root(&root).expect("canonical");
+
+        // Normal read works.
+        let mut f =
+            open_file_nofollow_read(&canonical_root, &RelPath::parse("sub/ok.txt").expect("rel"))
+                .expect("read ok.txt");
+        let mut content = String::new();
+        f.read_to_string(&mut content).expect("read string");
+        assert_eq!(content, "ok");
+
+        // Leaf symlink rejected.
+        let err = open_file_nofollow_read(
+            &canonical_root,
+            &RelPath::parse("sub/link.txt").expect("rel"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)), "err={err}");
+
+        // Intermediate symlink rejected.
+        let err = open_file_nofollow_read(
+            &canonical_root,
+            &RelPath::parse("esc_dir/outside.txt").expect("rel"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)), "err={err}");
+
+        // Raw openat2 rejects `..` escape beneath root (unless ENOSYS on ancient kernel).
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let root_fd = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(&canonical_root)
+                .expect("open root");
+            match linux_openat2::openat2_beneath(
+                root_fd.as_raw_fd(),
+                "../outside.txt",
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            ) {
+                Ok(Some(_)) => panic!("openat2 allowed ../outside.txt escape"),
+                Ok(None) => {} // ENOSYS fallback environment
+                Err(err) => assert_eq!(err.raw_os_error(), Some(libc::EXDEV)),
+            }
+        }
+
+        // Atomic write + remove roundtrip, and refusing symlink overwrite.
+        let new_rel = RelPath::parse("sub/new.txt").expect("rel");
+        write_file_atomic_nofollow(&canonical_root, &new_rel, b"v1", EntryMode::from_raw(0o640))
+            .expect("atomic write");
+        assert_eq!(
+            fs::read_to_string(canonical_root.join("sub/new.txt")).expect("read new"),
+            "v1"
+        );
+        remove_path_nofollow(&canonical_root, &new_rel).expect("remove new");
+        assert!(!canonical_root.join("sub/new.txt").exists());
+
+        let err = write_file_atomic_nofollow(
+            &canonical_root,
+            &RelPath::parse("sub/link.txt").expect("rel"),
+            b"overwrite",
+            EntryMode::regular_default(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)), "err={err}");
+
+        // Opening a directory as a regular file must fail-closed.
+        let err = open_file_nofollow_read(&canonical_root, &RelPath::parse("sub").expect("rel"))
+            .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)), "err={err}");
+
+        // Removing a non-existent nested path is a no-op; removing a symlink unlinks only the link.
+        remove_path_nofollow(
+            &canonical_root,
+            &RelPath::parse("missing/nested.txt").expect("rel"),
+        )
+        .expect("remove missing");
+        symlink(&outside, canonical_root.join("top_link")).expect("top link");
+        remove_path_nofollow(&canonical_root, &RelPath::parse("top_link").expect("rel"))
+            .expect("remove top_link");
+        assert!(outside.exists(), "outside target must remain untouched");
+        assert!(!canonical_root.join("top_link").exists());
+
+        // Exercise ENOSYS fallback helpers directly to verify parity with openat2 path.
+        let fb_rel = RelPath::parse("sub/fallback.txt").expect("rel");
+        let fb_parent = canonical_root.join("sub");
+        let fb_target = fb_parent.join("fallback.txt");
+        write_file_atomic_nofollow_fallback(
+            &fb_parent,
+            &fb_target,
+            ".tmp-fb-test",
+            b"fallback-v1",
+            EntryMode::from_raw(0o640),
+        )
+        .expect("fallback write");
+        let mut fb_file = open_file_nofollow_read_fallback(&canonical_root, &fb_rel, &fb_target)
+            .expect("fallback read");
+        let mut fb_text = String::new();
+        fb_file.read_to_string(&mut fb_text).expect("read fallback");
+        assert_eq!(fb_text, "fallback-v1");
+        remove_path_nofollow_fallback(&canonical_root, &fb_rel, &fb_target)
+            .expect("fallback remove");
+        assert!(!fb_target.exists());
+
+        let err = open_file_nofollow_read_fallback(
+            &canonical_root,
+            &RelPath::parse("sub/link.txt").expect("rel"),
+            &canonical_root.join("sub/link.txt"),
+        )
+        .unwrap_err();
+        assert!(matches!(err, CasError::UnsafePath(_)), "err={err}");
+    }
 }

@@ -19,6 +19,7 @@ use crate::types::{
 
 const DISKS_DIR: &str = "disks";
 const SNAPSHOTS_DIR: &str = "snapshots";
+const CACHE_BASES_DIR: &str = "cache-bases";
 const LOCKS_DIR: &str = "locks";
 
 /// Host-side persistent workspace disk tier supporting sparse ext4 images, `FICLONE`
@@ -28,6 +29,7 @@ pub struct DiskStore<F = MkfsExt4Formatter> {
     root: PathBuf,
     disks_dir: PathBuf,
     snapshots_dir: PathBuf,
+    cache_bases_dir: PathBuf,
     locks_dir: PathBuf,
     config: DiskStoreConfig,
     formatter: F,
@@ -57,12 +59,14 @@ impl<F: DiskFormatter> DiskStore<F> {
         let root = canonicalize_or_create_root(root.as_ref())?;
         let disks_dir = ensure_subdir_nofollow(&root, DISKS_DIR)?;
         let snapshots_dir = ensure_subdir_nofollow(&root, SNAPSHOTS_DIR)?;
+        let cache_bases_dir = ensure_subdir_nofollow(&root, CACHE_BASES_DIR)?;
         let locks_dir = ensure_subdir_nofollow(&root, LOCKS_DIR)?;
 
         Ok(Self {
             root,
             disks_dir,
             snapshots_dir,
+            cache_bases_dir,
             locks_dir,
             config,
             formatter,
@@ -262,12 +266,13 @@ impl<F: DiskFormatter> DiskStore<F> {
         file_usage(&path, self.config.max_total_allocated_bytes)
     }
 
-    /// Sum physical allocated bytes (`st_blocks * 512`) across all disks and snapshots in store.
+    /// Sum physical allocated bytes (`st_blocks * 512`) across disks, snapshots, and cache bases.
     ///
     /// # Errors
     /// Returns [`DiskError::UnsafePath`] or [`DiskError::Io`].
     pub fn total_allocated_bytes(&self) -> Result<u64> {
         let mut total = sum_dir_allocated_bytes(&self.disks_dir)?;
+        total = total.saturating_add(sum_dir_allocated_bytes(&self.cache_bases_dir)?);
         for entry in fs::read_dir(&self.snapshots_dir).map_err(|e| {
             DiskError::io(
                 format!("reading snapshots dir {}", self.snapshots_dir.display()),
@@ -405,7 +410,15 @@ impl<F: DiskFormatter> DiskStore<F> {
         DiskLock::try_acquire(&self.locks_dir, &lock_name)
     }
 
-    fn validated_disk_path(&self, id: &DiskId) -> Result<PathBuf> {
+    pub(crate) fn cache_bases_dir(&self) -> &Path {
+        &self.cache_bases_dir
+    }
+
+    pub(crate) fn locks_dir(&self) -> &Path {
+        &self.locks_dir
+    }
+
+    pub(crate) fn validated_disk_path(&self, id: &DiskId) -> Result<PathBuf> {
         resolve_single_child(&self.disks_dir, &format!("{}.raw", id.as_str()))
     }
 
@@ -495,7 +508,7 @@ impl<F: DiskFormatter> DiskStore<F> {
         })
     }
 
-    fn check_total_quota(&self, latest_logical: u64) -> Result<()> {
+    pub(crate) fn check_total_quota(&self, latest_logical: u64) -> Result<()> {
         if let Some(limit) = self.config.max_total_allocated_bytes {
             let total = self.total_allocated_bytes()?;
             if total > limit {
@@ -532,7 +545,7 @@ fn sum_dir_allocated_bytes(dir: &Path) -> Result<u64> {
     Ok(total)
 }
 
-fn remove_regular_nofollow(path: &Path) -> Result<()> {
+pub(crate) fn remove_regular_nofollow(path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {

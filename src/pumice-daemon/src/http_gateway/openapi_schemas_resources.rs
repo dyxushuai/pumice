@@ -384,6 +384,8 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 ("new_kind", str_s()),
                 ("old_size", int_s()),
                 ("new_size", int_s()),
+                ("old_digest", str_s()),
+                ("new_digest", str_s()),
             ],
             &[],
         ),
@@ -546,6 +548,13 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
         ),
     );
     s.insert(
+        "MergeSecurityWarning".into(),
+        obj_schema(
+            vec![("path", str_s()), ("reason", str_s())],
+            &["path", "reason"],
+        ),
+    );
+    s.insert(
         "MergeBackWorkspaceRequest".into(),
         obj_schema(
             vec![
@@ -561,6 +570,7 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 ("commit_message", str_s()),
                 ("author_name", str_s()),
                 ("author_email", str_s()),
+                ("allow_high_risk_paths", bool_s()),
             ],
             &["base_ref", "target_ref", "host_dir"],
         ),
@@ -585,6 +595,10 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 ),
                 ("git_branch", str_s()),
                 ("git_commit_oid", str_s()),
+                (
+                    "security_warnings",
+                    json!({"type": "array", "items": ref_s("MergeSecurityWarning")}),
+                ),
             ],
             &[],
         ),
@@ -661,6 +675,173 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
                 "bytes_written",
                 "sha256",
             ],
+        ),
+    );
+    s.insert(
+        "MintAgentTokenRequest".into(),
+        obj_schema(
+            vec![
+                ("sandbox_id", json!({"type": ["string", "null"]})),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("ttl_secs", json!({"type": ["integer", "null"]})),
+            ],
+            &[],
+        ),
+    );
+    s.insert(
+        "MintAgentTokenResponse".into(),
+        obj_schema(
+            vec![
+                ("token_id", str_s()),
+                ("token", str_s()),
+                ("sandbox_id", json!({"type": ["string", "null"]})),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("created_at_unix_ms", int_s()),
+                ("expires_at_unix_ms", json!({"type": ["integer", "null"]})),
+            ],
+            &["token_id", "token", "created_at_unix_ms"],
+        ),
+    );
+    s.insert(
+        "AgentTokenInfo".into(),
+        obj_schema(
+            vec![
+                ("token_id", str_s()),
+                ("sandbox_id", json!({"type": ["string", "null"]})),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("created_at_unix_ms", int_s()),
+                ("expires_at_unix_ms", json!({"type": ["integer", "null"]})),
+                ("expired", bool_s()),
+            ],
+            &["token_id", "created_at_unix_ms", "expired"],
+        ),
+    );
+    s.insert(
+        "ListAgentTokensResponse".into(),
+        obj_schema(
+            vec![(
+                "tokens",
+                json!({"type": "array", "items": ref_s("AgentTokenInfo")}),
+            )],
+            &["tokens"],
+        ),
+    );
+    s.insert(
+        "CasMissingBlobsRequest".into(),
+        obj_schema(vec![("digests", str_arr_s())], &["digests"]),
+    );
+    s.insert(
+        "CasMissingBlobsResponse".into(),
+        obj_schema(vec![("missing", str_arr_s())], &["missing"]),
+    );
+    s.insert(
+        "CasPutBlobResponse".into(),
+        obj_schema(
+            vec![("digest", str_s()), ("size", int_s())],
+            &["digest", "size"],
+        ),
+    );
+    s.insert(
+        "CasFlatEntry".into(),
+        obj_schema(
+            vec![
+                ("kind", enum_s(&["file", "symlink", "dir"])),
+                ("digest", str_s()),
+                ("size", int_s()),
+                ("mode", int_s()),
+                ("target", str_s()),
+            ],
+            &["kind"],
+        ),
+    );
+    s.insert(
+        "CasCommitRequest".into(),
+        obj_schema(
+            vec![
+                ("branch", str_s()),
+                (
+                    "entries",
+                    json!({"type": "object", "additionalProperties": ref_s("CasFlatEntry")}),
+                ),
+                ("message", str_s()),
+                ("author", str_s()),
+            ],
+            &["branch", "entries"],
+        ),
+    );
+    s.insert(
+        "CasCommitResponse".into(),
+        obj_schema(
+            vec![
+                ("branch", str_s()),
+                ("commit_id", str_s()),
+                ("tree_id", str_s()),
+                ("file_count", int_s()),
+                ("dir_count", int_s()),
+                ("symlink_count", int_s()),
+                ("total_bytes", int_s()),
+                ("deduplicated_blobs", int_s()),
+            ],
+            &["branch", "commit_id", "tree_id"],
+        ),
+    );
+    s.insert(
+        "CasExportDeltaRequest".into(),
+        obj_schema(
+            vec![
+                ("base_commit", json!({"type": ["string", "null"]})),
+                ("base_branch", json!({"type": ["string", "null"]})),
+                ("target_branch", str_s()),
+            ],
+            &["target_branch"],
+        ),
+    );
+    s.insert(
+        "CasExportDeltaResponse".into(),
+        obj_schema(
+            vec![
+                ("base_tree", str_s()),
+                ("target_tree", str_s()),
+                ("target_commit_id", str_s()),
+                ("compression", str_s()),
+                ("archive_b64", str_s()),
+                ("deletes", str_arr_s()),
+                ("unchanged_entries", int_s()),
+                ("unchanged_bytes", int_s()),
+                ("transfer_bytes", int_s()),
+            ],
+            &[
+                "base_tree",
+                "target_tree",
+                "target_commit_id",
+                "compression",
+                "archive_b64",
+                "deletes",
+            ],
+        ),
+    );
+    s.insert(
+        "McpJsonRpcRequest".into(),
+        obj_schema(
+            vec![
+                ("jsonrpc", str_s()),
+                ("id", json!({})),
+                ("method", str_s()),
+                ("params", json!({"type": "object"})),
+            ],
+            &["jsonrpc", "method"],
+        ),
+    );
+    s.insert(
+        "McpJsonRpcResponse".into(),
+        obj_schema(
+            vec![
+                ("jsonrpc", str_s()),
+                ("id", json!({})),
+                ("result", json!({})),
+                ("error", json!({"type": "object"})),
+            ],
+            &["jsonrpc"],
         ),
     );
 }

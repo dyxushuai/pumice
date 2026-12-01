@@ -64,6 +64,22 @@ pub enum AuditDecision {
         /// Short denial reason.
         reason: String,
     },
+    /// Request was denied by L7 HTTP capability policy (method/path or read-only host).
+    CapabilityDenied {
+        /// Normalized request path (query string stripped).
+        path: String,
+        /// Short denial reason.
+        reason: String,
+    },
+    /// Request was denied because a registered secret placeholder violated method or path scope.
+    SecretScopeDenied {
+        /// Secret name whose placeholder was caught.
+        secret_name: String,
+        /// Normalized request path (query string stripped).
+        path: String,
+        /// Short denial reason.
+        reason: String,
+    },
     /// Request was malformed (for example Host-header smuggling or unsupported scheme).
     RejectedMalformed {
         /// Short validation failure reason.
@@ -214,6 +230,33 @@ impl AuditSink for TracingAuditSink {
                     secret_name = %secret_name,
                     reason = %reason,
                     "proxy blocked secret exfiltration attempt"
+                );
+            }
+            AuditDecision::CapabilityDenied { path, reason } => {
+                warn!(
+                    sandbox_id = %event.sandbox_id,
+                    method = %event.method,
+                    target_host = %event.target_host,
+                    target_port = event.target_port,
+                    path = %path,
+                    reason = %reason,
+                    "proxy denied request by L7 HTTP capability policy"
+                );
+            }
+            AuditDecision::SecretScopeDenied {
+                secret_name,
+                path,
+                reason,
+            } => {
+                warn!(
+                    sandbox_id = %event.sandbox_id,
+                    method = %event.method,
+                    target_host = %event.target_host,
+                    target_port = event.target_port,
+                    secret_name = %secret_name,
+                    path = %path,
+                    reason = %reason,
+                    "proxy blocked secret injection outside allowed method/path scope"
                 );
             }
             AuditDecision::RejectedMalformed { reason } => {

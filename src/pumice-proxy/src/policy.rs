@@ -625,12 +625,247 @@ pub enum PolicyDecision {
     },
 }
 
+/// L7 HTTP capability rule restricting allowed HTTP methods and URL path prefixes for a host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HttpCapabilityRule {
+    /// Target host or CIDR pattern to which this capability rule applies.
+    pub host: HostPattern,
+    /// Non-empty list of allowed HTTP methods (normalized to uppercase ASCII, e.g. `GET`, `HEAD`).
+    pub methods: Vec<String>,
+    /// Allowed URL path prefixes (each starting with `/`). Empty permits any path on the host.
+    #[serde(default)]
+    pub path_prefixes: Vec<String>,
+}
+
+impl HttpCapabilityRule {
+    /// Construct and validate an [`HttpCapabilityRule`], normalizing `methods` to uppercase ASCII.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidCapabilityRule`] if `methods` is empty, contains an invalid
+    /// HTTP method token, or any entry in `path_prefixes` does not start with `/`.
+    pub fn try_new(
+        host: HostPattern,
+        methods: Vec<String>,
+        path_prefixes: Vec<String>,
+    ) -> Result<Self, PolicyError> {
+        Self {
+            host,
+            methods,
+            path_prefixes,
+        }
+        .validated()
+    }
+
+    /// Validate and normalize an existing [`HttpCapabilityRule`].
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidCapabilityRule`] if `methods` is empty, contains an invalid
+    /// HTTP method token, or any entry in `path_prefixes` is invalid.
+    pub fn validated(self) -> Result<Self, PolicyError> {
+        if self.methods.is_empty() {
+            return Err(PolicyError::InvalidCapabilityRule {
+                input: self.host.to_string(),
+                reason: "capability rule must specify at least one HTTP method",
+            });
+        }
+        let normalized_methods = normalize_and_validate_methods(&self.methods)
+            .map_err(|(input, reason)| PolicyError::InvalidCapabilityRule { input, reason })?;
+        let validated_prefixes = validate_path_prefixes(&self.path_prefixes)
+            .map_err(|(input, reason)| PolicyError::InvalidCapabilityRule { input, reason })?;
+        Ok(Self {
+            host: self.host,
+            methods: normalized_methods,
+            path_prefixes: validated_prefixes,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawHttpCapabilityRule {
+    host: HostPattern,
+    methods: Vec<String>,
+    #[serde(default)]
+    path_prefixes: Vec<String>,
+}
+
+impl<'de> Deserialize<'de> for HttpCapabilityRule {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = RawHttpCapabilityRule::deserialize(deserializer)?;
+        Self::try_new(raw.host, raw.methods, raw.path_prefixes).map_err(serde::de::Error::custom)
+    }
+}
+
+const fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+pub(crate) fn normalize_and_validate_http_method(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() {
+        return Err("HTTP method cannot be empty");
+    }
+    if !raw.bytes().all(is_http_token_byte) {
+        return Err("HTTP method contains invalid token characters");
+    }
+    Ok(raw.to_ascii_uppercase())
+}
+
+pub(crate) fn normalize_and_validate_methods(
+    methods: &[String],
+) -> Result<Vec<String>, (String, &'static str)> {
+    let mut normalized = Vec::with_capacity(methods.len());
+    for m in methods {
+        let upper = normalize_and_validate_http_method(m).map_err(|reason| (m.clone(), reason))?;
+        if !normalized.contains(&upper) {
+            normalized.push(upper);
+        }
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn validate_path_prefix(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || !raw.starts_with('/') {
+        return Err("path prefix must start with `/`");
+    }
+    if raw.bytes().any(|b| {
+        b == b'\\' || b == b'?' || b == b'#' || b.is_ascii_control() || b.is_ascii_whitespace()
+    }) {
+        return Err("path prefix contains disallowed characters");
+    }
+    if raw.contains("//") {
+        return Err("path prefix must not contain empty `//` segments");
+    }
+    for seg in raw.split('/').skip(1) {
+        if seg == "." || seg == ".." {
+            return Err("path prefix must be normalized without `.` or `..` segments");
+        }
+    }
+    Ok(raw.to_owned())
+}
+
+pub(crate) fn validate_path_prefixes(
+    prefixes: &[String],
+) -> Result<Vec<String>, (String, &'static str)> {
+    let mut validated = Vec::with_capacity(prefixes.len());
+    for prefix in prefixes {
+        let p = validate_path_prefix(prefix).map_err(|reason| (prefix.clone(), reason))?;
+        if !validated.contains(&p) {
+            validated.push(p);
+        }
+    }
+    Ok(validated)
+}
+
+pub(crate) fn sanitize_path_for_error(raw: &str) -> String {
+    raw.split(['?', '#']).next().unwrap_or("/").to_owned()
+}
+
+pub(crate) fn normalize_http_path(raw: &str) -> Result<String, &'static str> {
+    let path_only = raw.split(['?', '#']).next().unwrap_or(raw);
+    if path_only.is_empty() || !path_only.starts_with('/') {
+        return Err("request path must start with `/`");
+    }
+    if path_only
+        .bytes()
+        .any(|b| b == b'\\' || b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Err("request path contains disallowed characters");
+    }
+
+    let mut segments: Vec<&str> = Vec::new();
+    let mut trailing_slash = path_only.ends_with('/');
+
+    for seg in path_only.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if (lower.contains("%2f") || lower.contains("%5c"))
+            && (lower.contains('.') || lower.contains("%2e"))
+        {
+            return Err("request path contains encoded traversal sequence");
+        }
+        let dot_decoded = lower.replace("%2e", ".");
+        if dot_decoded.contains(';') || dot_decoded.contains("%3b") {
+            let matrix_base = dot_decoded
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .split("%3b")
+                .next()
+                .unwrap_or("");
+            if dot_decoded != matrix_base && (matrix_base == "." || matrix_base == "..") {
+                return Err("request path contains matrix-parameter traversal sequence");
+            }
+        }
+        if dot_decoded == "." {
+            trailing_slash = true;
+            continue;
+        }
+        if dot_decoded == ".." {
+            if segments.pop().is_none() {
+                return Err("request path traverses above root");
+            }
+            trailing_slash = true;
+            continue;
+        }
+        segments.push(seg);
+        trailing_slash = path_only.ends_with('/');
+    }
+
+    if segments.is_empty() {
+        return Ok("/".to_owned());
+    }
+    let mut out = String::with_capacity(path_only.len());
+    for seg in &segments {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    Ok(out)
+}
+
+pub(crate) fn path_matches_prefix(normalized_path: &str, prefix: &str) -> bool {
+    if prefix == "/" {
+        return normalized_path.starts_with('/');
+    }
+    if prefix.ends_with('/') {
+        normalized_path.starts_with(prefix)
+    } else {
+        normalized_path == prefix
+            || normalized_path
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+}
+
 /// Default-deny outbound egress policy for a sandbox.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EgressPolicy {
     rules: Vec<AllowRule>,
     private_ip_policy: PrivateIpPolicy,
     connect_mode: ConnectMode,
+    capabilities: Vec<HttpCapabilityRule>,
+    read_only_hosts: Vec<HostPattern>,
 }
 
 impl Default for EgressPolicy {
@@ -647,6 +882,8 @@ impl EgressPolicy {
             rules: Vec::new(),
             private_ip_policy: PrivateIpPolicy::BlockAll,
             connect_mode: ConnectMode::Allowed,
+            capabilities: Vec::new(),
+            read_only_hosts: Vec::new(),
         }
     }
 
@@ -672,6 +909,112 @@ impl EgressPolicy {
     #[must_use]
     pub fn connect_mode(&self) -> ConnectMode {
         self.connect_mode
+    }
+
+    /// Return the configured L7 HTTP capability rules.
+    #[must_use]
+    pub fn capabilities(&self) -> &[HttpCapabilityRule] {
+        &self.capabilities
+    }
+
+    /// Return the configured read-only host patterns (restricted to `GET` and `HEAD`).
+    #[must_use]
+    pub fn read_only_hosts(&self) -> &[HostPattern] {
+        &self.read_only_hosts
+    }
+
+    /// Enforce L7 HTTP capability restrictions (`read_only_hosts` and `capabilities`) for an
+    /// outbound HTTP or MITM HTTPS request.
+    ///
+    /// If neither `read_only_hosts` nor `capabilities` matches `host`, existing host-allowlist
+    /// behavior is preserved and `Ok(())` is returned.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidHostPattern`] if `host` is malformed, or
+    /// [`PolicyError::CapabilityDenied`] if the request violates `read_only_hosts` or a matching
+    /// [`HttpCapabilityRule`].
+    pub fn check_http_capability(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+    ) -> Result<(), PolicyError> {
+        let normalized_host = normalize_host(host)?;
+        let normalized_method = normalize_and_validate_http_method(method).map_err(|reason| {
+            PolicyError::CapabilityDenied {
+                host: normalized_host.clone(),
+                method: method.to_owned(),
+                path: sanitize_path_for_error(path),
+                reason,
+            }
+        })?;
+
+        if self
+            .read_only_hosts
+            .iter()
+            .any(|pattern| pattern.matches_host(&normalized_host))
+            && !matches!(normalized_method.as_str(), "GET" | "HEAD")
+        {
+            return Err(PolicyError::CapabilityDenied {
+                host: normalized_host,
+                method: normalized_method,
+                path: sanitize_path_for_error(path),
+                reason: "host is restricted to read-only methods (GET, HEAD)",
+            });
+        }
+
+        let matching_rules: Vec<&HttpCapabilityRule> = self
+            .capabilities
+            .iter()
+            .filter(|rule| rule.host.matches_host(&normalized_host))
+            .collect();
+        if matching_rules.is_empty() {
+            return Ok(());
+        }
+
+        let method_rules: Vec<&&HttpCapabilityRule> = matching_rules
+            .iter()
+            .filter(|rule| rule.methods.iter().any(|m| m == &normalized_method))
+            .collect();
+        if method_rules.is_empty() {
+            return Err(PolicyError::CapabilityDenied {
+                host: normalized_host,
+                method: normalized_method,
+                path: sanitize_path_for_error(path),
+                reason: "HTTP method not permitted by capability policy",
+            });
+        }
+
+        if method_rules
+            .iter()
+            .any(|rule| rule.path_prefixes.is_empty())
+        {
+            return Ok(());
+        }
+
+        let norm_path =
+            normalize_http_path(path).map_err(|reason| PolicyError::CapabilityDenied {
+                host: normalized_host.clone(),
+                method: normalized_method.clone(),
+                path: sanitize_path_for_error(path),
+                reason,
+            })?;
+
+        let path_allowed = method_rules.iter().any(|rule| {
+            rule.path_prefixes
+                .iter()
+                .any(|prefix| path_matches_prefix(&norm_path, prefix))
+        });
+        if path_allowed {
+            Ok(())
+        } else {
+            Err(PolicyError::CapabilityDenied {
+                host: normalized_host,
+                method: normalized_method,
+                path: norm_path,
+                reason: "request path not permitted by capability policy",
+            })
+        }
     }
 
     /// Evaluate a requested host and port BEFORE performing DNS resolution.
@@ -786,6 +1129,8 @@ pub struct EgressPolicyBuilder {
     rules: Vec<AllowRule>,
     private_ip_policy: PrivateIpPolicy,
     connect_mode: ConnectMode,
+    capabilities: Vec<HttpCapabilityRule>,
+    read_only_hosts: Vec<HostPattern>,
 }
 
 impl EgressPolicyBuilder {
@@ -832,6 +1177,44 @@ impl EgressPolicyBuilder {
         self
     }
 
+    /// Restrict a host pattern to read-only HTTP methods (`GET` and `HEAD`).
+    pub fn read_only_host(&mut self, host: HostPattern) -> &mut Self {
+        self.read_only_hosts.push(host);
+        self
+    }
+
+    /// Restrict multiple host patterns to read-only HTTP methods (`GET` and `HEAD`).
+    pub fn read_only_hosts<I>(&mut self, hosts: I) -> &mut Self
+    where
+        I: IntoIterator<Item = HostPattern>,
+    {
+        self.read_only_hosts.extend(hosts);
+        self
+    }
+
+    /// Validate and add an L7 [`HttpCapabilityRule`].
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidCapabilityRule`] if the rule is invalid.
+    pub fn capability(&mut self, rule: HttpCapabilityRule) -> Result<&mut Self, PolicyError> {
+        self.capabilities.push(rule.validated()?);
+        Ok(self)
+    }
+
+    /// Validate and add multiple L7 [`HttpCapabilityRule`]s.
+    ///
+    /// # Errors
+    /// Returns [`PolicyError::InvalidCapabilityRule`] on the first invalid rule.
+    pub fn capabilities<I>(&mut self, rules: I) -> Result<&mut Self, PolicyError>
+    where
+        I: IntoIterator<Item = HttpCapabilityRule>,
+    {
+        for rule in rules {
+            self.capability(rule)?;
+        }
+        Ok(self)
+    }
+
     /// Finalize the [`EgressPolicy`].
     #[must_use]
     pub fn build(&self) -> EgressPolicy {
@@ -839,6 +1222,8 @@ impl EgressPolicyBuilder {
             rules: self.rules.clone(),
             private_ip_policy: self.private_ip_policy,
             connect_mode: self.connect_mode,
+            capabilities: self.capabilities.clone(),
+            read_only_hosts: self.read_only_hosts.clone(),
         }
     }
 }
@@ -992,5 +1377,240 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn http_capability_rule_validates_and_normalizes_methods_and_prefixes() {
+        let rule = HttpCapabilityRule::try_new(
+            "api.github.com".parse().expect("valid host"),
+            vec!["get".into(), "head".into(), "GET".into()],
+            vec!["/repos/org".into()],
+        )
+        .expect("valid rule");
+        assert_eq!(rule.methods, vec!["GET", "HEAD"]);
+        assert_eq!(rule.path_prefixes, vec!["/repos/org"]);
+
+        // Serde round-trip normalizes lowercase methods on deserialize.
+        let parsed: HttpCapabilityRule = serde_json::from_value(serde_json::json!({
+            "host": "*.github.com",
+            "methods": ["get", "post"],
+            "path_prefixes": ["/repos/myorg"]
+        }))
+        .expect("deserialize capability rule");
+        assert_eq!(parsed.methods, vec!["GET", "POST"]);
+
+        // Rejects empty methods.
+        assert!(matches!(
+            HttpCapabilityRule::try_new(
+                "api.github.com".parse().expect("host"),
+                vec![],
+                vec!["/repos".into()],
+            ),
+            Err(PolicyError::InvalidCapabilityRule { .. })
+        ));
+
+        // Rejects invalid method token & path prefix not starting with `/`.
+        for bad_methods in [
+            vec!["".into()],
+            vec!["GET POST".into()],
+            vec!["G\nET".into()],
+        ] {
+            HttpCapabilityRule::try_new(
+                "api.github.com".parse().expect("host"),
+                bad_methods,
+                vec![],
+            )
+            .expect_err("invalid method must be rejected");
+        }
+        for bad_prefix in [
+            "",
+            "repos/org",
+            "/repos?x=1",
+            "/repos/../admin",
+            "/repos//org",
+        ] {
+            HttpCapabilityRule::try_new(
+                "api.github.com".parse().expect("host"),
+                vec!["GET".into()],
+                vec![bad_prefix.into()],
+            )
+            .expect_err(&format!("expected bad prefix `{bad_prefix}` to fail"));
+        }
+    }
+
+    #[test]
+    fn check_http_capability_enforces_read_only_hosts_capabilities_and_path_boundaries() {
+        let mut builder = EgressPolicy::builder();
+        builder
+            .allow_spec("docs.example.com")
+            .expect("docs")
+            .allow_spec("api.github.com")
+            .expect("github")
+            .allow_spec("unrestricted.example.com")
+            .expect("unrestricted")
+            .read_only_host("docs.example.com".parse().expect("host"))
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "api.github.com".parse().expect("host"),
+                    vec!["get".into()],
+                    vec!["/repos/foo".into()],
+                )
+                .expect("cap 1"),
+            )
+            .expect("add cap 1")
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "api.github.com".parse().expect("host"),
+                    vec!["post".into()],
+                    vec!["/repos/foo/issues".into()],
+                )
+                .expect("cap 2"),
+            )
+            .expect("add cap 2");
+        let policy = builder.build();
+
+        // read_only_hosts: GET & HEAD allowed (case-insensitive), POST/DELETE/PUT blocked.
+        policy
+            .check_http_capability("DOCS.EXAMPLE.COM.", "get", "/guide")
+            .expect("GET on read_only_host");
+        policy
+            .check_http_capability("docs.example.com", "HEAD", "/guide")
+            .expect("HEAD on read_only_host");
+        assert!(matches!(
+            policy.check_http_capability("docs.example.com", "POST", "/guide"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_http_capability("docs.example.com", "DELETE", "/guide"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+
+        // capabilities: query string stripped, segment boundary & dot-segment traversal enforced.
+        policy
+            .check_http_capability("api.github.com", "GET", "/repos/foo?x=1")
+            .expect("GET with query");
+        policy
+            .check_http_capability("api.github.com", "get", "/repos/foo/pulls?state=open")
+            .expect("lowercase get with subpath and query");
+        policy
+            .check_http_capability("api.github.com", "POST", "/repos/foo/issues?a=1")
+            .expect("POST /repos/foo/issues");
+        assert!(matches!(
+            policy.check_http_capability("api.github.com", "GET", "/repos/foobar"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_http_capability("api.github.com", "GET", "/repos/foo/../admin"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_http_capability("api.github.com", "GET", "/repos/foo/%2e%2e/admin"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_http_capability("api.github.com", "POST", "/repos/foo"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            policy.check_http_capability("api.github.com", "DELETE", "/repos/foo/issues"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+
+        // Host with neither read_only_hosts nor capabilities preserves unrestricted L7 behavior.
+        policy
+            .check_http_capability("unrestricted.example.com", "DELETE", "/anything")
+            .expect("unrestricted host allows DELETE");
+
+        // Matrix-parameter traversal (`..;`, `.;`, `%2e%2e%3b`) and encoded slash boundary bypasses
+        // must be rejected.
+        for bad_path in [
+            "/repos/foo/..;v=1/admin",
+            "/repos/foo/%2e%2e%3b/admin",
+            "/repos/foo/.;v=1/bar",
+            "/repos/foo%2Fbar",
+            "/repos/foo/..",
+            "/repos/foo/%2f..%2fadmin",
+        ] {
+            assert!(
+                matches!(
+                    policy.check_http_capability("api.github.com", "GET", bad_path),
+                    Err(PolicyError::CapabilityDenied { .. })
+                ),
+                "expected `{bad_path}` to be denied"
+            );
+        }
+
+        // Intersection: when a host matches BOTH read_only_hosts and a broader capabilities rule,
+        // both constraints apply (GET allowed; POST/OPTIONS blocked by read_only_hosts; HEAD
+        // blocked unless also listed in capabilities).
+        let mut both_builder = EgressPolicy::builder();
+        both_builder
+            .read_only_host("dual.example.com".parse().expect("host"))
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "dual.example.com".parse().expect("host"),
+                    vec!["GET".into(), "POST".into(), "OPTIONS".into()],
+                    vec![],
+                )
+                .expect("cap"),
+            )
+            .expect("add cap");
+        let both_policy = both_builder.build();
+        both_policy
+            .check_http_capability("dual.example.com", "GET", "/anything")
+            .expect("GET allowed");
+        assert!(matches!(
+            both_policy.check_http_capability("dual.example.com", "HEAD", "/anything"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            both_policy.check_http_capability("dual.example.com", "POST", "/anything"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            both_policy.check_http_capability("dual.example.com", "OPTIONS", "*"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+
+        // OPTIONS * against capabilities: allowed when path_prefixes is empty, denied when non-empty.
+        let mut opts_empty = EgressPolicy::builder();
+        opts_empty
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "opts.example.com".parse().expect("host"),
+                    vec!["OPTIONS".into()],
+                    vec![],
+                )
+                .expect("cap"),
+            )
+            .expect("add");
+        opts_empty
+            .build()
+            .check_http_capability("opts.example.com", "OPTIONS", "*")
+            .expect("OPTIONS * allowed with empty path_prefixes");
+
+        let mut opts_prefixed = EgressPolicy::builder();
+        opts_prefixed
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "opts.example.com".parse().expect("host"),
+                    vec!["OPTIONS".into()],
+                    vec!["/repos/".into()],
+                )
+                .expect("cap"),
+            )
+            .expect("add");
+        let opts_prefixed_policy = opts_prefixed.build();
+        assert!(matches!(
+            opts_prefixed_policy.check_http_capability("opts.example.com", "OPTIONS", "*"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        assert!(matches!(
+            opts_prefixed_policy.check_http_capability("opts.example.com", "OPTIONS", "/repos"),
+            Err(PolicyError::CapabilityDenied { .. })
+        ));
+        opts_prefixed_policy
+            .check_http_capability("opts.example.com", "OPTIONS", "/repos/foo")
+            .expect("trailing slash prefix matches subpath");
     }
 }

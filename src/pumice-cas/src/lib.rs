@@ -17,9 +17,11 @@ pub mod git;
 mod host_fs;
 pub mod image_store;
 pub mod merge;
+pub mod merge_guard;
 pub mod object;
 pub mod patch;
 mod path_guard;
+pub mod remote_sync;
 pub mod safe_tar;
 pub mod store;
 pub mod types;
@@ -41,6 +43,7 @@ pub use merge::{
     BranchMergeOutcome, MergeBackOptions, MergeBackPlan, MergeBackResult, MergeConflict,
     MergeConflictKind, MergeOutcome, MergeStrategy,
 };
+pub use merge_guard::MergeSecurityWarning;
 pub use object::{Commit, FlatEntry, GcStats, NodeEntry, ObjectStore, TreeNode};
 pub use patch::UnifiedDiffOptions;
 pub use store::{
@@ -71,5 +74,7 @@ const _: () = {
     assert_send_sync::<DeltaBundle>();
     assert_send_sync::<MergeOutcome>();
     assert_send_sync::<MergeBackPlan>();
+    assert_send_sync::<MergeBackResult>();
+    assert_send_sync::<MergeSecurityWarning>();
     assert_send_sync::<GitMergeResult>();
 };

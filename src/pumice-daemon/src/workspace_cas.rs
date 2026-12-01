@@ -10,11 +10,12 @@ use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
+use pumice_cas::merge_guard::classify_high_risk_diff;
 use pumice_cas::{
     AllowDirtyWorktree, BranchName, CasError, Commit, CommitOptions, Compression, DeltaWrite,
     DiffEntry, Digest, DriftPolicy, DriftReason, FlatEntry, GitDirPolicy, GitMergeMode,
-    HostDriftConflict, IngestOptions, MergeBackOptions, RelPath, TreeDiff, UnifiedDiffOptions,
-    WorkspaceStore, inspect_git_repo,
+    HostDriftConflict, IngestOptions, MergeBackOptions, MergeSecurityWarning, RelPath, TreeDiff,
+    UnifiedDiffOptions, WorkspaceStore, inspect_git_repo,
 };
 use pumice_proto::v1::{
     CopyFormat as ProtoCopyFormat, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
@@ -52,6 +53,56 @@ pub struct ValidatedWorkspaceSpec {
     pub mount_path: String,
     /// Whether to capture Git repository metadata (`HEAD`, branch, clean state) when snapshotting.
     pub git_repo: bool,
+}
+
+/// Detailed merge-back outcome including host auto-execution security warnings.
+#[derive(Debug, Clone)]
+pub struct MergeBackDetailedResult {
+    /// Canonical proto response.
+    pub response: MergeBackWorkspaceResponse,
+    /// High-risk host auto-execution warnings detected in the merge diff.
+    pub security_warnings: Vec<MergeSecurityWarning>,
+}
+
+/// Detailed workspace diff outcome including per-entry CAS blob digests.
+#[derive(Debug, Clone)]
+pub struct DiffWorkspaceDetailedResult {
+    /// Canonical proto response.
+    pub response: DiffWorkspaceResponse,
+    /// `(old_digest, new_digest)` hex pairs aligned 1:1 with `response.entries`.
+    pub entry_digests: Vec<(Option<String>, Option<String>)>,
+}
+
+/// Error returned by [`WorkspaceCasManager::merge_back_detailed`] preserving CAS-specific security errors.
+#[derive(Debug)]
+pub enum MergeBackDetailedError {
+    /// Underlying CAS error (such as [`CasError::UnsafeMergePath`] or [`CasError::HighRiskMergeBlocked`]).
+    Cas(CasError),
+    /// Daemon/validation error.
+    Sandbox(SandboxError),
+}
+
+impl From<CasError> for MergeBackDetailedError {
+    fn from(err: CasError) -> Self {
+        Self::Cas(err)
+    }
+}
+
+impl From<SandboxError> for MergeBackDetailedError {
+    fn from(err: SandboxError) -> Self {
+        Self::Sandbox(err)
+    }
+}
+
+impl MergeBackDetailedError {
+    /// Convert into [`SandboxError`] for gRPC callers.
+    #[must_use]
+    pub fn into_sandbox_error(self) -> SandboxError {
+        match self {
+            Self::Cas(err) => map_cas_error(err),
+            Self::Sandbox(err) => err,
+        }
+    }
 }
 
 /// Prepared tar.gz payload and optional tombstone deletions for syncing a workspace into a sandbox.
@@ -372,6 +423,17 @@ impl WorkspaceCasManager {
         &self,
         req: DiffWorkspaceRequest,
     ) -> Result<DiffWorkspaceResponse, SandboxError> {
+        self.diff_workspace_detailed(req)
+            .await
+            .map(|detailed| detailed.response)
+    }
+
+    /// Compute structured diff, per-entry file digests, and optional unified patch between
+    /// `base_ref` and `target_ref`.
+    pub async fn diff_workspace_detailed(
+        &self,
+        req: DiffWorkspaceRequest,
+    ) -> Result<DiffWorkspaceDetailedResult, SandboxError> {
         if req.base_ref.is_empty() || req.target_ref.is_empty() {
             return Err(SandboxError::InvalidArgument(
                 "base_ref and target_ref must not be empty".to_string(),
@@ -397,13 +459,17 @@ impl WorkspaceCasManager {
             };
 
             let entries = diff.entries.iter().map(diff_entry_to_proto).collect();
+            let entry_digests = diff.entries.iter().map(diff_entry_digests).collect();
             let stats = tree_diff_stats_to_proto(&diff);
-            Ok(DiffWorkspaceResponse {
-                base_tree: base_tree.to_hex(),
-                target_tree: target_tree.to_hex(),
-                entries,
-                stats: Some(stats),
-                unified_patch,
+            Ok(DiffWorkspaceDetailedResult {
+                response: DiffWorkspaceResponse {
+                    base_tree: base_tree.to_hex(),
+                    target_tree: target_tree.to_hex(),
+                    entries,
+                    stats: Some(stats),
+                    unified_patch,
+                },
+                entry_digests,
             })
         })
         .await
@@ -646,22 +712,35 @@ impl WorkspaceCasManager {
         &self,
         req: MergeBackWorkspaceRequest,
     ) -> Result<MergeBackWorkspaceResponse, SandboxError> {
+        self.merge_back_detailed(req, false)
+            .await
+            .map(|r| r.response)
+            .map_err(MergeBackDetailedError::into_sandbox_error)
+    }
+
+    /// Perform a drift-checked merge-back with explicit high-risk path override and security warnings.
+    pub async fn merge_back_detailed(
+        &self,
+        req: MergeBackWorkspaceRequest,
+        allow_high_risk_paths: bool,
+    ) -> Result<MergeBackDetailedResult, MergeBackDetailedError> {
         if req.target_ref.is_empty() {
-            return Err(SandboxError::InvalidArgument(
-                "target_ref must not be empty".to_string(),
-            ));
+            return Err(
+                SandboxError::InvalidArgument("target_ref must not be empty".to_string()).into(),
+            );
         }
         if req.host_dir.is_empty() {
-            return Err(SandboxError::InvalidArgument(
-                "host_dir must not be empty".to_string(),
-            ));
+            return Err(
+                SandboxError::InvalidArgument("host_dir must not be empty".to_string()).into(),
+            );
         }
         let host_dir = PathBuf::from(&req.host_dir);
         if !host_dir.is_dir() {
             return Err(SandboxError::InvalidArgument(format!(
                 "host_dir `{}` does not exist or is not a directory",
                 req.host_dir
-            )));
+            ))
+            .into());
         }
 
         let drift_policy = match WorkspaceDriftPolicy::try_from(req.drift_policy)
@@ -685,82 +764,94 @@ impl WorkspaceCasManager {
         };
 
         let store = self.store.clone();
-        run_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             let (target_commit_opt, target_tree) = resolve_ref_to_tree(&store, &req.target_ref)?;
             let base_tree = if !req.base_ref.is_empty() {
                 resolve_ref_to_tree(&store, &req.base_ref)?.1
             } else if let Some(cid) = target_commit_opt {
-                let commit = store.get_commit(cid).map_err(map_cas_error)?;
+                let commit = store.get_commit(cid)?;
                 let parent_id = commit.parents.first().copied().ok_or_else(|| {
                     SandboxError::InvalidArgument(format!(
                         "base_ref is empty and target_ref `{}` has no parent commit",
                         req.target_ref
                     ))
                 })?;
-                store.get_commit(parent_id).map_err(map_cas_error)?.tree
+                store.get_commit(parent_id)?.tree
             } else {
                 return Err(SandboxError::InvalidArgument(
                     "base_ref is required when target_ref is a raw tree digest".to_string(),
-                ));
+                )
+                .into());
             };
 
             let opts = MergeBackOptions {
                 drift_policy,
                 git_dir_policy: GitDirPolicy::Protect,
+                allow_high_risk_paths,
                 ..MergeBackOptions::default()
             };
 
             match git_mode {
                 WorkspaceGitMergeMode::None | WorkspaceGitMergeMode::Unspecified => {
                     if req.dry_run {
-                        let plan = store
-                            .plan_merge_back(base_tree, target_tree, &host_dir, &opts)
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: false,
-                            dry_run: true,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&plan.diff)),
-                            unified_patch: plan.patch,
-                            conflicting_drift: plan
-                                .drift_conflicts
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            non_conflicting_drift: plan
-                                .non_conflicting_drift
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            git_branch: String::new(),
-                            git_commit_oid: String::new(),
+                        let plan =
+                            store.plan_merge_back(base_tree, target_tree, &host_dir, &opts)?;
+                        let security_warnings = plan.security_warnings;
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: false,
+                                dry_run: true,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&plan.diff)),
+                                unified_patch: plan.patch,
+                                conflicting_drift: plan
+                                    .drift_conflicts
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                non_conflicting_drift: plan
+                                    .non_conflicting_drift
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                git_branch: String::new(),
+                                git_commit_oid: String::new(),
+                            },
+                            security_warnings,
                         })
                     } else {
-                        let res = store
-                            .merge_back_to_directory(base_tree, target_tree, &host_dir, &opts)
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: !res.plan.diff.is_empty(),
-                            dry_run: false,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&res.plan.diff)),
-                            unified_patch: res.plan.patch,
-                            conflicting_drift: res
-                                .plan
-                                .drift_conflicts
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            non_conflicting_drift: res
-                                .plan
-                                .non_conflicting_drift
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            git_branch: String::new(),
-                            git_commit_oid: String::new(),
+                        let res = store.merge_back_to_directory(
+                            base_tree,
+                            target_tree,
+                            &host_dir,
+                            &opts,
+                        )?;
+                        let security_warnings = res.security_warnings;
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: !res.plan.diff.is_empty(),
+                                dry_run: false,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&res.plan.diff)),
+                                unified_patch: res.plan.patch,
+                                conflicting_drift: res
+                                    .plan
+                                    .drift_conflicts
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                non_conflicting_drift: res
+                                    .plan
+                                    .non_conflicting_drift
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                git_branch: String::new(),
+                                git_commit_oid: String::new(),
+                            },
+                            security_warnings,
                         })
                     }
                 }
@@ -771,72 +862,83 @@ impl WorkspaceCasManager {
                         AllowDirtyWorktree::No
                     };
                     if req.dry_run {
-                        let status = inspect_git_repo(&host_dir).map_err(map_cas_error)?;
+                        let status = inspect_git_repo(&host_dir)?;
                         if allow_dirty == AllowDirtyWorktree::No && !status.is_clean {
-                            return Err(map_cas_error(CasError::Git {
+                            return Err(CasError::Git {
                                 command: "status".to_owned(),
                                 message: format!(
                                     "working tree has {} dirty path(s): {}",
                                     status.dirty_paths.len(),
                                     status.dirty_paths.join(", ")
                                 ),
-                            }));
+                            }
+                            .into());
                         }
-                        let plan = store
-                            .plan_merge_back(base_tree, target_tree, &status.repo_root, &opts)
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: false,
-                            dry_run: true,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&plan.diff)),
-                            unified_patch: plan.patch,
-                            conflicting_drift: plan
-                                .drift_conflicts
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            non_conflicting_drift: plan
-                                .non_conflicting_drift
-                                .iter()
-                                .map(drift_to_proto)
-                                .collect(),
-                            git_branch: status.branch.unwrap_or_default(),
-                            git_commit_oid: String::new(),
+                        let plan = store.plan_merge_back(
+                            base_tree,
+                            target_tree,
+                            &status.repo_root,
+                            &opts,
+                        )?;
+                        let security_warnings = plan.security_warnings;
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: false,
+                                dry_run: true,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&plan.diff)),
+                                unified_patch: plan.patch,
+                                conflicting_drift: plan
+                                    .drift_conflicts
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                non_conflicting_drift: plan
+                                    .non_conflicting_drift
+                                    .iter()
+                                    .map(drift_to_proto)
+                                    .collect(),
+                                git_branch: status.branch.unwrap_or_default(),
+                                git_commit_oid: String::new(),
+                            },
+                            security_warnings,
                         })
                     } else {
-                        let res = store
-                            .merge_back_to_git(
-                                base_tree,
-                                target_tree,
-                                &host_dir,
-                                GitMergeMode::WorkingTree { allow_dirty },
-                                &opts,
-                            )
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: res.applied,
-                            dry_run: false,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&res.diff)),
-                            unified_patch: res.patch,
-                            conflicting_drift: Vec::new(),
-                            non_conflicting_drift: Vec::new(),
-                            git_branch: res.branch.unwrap_or_default(),
-                            git_commit_oid: res.commit_oid.unwrap_or_default(),
+                        let res = store.merge_back_to_git(
+                            base_tree,
+                            target_tree,
+                            &host_dir,
+                            GitMergeMode::WorkingTree { allow_dirty },
+                            &opts,
+                        )?;
+                        let security_warnings = classify_high_risk_diff(&res.diff.entries);
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: res.applied,
+                                dry_run: false,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&res.diff)),
+                                unified_patch: res.patch,
+                                conflicting_drift: Vec::new(),
+                                non_conflicting_drift: Vec::new(),
+                                git_branch: res.branch.unwrap_or_default(),
+                                git_commit_oid: res.commit_oid.unwrap_or_default(),
+                            },
+                            security_warnings,
                         })
                     }
                 }
                 WorkspaceGitMergeMode::NewBranch => {
-                    let branch_name = BranchName::parse(&req.git_branch).map_err(map_cas_error)?;
+                    let branch_name = BranchName::parse(&req.git_branch)?;
                     if req.dry_run {
-                        let status = inspect_git_repo(&host_dir).map_err(map_cas_error)?;
+                        let status = inspect_git_repo(&host_dir)?;
                         if branch_name.as_str() == "HEAD" {
-                            return Err(map_cas_error(CasError::InvalidBranchName(
+                            return Err(CasError::InvalidBranchName(
                                 "refusing ambiguous Git branch name 'HEAD'".to_owned(),
-                            )));
+                            )
+                            .into());
                         }
                         let rev = if req.git_base_rev.is_empty() {
                             "HEAD"
@@ -844,23 +946,26 @@ impl WorkspaceCasManager {
                             req.git_base_rev.as_str()
                         };
                         validate_git_dry_run_new_branch(&status.repo_root, &branch_name, rev)?;
-                        let diff = store
-                            .diff_trees(base_tree, target_tree)
-                            .map_err(map_cas_error)?;
-                        let patch = store
-                            .render_unified_diff(&diff, &opts.diff_options)
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: false,
-                            dry_run: true,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&diff)),
-                            unified_patch: patch,
-                            conflicting_drift: Vec::new(),
-                            non_conflicting_drift: Vec::new(),
-                            git_branch: branch_name.as_str().to_string(),
-                            git_commit_oid: String::new(),
+                        let target_entries = store.objects().flatten_tree(target_tree)?;
+                        ensure_no_unsafe_git_paths(target_entries.keys())?;
+                        let diff = store.diff_trees(base_tree, target_tree)?;
+                        ensure_no_unsafe_git_paths(diff.entries.iter().map(DiffEntry::path))?;
+                        let security_warnings = classify_high_risk_diff(&diff.entries);
+                        let patch = store.render_unified_diff(&diff, &opts.diff_options)?;
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: false,
+                                dry_run: true,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&diff)),
+                                unified_patch: patch,
+                                conflicting_drift: Vec::new(),
+                                non_conflicting_drift: Vec::new(),
+                                git_branch: branch_name.as_str().to_string(),
+                                git_commit_oid: String::new(),
+                            },
+                            security_warnings,
                         })
                     } else {
                         let commit_message = if req.commit_message.is_empty() {
@@ -879,38 +984,41 @@ impl WorkspaceCasManager {
                             req.author_email
                         };
                         let base_rev = (!req.git_base_rev.is_empty()).then_some(req.git_base_rev);
-                        let res = store
-                            .merge_back_to_git(
-                                base_tree,
-                                target_tree,
-                                &host_dir,
-                                GitMergeMode::NewBranchCommit {
-                                    branch_name,
-                                    base_rev,
-                                    commit_message,
-                                    author_name,
-                                    author_email,
-                                },
-                                &opts,
-                            )
-                            .map_err(map_cas_error)?;
-                        Ok(MergeBackWorkspaceResponse {
-                            applied: res.applied,
-                            dry_run: false,
-                            base_tree: base_tree.to_hex(),
-                            target_tree: target_tree.to_hex(),
-                            stats: Some(tree_diff_stats_to_proto(&res.diff)),
-                            unified_patch: res.patch,
-                            conflicting_drift: Vec::new(),
-                            non_conflicting_drift: Vec::new(),
-                            git_branch: res.branch.unwrap_or_default(),
-                            git_commit_oid: res.commit_oid.unwrap_or_default(),
+                        let res = store.merge_back_to_git(
+                            base_tree,
+                            target_tree,
+                            &host_dir,
+                            GitMergeMode::NewBranchCommit {
+                                branch_name,
+                                base_rev,
+                                commit_message,
+                                author_name,
+                                author_email,
+                            },
+                            &opts,
+                        )?;
+                        let security_warnings = classify_high_risk_diff(&res.diff.entries);
+                        Ok(MergeBackDetailedResult {
+                            response: MergeBackWorkspaceResponse {
+                                applied: res.applied,
+                                dry_run: false,
+                                base_tree: base_tree.to_hex(),
+                                target_tree: target_tree.to_hex(),
+                                stats: Some(tree_diff_stats_to_proto(&res.diff)),
+                                unified_patch: res.patch,
+                                conflicting_drift: Vec::new(),
+                                non_conflicting_drift: Vec::new(),
+                                git_branch: res.branch.unwrap_or_default(),
+                                git_commit_oid: res.commit_oid.unwrap_or_default(),
+                            },
+                            security_warnings,
                         })
                     }
                 }
             }
         })
         .await
+        .map_err(|err| SandboxError::Internal(format!("workspace CAS worker failed: {err}")))?
     }
 
     /// Clear all per-sandbox sync tracking records for `sandbox_id`.
@@ -1177,6 +1285,22 @@ fn chunk_remove_paths(guest_path: &str, paths: &[RelPath]) -> Vec<Vec<String>> {
     batches
 }
 
+fn ensure_no_unsafe_git_paths<'a>(
+    paths: impl IntoIterator<Item = &'a RelPath>,
+) -> Result<(), CasError> {
+    for path in paths {
+        let raw = path.as_str();
+        if raw == ".git" || raw.starts_with(".git/") || path.has_git_dir_component() {
+            return Err(CasError::UnsafeMergePath {
+                path: path.clone(),
+                reason: "merge-back into `.git` or `.git/**` is unconditionally forbidden"
+                    .to_owned(),
+            });
+        }
+    }
+    Ok(())
+}
+
 fn validate_git_dry_run_new_branch(
     repo_root: &Path,
     branch_name: &BranchName,
@@ -1307,6 +1431,22 @@ fn flat_entry_kind_and_size(entry: &FlatEntry) -> (&'static str, u64) {
     }
 }
 
+fn diff_entry_digests(entry: &DiffEntry) -> (Option<String>, Option<String>) {
+    match entry {
+        DiffEntry::Added { entry, .. } => (None, entry.file_digest().map(|d| d.to_hex())),
+        DiffEntry::Deleted { previous, .. } => (previous.file_digest().map(|d| d.to_hex()), None),
+        DiffEntry::Modified {
+            previous, current, ..
+        }
+        | DiffEntry::TypeChanged {
+            previous, current, ..
+        } => (
+            previous.file_digest().map(|d| d.to_hex()),
+            current.file_digest().map(|d| d.to_hex()),
+        ),
+    }
+}
+
 fn diff_entry_to_proto(entry: &DiffEntry) -> WorkspaceDiffEntry {
     match entry {
         DiffEntry::Added { path, entry } => {
@@ -1408,6 +1548,7 @@ pub fn map_cas_error(err: CasError) -> SandboxError {
         | CasError::InvalidPath(_)
         | CasError::InvalidBranchName(_)
         | CasError::UnsafePath(_)
+        | CasError::UnsafeMergePath { .. }
         | CasError::UnsupportedEntryType { .. }
         | CasError::ProtectedPath(_) => SandboxError::InvalidArgument(err.to_string()),
         CasError::LimitExceeded(_) => SandboxError::ResourceExhausted(err.to_string()),
@@ -1417,6 +1558,7 @@ pub fn map_cas_error(err: CasError) -> SandboxError {
         CasError::BranchExists(_)
         | CasError::DestinationNotEmpty(_)
         | CasError::HostDrift { .. }
+        | CasError::HighRiskMergeBlocked { .. }
         | CasError::DeltaTargetMismatch { .. }
         | CasError::Git { .. } => SandboxError::FailedPrecondition(err.to_string()),
         CasError::CorruptObject { .. } | CasError::Serialization(_) | CasError::Io { .. } => {
@@ -1869,5 +2011,122 @@ mod tests {
             .unwrap();
         assert!(allowed.dry_run);
         assert!(!allowed.applied);
+    }
+
+    #[tokio::test]
+    async fn git_merge_back_new_branch_dry_run_rejects_dot_git_paths() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().join("git-repo");
+        fs::create_dir_all(&repo).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = StdCommand::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("git must be installed");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "tester@example.com"]);
+        fs::write(repo.join("a.txt"), "v1\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let mgr = WorkspaceCasManager::open(tmp.path().join("cas")).unwrap();
+        mgr.snapshot_workspace(SnapshotWorkspaceRequest {
+            host_path: repo.to_string_lossy().into_owned(),
+            branch: "base".to_string(),
+            git_repo: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let allow_git_ingest = IngestOptions {
+            git_dir_policy: GitDirPolicy::Allow,
+            ..IngestOptions::default()
+        };
+
+        let poison_root = tmp.path().join("poison-root-git");
+        fs::create_dir_all(poison_root.join(".git/hooks")).unwrap();
+        fs::write(poison_root.join("a.txt"), "v2\n").unwrap();
+        fs::write(
+            poison_root.join(".git/hooks/pre-commit"),
+            "#!/bin/sh\necho pwn\n",
+        )
+        .unwrap();
+        mgr.store()
+            .commit_directory(
+                &BranchName::parse("poison-root").unwrap(),
+                &poison_root,
+                &allow_git_ingest,
+                CommitOptions::new("poison root"),
+            )
+            .unwrap();
+
+        let poison_nested = tmp.path().join("poison-nested-git");
+        fs::create_dir_all(poison_nested.join("sub/.GIT")).unwrap();
+        fs::write(poison_nested.join("a.txt"), "v2\n").unwrap();
+        fs::write(poison_nested.join("sub/.GIT/config"), "[core]\n").unwrap();
+        mgr.store()
+            .commit_directory(
+                &BranchName::parse("poison-nested").unwrap(),
+                &poison_nested,
+                &allow_git_ingest,
+                CommitOptions::new("poison nested"),
+            )
+            .unwrap();
+
+        for (target_ref, expected_branch, expected_path) in [
+            ("poison-root", "pumice/poison-root", ".git"),
+            ("poison-nested", "pumice/poison-nested", "sub/.GIT"),
+        ] {
+            let err = mgr
+                .merge_back_detailed(
+                    MergeBackWorkspaceRequest {
+                        base_ref: "base".to_string(),
+                        target_ref: target_ref.to_string(),
+                        host_dir: repo.to_string_lossy().into_owned(),
+                        dry_run: true,
+                        git_mode: WorkspaceGitMergeMode::NewBranch as i32,
+                        git_branch: expected_branch.to_string(),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .await
+                .unwrap_err();
+            match err {
+                MergeBackDetailedError::Cas(CasError::UnsafeMergePath { path, .. }) => {
+                    assert!(
+                        path.as_str().contains(expected_path),
+                        "unexpected unsafe path: {}",
+                        path.as_str()
+                    );
+                }
+                other => panic!("expected CasError::UnsafeMergePath, got {other:?}"),
+            }
+
+            let rpc_err = mgr
+                .merge_back(MergeBackWorkspaceRequest {
+                    base_ref: "base".to_string(),
+                    target_ref: target_ref.to_string(),
+                    host_dir: repo.to_string_lossy().into_owned(),
+                    dry_run: true,
+                    git_mode: WorkspaceGitMergeMode::NewBranch as i32,
+                    git_branch: expected_branch.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err();
+            assert!(matches!(rpc_err, SandboxError::InvalidArgument(_)));
+        }
     }
 }

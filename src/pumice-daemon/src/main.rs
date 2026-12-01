@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use clap::Parser;
-use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_addr, validate_http_auth_token};
+use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_agent_token, validate_http_bind};
 use pumice_daemon::doctor::set_default_rootfs_fs;
 use pumice_daemon::http_gateway::HttpGatewayServer;
 use pumice_daemon::metrics::{DaemonMetrics, MetricsServer, validate_metrics_addr};
@@ -61,8 +61,19 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         validate_metrics_addr(metrics_addr)?;
     }
     if let Some(http_addr) = config.http_addr {
-        validate_http_addr(http_addr)?;
-        validate_http_auth_token(config.http_auth_token.as_deref())?;
+        validate_http_bind(
+            http_addr,
+            config.http_allow_remote,
+            config.http_auth_token.as_deref(),
+        )?;
+        validate_http_agent_token(config.http_agent_token.as_deref())?;
+        if let (Some(op), Some(ag)) = (
+            config.http_auth_token.as_deref(),
+            config.http_agent_token.as_deref(),
+        ) && op == ag
+        {
+            anyhow::bail!("--http-agent-token must differ from --http-auth-token");
+        }
     }
     if config.metrics_addr.is_none() && config.http_addr.is_none() {
         return DaemonServer::run_until_signal(config).await;
@@ -71,6 +82,8 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let metrics_addr = config.metrics_addr;
     let http_addr = config.http_addr;
     let http_auth_token = config.http_auth_token.clone();
+    let http_allow_remote = config.http_allow_remote;
+    let http_agent_token = config.http_agent_token.clone();
 
     let bound = DaemonServer::bind(config)?;
     let metrics_server = match metrics_addr {
@@ -85,9 +98,16 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         None => None,
     };
     let http_server = match http_addr {
-        Some(addr) => {
-            Some(HttpGatewayServer::bind(addr, Arc::clone(bound.manager()), http_auth_token).await?)
-        }
+        Some(addr) => Some(
+            HttpGatewayServer::bind_with_options(
+                addr,
+                Arc::clone(bound.manager()),
+                http_auth_token,
+                http_allow_remote,
+                http_agent_token,
+            )
+            .await?,
+        ),
         None => None,
     };
 

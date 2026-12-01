@@ -20,11 +20,11 @@ use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use pumice_proxy::{
-    AllowRule, AuditDecision, EgressPolicy, EphemeralMitmCa, InjectionTargets, MemoryAuditSink,
-    MitmPolicy, PlaceholderMismatchAction, PlaceholderToken, PortFilter, PrivateIpPolicy,
-    ProxyLimits, ProxyServer, RootTrustPolicy, SandboxId, SandboxProfile, SandboxRegistry,
-    SandboxTlsPolicy, SecretBinding, SecretValue, SecretVault, StaticResolver, UpstreamTlsConfig,
-    UpstreamTlsPolicy, UpstreamTlsRule,
+    AllowRule, AuditDecision, EgressPolicy, EphemeralMitmCa, HttpCapabilityRule, InjectionTargets,
+    MemoryAuditSink, MitmPolicy, PlaceholderMismatchAction, PlaceholderToken, PortFilter,
+    PrivateIpPolicy, ProxyLimits, ProxyServer, RootTrustPolicy, SandboxId, SandboxProfile,
+    SandboxRegistry, SandboxTlsPolicy, SecretBinding, SecretValue, SecretVault, StaticResolver,
+    UpstreamTlsConfig, UpstreamTlsPolicy, UpstreamTlsRule,
 };
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
@@ -2981,6 +2981,163 @@ mod tests {
             .filter(|e| matches!(e.decision, AuditDecision::UpstreamError { .. }))
             .collect();
         assert_eq!(err_events.len(), 2);
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mode2_mitm_enforces_l7_capabilities_read_only_hosts_and_scoped_secrets() {
+        let pki = TestPki::new("Upstream Test Root");
+        let server_cfg = pki.server_config_for_hosts(&["api.github.com"]);
+        let upstream = MockHttpsUpstream::spawn(server_cfg).await;
+        let port = upstream.port();
+
+        let mitm_ca = EphemeralMitmCa::generate_default().expect("ephemeral ca");
+        let audit = Arc::new(MemoryAuditSink::with_capacity(32));
+
+        let gh_placeholder = PlaceholderToken::generate();
+        let real_gh = "ghp_mitmScopedToken0123456789";
+
+        let mut policy_builder = EgressPolicy::builder();
+        policy_builder
+            .allow_rule(AllowRule::with_ports(
+                "api.github.com".parse().expect("host"),
+                PortFilter::exact(port).expect("port"),
+            ))
+            .private_ip_policy(PrivateIpPolicy::AllowLoopbackOnly)
+            .read_only_host("api.github.com".parse().expect("host"))
+            .capability(
+                HttpCapabilityRule::try_new(
+                    "api.github.com".parse().expect("host"),
+                    vec!["GET".into(), "HEAD".into()],
+                    vec!["/repos/org".into()],
+                )
+                .expect("cap rule"),
+            )
+            .expect("add cap rule");
+
+        let scoped = SecretBinding::try_new_scoped(
+            "GITHUB_TOKEN",
+            gh_placeholder.clone(),
+            SecretValue::try_new("GITHUB_TOKEN", real_gh).expect("secret"),
+            vec!["api.github.com".parse().expect("host")],
+            InjectionTargets::headers_only(),
+            vec!["GET".into()],
+            vec!["/repos/org/pulls".into()],
+        )
+        .expect("scoped binding");
+        let mut vault_builder = SecretVault::builder();
+        vault_builder.add_binding(scoped);
+
+        let tls_policy = SandboxTlsPolicy::new(
+            UpstreamTlsPolicy::Disabled,
+            MitmPolicy::AllowlistedHosts {
+                rules: vec![AllowRule::with_ports(
+                    "api.github.com".parse().expect("host"),
+                    PortFilter::exact(port).expect("port"),
+                )],
+            },
+        );
+
+        let mut resolver = StaticResolver::new();
+        resolver.insert("api.github.com", [IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        let mut builder = ProxyServer::builder(
+            SandboxId::try_new("sb-mitm-l7").expect("id"),
+            SandboxProfile::with_tls(
+                policy_builder.build(),
+                vault_builder.build().expect("vault"),
+                tls_policy,
+            ),
+        );
+        builder
+            .resolver(Arc::new(resolver))
+            .audit_sink(Arc::clone(&audit) as Arc<_>)
+            .upstream_tls(pki.upstream_tls_custom_only())
+            .mitm_ca(mitm_ca);
+        let handle = builder
+            .build()
+            .spawn_tcp("127.0.0.1:0".parse().expect("addr"))
+            .await
+            .expect("spawn proxy");
+
+        let mitm_der = handle
+            .tls_inspector()
+            .mitm_root_cert_der()
+            .expect("mitm root")
+            .to_vec();
+        let connector = client_tls_connector_for_der(&mitm_der);
+
+        // Inside a keep-alive MITM HTTPS tunnel:
+        // 1) POST /repos/org/pulls -> 403 (read_only_hosts + capability_denied)
+        // 2) OPTIONS * -> 403 (read_only_hosts + capability_denied)
+        // 3) GET /repos/other -> 403 (capability_denied)
+        // 4) GET /repos/org/issues with GITHUB_TOKEN -> 403 (secret_scope_denied)
+        // 5) GET /repos/org/pulls?page=1 with GITHUB_TOKEN -> 200 OK (injected + scrubbed)
+        let (hdr, tcp) =
+            open_connect_tunnel(handle.local_addr(), &format!("api.github.com:{port}")).await;
+        assert!(hdr.starts_with("HTTP/1.1 200 OK"), "{hdr}");
+        let mut tls = connector
+            .connect(ServerName::try_from("api.github.com").expect("sni"), tcp)
+            .await
+            .expect("tls");
+
+        let reqs = format!(
+            "POST /repos/org/pulls HTTP/1.1\r\nHost: api.github.com:{port}\r\nContent-Length: 2\r\n\r\n{{}}\
+             OPTIONS * HTTP/1.1\r\nHost: api.github.com:{port}\r\n\r\n\
+             GET /repos/other HTTP/1.1\r\nHost: api.github.com:{port}\r\n\r\n\
+             GET /repos/org/issues HTTP/1.1\r\nHost: api.github.com:{port}\r\nAuthorization: Bearer {gh_placeholder}\r\n\r\n\
+             GET /repos/org/pulls?page=1 HTTP/1.1\r\nHost: api.github.com:{port}\r\nAuthorization: Bearer {gh_placeholder}\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(reqs.as_bytes()).await.expect("write reqs");
+        tls.flush().await.expect("flush");
+        let mut resp_bytes = Vec::new();
+        tls.read_to_end(&mut resp_bytes).await.expect("read");
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+
+        assert_eq!(
+            resp_str.matches("HTTP/1.1 403 Forbidden").count(),
+            4,
+            "expected four 403 responses in MITM stream: {resp_str}"
+        );
+        assert_eq!(
+            resp_str.matches("HTTP/1.1 200 OK").count(),
+            1,
+            "expected one 200 response in MITM stream: {resp_str}"
+        );
+        assert!(!resp_str.contains(real_gh), "real secret must be scrubbed");
+        assert!(resp_str.contains(gh_placeholder.as_str()));
+
+        // Only the 1 allowed request reached the HTTPS upstream!
+        assert_eq!(upstream.hit_count(), 1);
+        let recorded = upstream.requests.lock().await.clone();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].method, "GET");
+        assert_eq!(recorded[0].uri, "/repos/org/pulls?page=1");
+        assert!(
+            recorded[0]
+                .headers
+                .iter()
+                .any(|(k, v)| k == "authorization" && v == &format!("Bearer {real_gh}"))
+        );
+
+        let events = audit.snapshot();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.decision, AuditDecision::CapabilityDenied { .. }))
+                .count(),
+            3,
+            "events: {events:?}"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.decision, AuditDecision::SecretScopeDenied { .. }))
+                .count(),
+            1,
+            "events: {events:?}"
+        );
 
         handle.shutdown().await;
     }

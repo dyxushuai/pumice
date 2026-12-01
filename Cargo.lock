@@ -1686,23 +1686,32 @@ name = "pumice-cli"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "libc",
  "pumice-cas",
  "pumice-daemon",
  "pumice-proto",
+ "rcgen",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
  "tar",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tower",
+ "webpki-roots",
 ]
 
 [[package]]

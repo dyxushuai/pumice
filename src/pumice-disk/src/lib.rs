@@ -4,6 +4,7 @@
 //! automatic `SEEK_DATA`/`SEEK_HOLE` sparse-copy fallback, atomic snapshot rollback,
 //! logical vs. physical (`st_blocks * 512`) quota accounting, and advisory `flock` locking.
 
+pub mod cache;
 pub mod cow;
 pub mod error;
 pub mod format;
@@ -12,6 +13,7 @@ pub mod path_guard;
 pub mod store;
 pub mod types;
 
+pub use cache::{CacheBaseInfo, CacheKey};
 pub use cow::{clone_image, clone_image_sparse_only, file_usage};
 pub use error::{DiskError, Result};
 pub use format::{DiskFormatter, MkfsExt4Formatter};

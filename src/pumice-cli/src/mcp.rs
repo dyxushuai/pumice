@@ -9,8 +9,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result};
-use clap::Args;
+use anyhow::{Context, Result, bail};
+use bytes::Bytes;
+use clap::{Args, ValueEnum};
+use http::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
@@ -18,19 +20,52 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::commands::CommandContext;
 use crate::commands::daemon::ensure_daemon_running;
-use crate::mcp_tools::{DEFAULT_MAX_OUTPUT_BYTES, dispatch_tool_call, tool_definitions};
+use crate::mcp_tools::{
+    DEFAULT_MAX_OUTPUT_BYTES, agent_tool_definitions, dispatch_agent_tool_call, dispatch_tool_call,
+    is_agent_tool, tool_definitions,
+};
+use crate::remote_http::{
+    DEFAULT_MAX_RESPONSE_BYTES, RemoteHttpClient, extract_gateway_error_detail,
+};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// MCP tool exposure profile for local UDS mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum McpProfile {
+    /// Full 36-tool host operator surface (default).
+    #[default]
+    Full,
+    /// Policy-safe 7-tool agent surface (`sandbox_exec`, `sandbox_read_file`, `sandbox_write_file`,
+    /// `sandbox_checkpoint`, `sandbox_rollback`, `sandbox_fork`, `workspace_diff`).
+    Agent,
+}
+
 #[derive(Debug, Args)]
 pub struct McpArgs {
-    /// Automatically start `pumiced` if it is not yet running.
+    /// Automatically start `pumiced` if it is not yet running (local UDS mode only).
     #[arg(long)]
     pub auto_start_daemon: bool,
 
-    /// Default per-stream output capture cap in bytes for `sandbox_run`.
+    /// Default per-stream output capture cap in bytes for `sandbox_run` / `sandbox_exec`.
     #[arg(long, default_value_t = DEFAULT_MAX_OUTPUT_BYTES)]
     pub max_output_bytes: usize,
+
+    /// Remote `pumiced` HTTP/HTTPS gateway URL for stdio-to-HTTP MCP bridging (e.g. `https://kvm-host:8443`).
+    #[arg(long, env = "PUMICE_REMOTE_URL")]
+    pub remote_url: Option<String>,
+
+    /// Bearer token for remote `/mcp` authentication (Agent or Operator token). Never logged.
+    #[arg(long, env = "PUMICE_AGENT_TOKEN")]
+    pub token: Option<String>,
+
+    /// Custom PEM root CA certificate file for `https://` `--remote-url` TLS verification.
+    #[arg(long, env = "PUMICE_CA_CERT", value_name = "PATH")]
+    pub ca_cert: Option<PathBuf>,
+
+    /// Tool surface profile in local UDS mode (`full` or `agent`).
+    #[arg(long, value_enum, default_value_t = McpProfile::Full)]
+    pub profile: McpProfile,
 }
 
 #[derive(Debug, Deserialize)]
@@ -95,6 +130,20 @@ fn id_key(id: &Value) -> String {
 }
 
 pub async fn execute(ctx: &CommandContext, args: McpArgs) -> Result<ExitCode> {
+    if let Some(remote_url) = args.remote_url {
+        let client = RemoteHttpClient::new_with_ca_cert(&remote_url, args.token, args.ca_cert)?;
+        if !client.is_loopback() && !client.has_token() {
+            bail!(
+                "refusing unauthenticated remote MCP bridge to non-loopback host `{}`: pass --token or set PUMICE_AGENT_TOKEN",
+                client.authority()
+            );
+        }
+        let stdin = BufReader::new(tokio::io::stdin());
+        let stdout = tokio::io::stdout();
+        serve_remote_io(&client, stdin, stdout).await?;
+        return Ok(ExitCode::SUCCESS);
+    }
+
     if args.auto_start_daemon
         && let Err(err) = ensure_daemon_running(&ctx.socket_path, None, None).await
     {
@@ -103,14 +152,45 @@ pub async fn execute(ctx: &CommandContext, args: McpArgs) -> Result<ExitCode> {
 
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
-    serve_io(&ctx.socket_path, args.max_output_bytes, stdin, stdout).await?;
+    serve_io_with_profile(
+        &ctx.socket_path,
+        args.max_output_bytes,
+        args.profile,
+        stdin,
+        stdout,
+    )
+    .await?;
     Ok(ExitCode::SUCCESS)
 }
 
-/// Run the JSON-RPC 2.0 MCP server loop over arbitrary async `reader` and `writer` streams.
+/// Run the JSON-RPC 2.0 MCP server loop over arbitrary async `reader` and `writer` streams
+/// using [`McpProfile::Full`].
 pub async fn serve_io<R, W>(
     socket_path: &Path,
     default_max_output_bytes: usize,
+    reader: R,
+    writer: W,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_io_with_profile(
+        socket_path,
+        default_max_output_bytes,
+        McpProfile::Full,
+        reader,
+        writer,
+    )
+    .await
+}
+
+/// Run the JSON-RPC 2.0 MCP server loop over arbitrary async `reader` and `writer` streams with
+/// an explicit [`McpProfile`].
+pub async fn serve_io_with_profile<R, W>(
+    socket_path: &Path,
+    default_max_output_bytes: usize,
+    profile: McpProfile,
     mut reader: R,
     mut writer: W,
 ) -> Result<()>
@@ -205,9 +285,11 @@ where
                 let _ = out_tx.send(jsonrpc_result(id, json!({})));
             }
             "tools/list" => {
-                let result = json!({
-                    "tools": tool_definitions()
-                });
+                let tools = match profile {
+                    McpProfile::Full => tool_definitions(),
+                    McpProfile::Agent => agent_tool_definitions(),
+                };
+                let result = json!({ "tools": tools });
                 let _ = out_tx.send(jsonrpc_result(id, result));
             }
             "tools/call" => {
@@ -232,20 +314,43 @@ where
                     continue;
                 }
 
+                if profile == McpProfile::Agent && !is_agent_tool(&tool_name) {
+                    let _ = out_tx.send(jsonrpc_error(
+                        id,
+                        -32601,
+                        format!("unknown or disallowed tool for agent profile: {tool_name}"),
+                    ));
+                    continue;
+                }
+
                 let cancel_rx = cancels.register(&id);
                 let cancels_clone = Arc::clone(&cancels);
                 let out_clone = out_tx.clone();
                 let sock = socket_owned.clone();
 
                 let handle = tokio::spawn(async move {
-                    let payload = dispatch_tool_call(
-                        &sock,
-                        &tool_name,
-                        arguments,
-                        default_max_output_bytes,
-                        cancel_rx,
-                    )
-                    .await;
+                    let payload = match profile {
+                        McpProfile::Full => {
+                            dispatch_tool_call(
+                                &sock,
+                                &tool_name,
+                                arguments,
+                                default_max_output_bytes,
+                                cancel_rx,
+                            )
+                            .await
+                        }
+                        McpProfile::Agent => {
+                            dispatch_agent_tool_call(
+                                &sock,
+                                &tool_name,
+                                arguments,
+                                default_max_output_bytes,
+                                cancel_rx,
+                            )
+                            .await
+                        }
+                    };
                     cancels_clone.remove(&id);
 
                     let response = match payload {
@@ -292,6 +397,192 @@ where
 
     // Client closed stdin: cancel all in-flight RPCs so sandboxes return to READY cleanly.
     cancels.cancel_all();
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    drop(out_tx);
+    writer_task.await.context("MCP stdout writer panicked")??;
+    Ok(())
+}
+
+/// Forward newline-delimited JSON-RPC 2.0 frames from `reader` to a remote `POST /mcp`
+/// endpoint and emit responses to `writer`, preserving strict stdout hygiene.
+///
+/// # Errors
+/// Returns an error if the remote MCP endpoint URI cannot be built or `reader`/`writer` I/O fails.
+pub async fn serve_remote_io<R, W>(
+    client: &RemoteHttpClient,
+    mut reader: R,
+    mut writer: W,
+) -> Result<()>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let mcp_uri = client.resolve_mcp_endpoint()?;
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            let mut encoded = serde_json::to_vec(&msg)?;
+            encoded.push(b'\n');
+            writer.write_all(&encoded).await?;
+            writer.flush().await?;
+        }
+        Ok::<(), anyhow::Error>(())
+    });
+
+    let mut handles = Vec::new();
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .await
+            .context("failed reading JSON-RPC frame from stdin")?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        let raw_val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = out_tx.send(jsonrpc_error(
+                    Value::Null,
+                    -32700,
+                    format!("parse error: {err}"),
+                ));
+                continue;
+            }
+        };
+
+        let req_id = match raw_val.as_object() {
+            Some(obj) => obj.get("id").cloned(),
+            None => Some(Value::Null),
+        };
+
+        let payload_bytes = Bytes::from(trimmed.as_bytes().to_vec());
+        let client_clone = client.clone();
+        let uri_clone = mcp_uri.clone();
+        let out_clone = out_tx.clone();
+
+        let handle = tokio::spawn(async move {
+            let resp = client_clone
+                .send_raw(
+                    Method::POST,
+                    uri_clone,
+                    Some("application/json"),
+                    Some(payload_bytes),
+                    DEFAULT_MAX_RESPONSE_BYTES,
+                )
+                .await;
+
+            match resp {
+                Ok(http_resp) if http_resp.status == StatusCode::ACCEPTED => {
+                    // JSON-RPC notifications receive 202 Accepted and MUST emit nothing to stdout.
+                    // If a request with an `id` unexpectedly received 202, emit an error so the caller does not hang.
+                    if let Some(id) = req_id {
+                        let _ = out_clone.send(jsonrpc_error(
+                            id,
+                            -32603,
+                            "remote MCP returned HTTP 202 Accepted for request expecting a response"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                Ok(http_resp)
+                    if http_resp.status.is_success()
+                        || (http_resp.status == StatusCode::BAD_REQUEST
+                            && serde_json::from_slice::<Value>(&http_resp.body)
+                                .ok()
+                                .and_then(|v| v.get("jsonrpc").cloned())
+                                .is_some()) =>
+                {
+                    match serde_json::from_slice::<Value>(&http_resp.body) {
+                        Ok(json_msg) => {
+                            if req_id.is_some() {
+                                let _ = out_clone.send(json_msg);
+                            } else {
+                                eprintln!(
+                                    "pumice mcp: ignoring unexpected body on notification response"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "pumice mcp: remote gateway returned invalid JSON (HTTP {}): {err}",
+                                http_resp.status
+                            );
+                            if let Some(id) = req_id {
+                                let _ = out_clone.send(jsonrpc_error(
+                                    id,
+                                    -32603,
+                                    format!("remote MCP returned invalid JSON: {err}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok(http_resp)
+                    if matches!(
+                        http_resp.status,
+                        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+                    ) =>
+                {
+                    let detail = extract_gateway_error_detail(&http_resp.body);
+                    eprintln!(
+                        "pumice mcp: remote authentication/authorization failed (HTTP {}): {detail}",
+                        http_resp.status
+                    );
+                    if let Some(id) = req_id {
+                        let _ = out_clone.send(jsonrpc_error(
+                            id,
+                            -32001,
+                            format!(
+                                "remote MCP authentication/authorization failed (HTTP {}): {detail}",
+                                http_resp.status
+                            ),
+                        ));
+                    }
+                }
+                Ok(http_resp) => {
+                    let detail = extract_gateway_error_detail(&http_resp.body);
+                    eprintln!(
+                        "pumice mcp: remote gateway error (HTTP {}): {detail}",
+                        http_resp.status
+                    );
+                    if let Some(id) = req_id {
+                        let _ = out_clone.send(jsonrpc_error(
+                            id,
+                            -32603,
+                            format!(
+                                "remote MCP gateway error (HTTP {}): {detail}",
+                                http_resp.status
+                            ),
+                        ));
+                    }
+                }
+                Err(err) => {
+                    eprintln!("pumice mcp: remote request failed: {err:#}");
+                    if let Some(id) = req_id {
+                        let _ = out_clone.send(jsonrpc_error(
+                            id,
+                            -32603,
+                            format!("remote MCP request failed: {err:#}"),
+                        ));
+                    }
+                }
+            }
+        });
+        handles.retain(|h: &tokio::task::JoinHandle<()>| !h.is_finished());
+        handles.push(handle);
+    }
+
     for handle in handles {
         let _ = handle.await;
     }
