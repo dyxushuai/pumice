@@ -206,7 +206,10 @@ pub(super) async fn handle_connect(
         .expect("valid empty 200 CONNECT response")
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "MITM CONNECT handler wires validated upstream socket, CA, permit, and shutdown signal"
+)]
 async fn handle_connect_mitm(
     req: Request<Incoming>,
     state: Arc<ProxyState>,

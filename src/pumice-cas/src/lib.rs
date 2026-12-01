@@ -10,21 +10,21 @@
 //! bounded stream limits, and `.git` directory protection.
 
 mod archive_io;
-pub mod delta;
-pub mod diff;
-pub mod error;
-pub mod git;
+mod delta;
+mod diff;
+mod error;
+mod git;
 mod host_fs;
-pub mod image_store;
-pub mod merge;
-pub mod merge_guard;
-pub mod object;
-pub mod patch;
+mod image_store;
+mod merge;
+mod merge_guard;
+mod object;
+mod patch;
 mod path_guard;
-pub mod remote_sync;
-pub mod safe_tar;
-pub mod store;
-pub mod types;
+mod remote_sync;
+mod safe_tar;
+mod store;
+mod types;
 
 pub use delta::{DeltaBundle, DeltaPlan, DeltaWrite, SyncOptions, SyncStats, TreeManifest};
 pub use diff::{DiffEntry, DiffStats, TreeDiff};
@@ -43,9 +43,13 @@ pub use merge::{
     BranchMergeOutcome, MergeBackOptions, MergeBackPlan, MergeBackResult, MergeConflict,
     MergeConflictKind, MergeOutcome, MergeStrategy,
 };
-pub use merge_guard::MergeSecurityWarning;
+pub use merge_guard::{MergeSecurityWarning, classify_high_risk_diff, classify_high_risk_path};
 pub use object::{Commit, FlatEntry, GcStats, NodeEntry, ObjectStore, TreeNode};
 pub use patch::UnifiedDiffOptions;
+pub use safe_tar::{
+    ArchiveStats, DEFAULT_MAX_COPY_BYTES, DEFAULT_MAX_COPY_FILES, ExtractLimits,
+    extract_tar_file_no_symlinks, extract_tar_safe, validate_guest_path, validate_tar_bytes,
+};
 pub use store::{
     BranchInfo, CheckoutMode, CheckoutOptions, CheckoutStats, CommitOptions, CommitResult,
     IngestOptions, SnapshotResult, WorkspaceStore,

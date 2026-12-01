@@ -16,6 +16,7 @@ resolver = "2"
 [workspace.package]
 version = "0.5.0"
 edition = "2024"
+rust-version = "1.99.1"
 license = "Apache-2.0"
 homepage = "https://pumice.sh"
 repository = "https://github.com/pumice-sh/pumice"
@@ -62,6 +63,7 @@ missing_debug_implementations = "warn"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
 
 [workspace.lints.clippy]
+allow_attributes_without_reason = "warn"
 ptr_as_ptr = "warn"
 undocumented_unsafe_blocks = "warn"
 cast_possible_truncation = "warn"

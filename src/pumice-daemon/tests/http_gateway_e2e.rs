@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! End-to-end tests for `pumiced`'s loopback HTTP/OpenAPI 3.1.0 gateway.
 //!

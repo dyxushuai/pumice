@@ -2,6 +2,7 @@
 name = "pumice-cas"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Host-side content-addressed workspace storage, zero-copy branching, incremental delta sync, and safe merge-back for Pumice."
 license.workspace = true
 homepage.workspace = true

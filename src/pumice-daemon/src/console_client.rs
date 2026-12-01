@@ -332,7 +332,10 @@ impl ConsoleClient {
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "copy-to-guest wire state machine streams chunks and acks across explicit channel endpoints"
+    )]
     async fn copy_to_guest_inner(
         &self,
         req_id: u64,

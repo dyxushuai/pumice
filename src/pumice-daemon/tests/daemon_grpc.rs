@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! End-to-end in-process gRPC integration tests for `pumiced`.
 //!

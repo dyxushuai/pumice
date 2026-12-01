@@ -1174,7 +1174,10 @@ impl ProxyManager {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "assembles proxy registration proto directly from validated manager settings"
+)]
 fn build_proxy_registration(
     proxy_url: String,
     allowed_hosts: Vec<String>,

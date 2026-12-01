@@ -7,8 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{ArgGroup, Parser};
-use pumice_proxy::config::ProxyFileConfig;
-use pumice_proxy::server::ProxyServer;
+use pumice_proxy::{ProxyFileConfig, ProxyServer};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 

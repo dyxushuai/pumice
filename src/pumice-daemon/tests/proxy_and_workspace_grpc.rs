@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! UDS gRPC integration tests for Path B-3 wiring:
 //! - `pumice-proxy` host-side egress policy, secret placeholder injection, guest env, and

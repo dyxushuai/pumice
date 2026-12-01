@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! Wave 3 integration and live `/dev/kvm` E2E tests covering:
 //! - Mode 1 HTTP->HTTPS upgrade and Mode 2 opt-in `CONNECT` MITM with guest CA trust injection

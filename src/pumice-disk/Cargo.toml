@@ -2,6 +2,7 @@
 name = "pumice-disk"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Host-side CoW persistent workspace disk tier for Pumice."
 license.workspace = true
 homepage.workspace = true

@@ -152,7 +152,6 @@ impl WorkspaceCasManager {
 
     /// Ingest a validated `.tar.gz` pulled from a sandbox into `branch` and update the sandbox's
     /// synced tree state.
-    #[allow(clippy::too_many_arguments)]
     pub async fn commit_pulled_tar(
         &self,
         sandbox_id: &str,

@@ -356,11 +356,6 @@ fn main_exec() -> Result<(), MainError> {
         }
     }
 
-    // Display warnings for any used deprecated parameters.
-    // Currently unused since there are no deprecated parameters. Uncomment the line when
-    // deprecating one.
-    // warn_deprecated_parameters(&arguments);
-
     let instance_info = InstanceInfo {
         id: instance_id.clone(),
         state: VmState::NotStarted,
@@ -550,10 +545,6 @@ pub fn enable_ssbd_mitigation() {
     }
 }
 
-// Log a warning for any usage of deprecated parameters.
-#[allow(unused)]
-fn warn_deprecated_parameters() {}
-
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 enum SnapshotVersionError {
     /// Unable to open snapshot state file: {0}
@@ -583,7 +574,10 @@ pub enum BuildFromJsonError {
 }
 
 // Configure and start a microVM as described by the command-line JSON.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "upstream Firecracker VMM microVM builder from JSON config"
+)]
 fn build_microvm_from_json(
     seccomp_filters: &BpfThreadMap,
     event_manager: &mut EventManager,

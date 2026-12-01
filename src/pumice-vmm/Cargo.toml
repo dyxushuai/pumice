@@ -3,6 +3,7 @@ name = "pumice-vmm"
 version.workspace = true
 authors = ["Pumice Contributors", "Amazon Firecracker team <firecracker-devel@amazon.com>"]
 edition.workspace = true
+rust-version.workspace = true
 build = "build.rs"
 description = "Embedded Linux/KVM microVM engine for Pumice, based on Firecracker with coalesced MADV_DONTNEED in-place rollback and epoch-fenced dual-port VirtioConsole."
 homepage.workspace = true

@@ -4,7 +4,10 @@
 //! two independent Unix domain socket listeners simulating `/dev/vport0p0` (Port 0 control)
 //! and `/dev/vport0p1` (Port 1 data).
 
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 use std::fs;
 use std::io::{self, Read, Write};

@@ -5,7 +5,10 @@
 //! dogfood workflow (`create -> cp in -> checkpoint -> fork -> run -> rollback -> retry -> cp out
 //! -> rm`).
 
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 mod common;
 

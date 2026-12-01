@@ -2,6 +2,7 @@
 name = "pumice-bench"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 description = "Reproducible live KVM acceptance and 6-gate benchmark suite for Pumice MVP 1."
 license.workspace = true
 homepage.workspace = true

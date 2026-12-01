@@ -81,7 +81,10 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
     // Check for the presence of deprecated `mem_file_path` field and create
     // deprecation message if found.
     let mut deprecation_message = None;
-    #[allow(deprecated)]
+    #[expect(
+        deprecated,
+        reason = "preserve backwards-compatible handling of deprecated snapshot mem_file_path field"
+    )]
     if snapshot_config.mem_file_path.is_some() || snapshot_config.enable_diff_snapshots {
         // `mem_file_path` field in request is deprecated.
         METRICS.deprecated_api.deprecated_http_api_calls.inc();
@@ -105,7 +108,10 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
     let snapshot_params = LoadSnapshotParams {
         snapshot_path: snapshot_config.snapshot_path,
         mem_backend,
-        #[allow(deprecated)]
+        #[expect(
+            deprecated,
+            reason = "preserve backwards-compatible handling of deprecated enable_diff_snapshots field"
+        )]
         track_dirty_pages: snapshot_config.enable_diff_snapshots
             || snapshot_config.track_dirty_pages,
         resume_vm: snapshot_config.resume_vm,

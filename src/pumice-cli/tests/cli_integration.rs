@@ -1,6 +1,9 @@
 //! CLI integration tests against an in-process mock `SandboxService` UDS server.
 
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 mod common;
 

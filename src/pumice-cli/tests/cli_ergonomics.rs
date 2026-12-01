@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! Integration tests for M2 CLI Ergonomics:
 //! - `pumice remote add|use|ls|rm` (`PUMICE_CONFIG`, XDG fallback, `0600`/`0700` perms, redaction)

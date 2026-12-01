@@ -1,4 +1,7 @@
-#![allow(clippy::tests_outside_test_module)]
+#![allow(
+    clippy::tests_outside_test_module,
+    reason = "integration test crate defines top-level #[test] functions"
+)]
 
 //! Integration tests for Wave 3 Remote Agent CLI & Stdio-to-HTTP MCP Bridge:
 //! - `pumice mcp --remote-url ... --token ...` against an in-process `HttpGatewayServer`

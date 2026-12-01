@@ -72,7 +72,10 @@ impl WorkerSamples {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "soak runner accepts CLI benchmark matrix parameters"
+)]
 pub(crate) async fn run_soak_suite(
     vmm_bin: &Path,
     pumiced_bin: &Path,

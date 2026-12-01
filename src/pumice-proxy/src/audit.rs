@@ -361,7 +361,7 @@ impl ProxyMetrics {
     }
 }
 
-/// Serializable point-in-time view of [`ProxyMetrics`].
+/// Serializable point-in-time view of internal proxy metrics counters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MetricsSnapshot {
     /// Total HTTP and `CONNECT` requests processed.

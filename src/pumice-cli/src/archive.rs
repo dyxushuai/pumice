@@ -6,9 +6,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
-use flate2::Compression;
+use flate2::Compression as FlateCompression;
 use flate2::write::GzEncoder;
-pub use pumice_cas::safe_tar::{DEFAULT_MAX_COPY_BYTES, DEFAULT_MAX_COPY_FILES, ExtractLimits};
+pub use pumice_cas::{
+    Compression as ArchiveCompression, DEFAULT_MAX_COPY_BYTES, DEFAULT_MAX_COPY_FILES,
+    ExtractLimits,
+};
 use pumice_proto::v1::{
     CopyFormat, CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxTrailer,
     CopyToSandboxHeader, CopyToSandboxRequest, CopyToSandboxResponse, copy_from_sandbox_response,
@@ -173,8 +176,12 @@ pub async fn copy_from_sandbox(
         CopyFormat::SingleFile => {
             write_single_file(&host_path_owned, &guest_path_owned, hdr.mode, &data)
         }
-        CopyFormat::Tar => extract_tar_safe(&host_path_owned, &data, false, limits),
-        CopyFormat::TarGz => extract_tar_safe(&host_path_owned, &data, true, limits),
+        CopyFormat::Tar => {
+            extract_tar_safe(&host_path_owned, &data, ArchiveCompression::None, limits)
+        }
+        CopyFormat::TarGz => {
+            extract_tar_safe(&host_path_owned, &data, ArchiveCompression::Gzip, limits)
+        }
         CopyFormat::Unspecified => bail!("daemon returned unspecified CopyFormat"),
     })
     .await
@@ -197,7 +204,7 @@ pub async fn copy_from_sandbox(
 
 /// Pack a local directory into a `.tar.gz` byte vector.
 pub fn pack_directory_tar_gz(dir: &Path) -> Result<Vec<u8>> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    let encoder = GzEncoder::new(Vec::new(), FlateCompression::fast());
     let mut builder = Builder::new(encoder);
     builder.follow_symlinks(false);
     builder
@@ -251,14 +258,14 @@ fn write_single_file(
     Ok((u64::try_from(data.len()).unwrap_or(u64::MAX), 1))
 }
 
-/// Safely extract a `.tar` or `.tar.gz` archive into `dest_root` via [`pumice_cas::safe_tar`].
+/// Safely extract a `.tar` or `.tar.gz` archive into `dest_root` via [`pumice_cas::extract_tar_safe`].
 pub fn extract_tar_safe(
     dest_root: &Path,
     archive_bytes: &[u8],
-    gzipped: bool,
+    compression: ArchiveCompression,
     limits: ExtractLimits,
 ) -> Result<(u64, u64)> {
-    let stats = pumice_cas::safe_tar::extract_tar_safe(dest_root, archive_bytes, gzipped, limits)?;
+    let stats = pumice_cas::extract_tar_safe(dest_root, archive_bytes, compression, limits)?;
     Ok((stats.total_bytes, stats.total_files))
 }
 
@@ -275,8 +282,13 @@ mod tests {
 
         let tgz = pack_directory_tar_gz(src.path()).unwrap();
         let dst = tempfile::tempdir().unwrap();
-        let (bytes, files) =
-            extract_tar_safe(dst.path(), &tgz, true, ExtractLimits::default()).unwrap();
+        let (bytes, files) = extract_tar_safe(
+            dst.path(),
+            &tgz,
+            ArchiveCompression::Gzip,
+            ExtractLimits::default(),
+        )
+        .unwrap();
 
         assert_eq!(bytes, 8);
         assert_eq!(files, 2);
