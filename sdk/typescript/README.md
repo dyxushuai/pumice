@@ -1,11 +1,11 @@
-# `@pumice/sdk`
+# `@pumice-sh/sdk`
 
 Zero-dependency TypeScript ESM SDK for the Pumice microVM fork/rollback REST API (`pumiced`), targeting Node 22+ and Bun using native `fetch`.
 
 ## Installation
 
 ```bash
-npm install @pumice/sdk
+npm install @pumice-sh/sdk
 ```
 
 From a local checkout:
@@ -19,7 +19,7 @@ npm run build
 ## Quick Start
 
 ```ts
-import { PumiceClient, isRunSuccess } from "@pumice/sdk";
+import { PumiceClient, isRunSuccess } from "@pumice-sh/sdk";
 
 // Defaults to PUMICE_HTTP_URL (or http://127.0.0.1:8080) and PUMICE_HTTP_AUTH_TOKEN.
 const client = new PumiceClient({
@@ -41,7 +41,7 @@ const client = new PumiceClient({
 ## Concurrent Rollout Pool
 
 ```ts
-import { PumiceClient } from "@pumice/sdk";
+import { PumiceClient } from "@pumice-sh/sdk";
 
 const client = new PumiceClient();
 await using pool = client.rolloutPool("cp-...", { size: 8 });
@@ -59,7 +59,7 @@ const results = await pool.map(patches, async (sb, patch) => {
 Real host credentials are never sent to the guest or accepted inline (`secret_value` and `KEY=VAL` strings in `host_env_var` are rejected client-side):
 
 ```ts
-import { PumiceClient } from "@pumice/sdk";
+import { PumiceClient } from "@pumice-sh/sdk";
 
 const client = new PumiceClient();
 await using sb = await client.createSandbox({
