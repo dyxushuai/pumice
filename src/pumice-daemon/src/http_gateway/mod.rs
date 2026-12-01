@@ -55,11 +55,11 @@ use handlers_cas_sync::{
 pub use handlers_io::MAX_FILE_COPY_UPLOAD_BYTES;
 use handlers_io::{handle_copy_from_sandbox, handle_copy_to_sandbox, handle_run_command_stream};
 use handlers_resources::{
-    handle_clone_disk, handle_create_disk, handle_delete_disk, handle_delete_workspace_branch,
-    handle_diff_workspace, handle_fork_workspace_branch, handle_get_disk, handle_list_disks,
-    handle_list_workspace_branches, handle_merge_back_workspace, handle_rollback_disk,
-    handle_snapshot_disk, handle_snapshot_workspace, handle_sync_workspace_from,
-    handle_sync_workspace_to,
+    handle_clone_disk, handle_create_disk, handle_delete_cache, handle_delete_disk,
+    handle_delete_workspace_branch, handle_diff_workspace, handle_fork_workspace_branch,
+    handle_get_disk, handle_list_caches, handle_list_disks, handle_list_workspace_branches,
+    handle_merge_back_workspace, handle_promote_cache, handle_rollback_disk, handle_snapshot_disk,
+    handle_snapshot_workspace, handle_sync_workspace_from, handle_sync_workspace_to,
 };
 use handlers_sandbox::{
     handle_close_pty_session, handle_create_checkpoint, handle_create_sandbox, handle_fork_sandbox,
@@ -276,6 +276,11 @@ fn build_router(state: GatewayState) -> Router {
         .route("/v1/disks/{id}/snapshot", post(handle_snapshot_disk))
         .route("/v1/disks/{id}/clone", post(handle_clone_disk))
         .route("/v1/disks/{id}/rollback", post(handle_rollback_disk))
+        .route(
+            "/v1/caches",
+            get(handle_list_caches).post(handle_promote_cache),
+        )
+        .route("/v1/caches/{key}", delete(handle_delete_cache))
         .route(
             "/v1/workspaces/branches",
             get(handle_list_workspace_branches),

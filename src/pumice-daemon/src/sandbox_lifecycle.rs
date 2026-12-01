@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pumice_proto::v1::{SandboxDiskInfo, SandboxInfo};
+use pumice_proto::v1::SandboxInfo;
 use tracing::{info, warn};
 
 use crate::baseline::{BaselineKey, CheckpointRecord, now_unix_ms};
@@ -275,14 +275,8 @@ impl SandboxManager {
 
         let disk_attachment = match disk_spec {
             Some(ref d) => {
-                let (host_path, lease) = self.disks.acquire_attachment(d, &sandbox_id)?;
-                let info = SandboxDiskInfo {
-                    disk_id: d.disk_id.as_str().to_string(),
-                    mount_path: d.mount_path.clone(),
-                    read_only: d.read_only,
-                    device_path: "/dev/vda".to_string(),
-                };
-                Some((info, lease, host_path))
+                let attached = self.disks.attach_for_sandbox(d, &sandbox_id).await?;
+                Some((attached.info, attached.lease, attached.host_path))
             }
             None => None,
         };
@@ -539,16 +533,8 @@ impl SandboxManager {
         };
 
         let disk_attachment = match disk_spec {
-            Some(ref d) => match self.disks.acquire_attachment(d, &sandbox_id) {
-                Ok((host_path, lease)) => {
-                    let info = SandboxDiskInfo {
-                        disk_id: d.disk_id.as_str().to_string(),
-                        mount_path: d.mount_path.clone(),
-                        read_only: d.read_only,
-                        device_path: "/dev/vda".to_string(),
-                    };
-                    Some((info, lease, host_path))
-                }
+            Some(ref d) => match self.disks.attach_for_sandbox(d, &sandbox_id).await {
+                Ok(attached) => Some((attached.info, attached.lease, attached.host_path)),
                 Err(err) => {
                     self.checkpoints.release_ref(&cp.id);
                     return Err(err);

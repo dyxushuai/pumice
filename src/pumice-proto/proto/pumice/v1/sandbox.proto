@@ -99,6 +99,15 @@ service SandboxService {
   // Roll back a persistent disk in place to one of its snapshots.
   rpc RollbackDisk(RollbackDiskRequest) returns (RollbackDiskResponse);
 
+  // Promote a persistent disk into an immutable 0o444 CoW cache base volume (`pumice-disk`).
+  rpc PromoteCacheBase(PromoteCacheBaseRequest) returns (PromoteCacheBaseResponse);
+
+  // List immutable 0o444 CoW cache base volumes (`pumice-disk`).
+  rpc ListCacheBases(ListCacheBasesRequest) returns (ListCacheBasesResponse);
+
+  // Delete an immutable 0o444 CoW cache base volume (`pumice-disk`).
+  rpc DeleteCacheBase(DeleteCacheBaseRequest) returns (DeleteCacheBaseResponse);
+
   // Hot-update network allowlist, TLS/MITM policy, and/or secret configuration for a running
   // sandbox without restarting its microVM or dropping active PTY sessions.
   rpc UpdateSandboxNetwork(UpdateSandboxNetworkRequest) returns (UpdateSandboxNetworkResponse);
@@ -185,6 +194,7 @@ message PersistentDiskConfig {
   string disk_id = 1;
   string mount_path = 2;
   bool read_only = 3;
+  string cache_key = 4;
   reserved 10 to 19;
 }
 
@@ -222,6 +232,8 @@ message SandboxDiskInfo {
   string mount_path = 2;
   bool read_only = 3;
   string device_path = 4;
+  string cache_key = 5;
+  bool ephemeral = 6;
   reserved 10 to 19;
 }
 
@@ -821,6 +833,46 @@ message RollbackDiskRequest {
 message RollbackDiskResponse {
   DiskInfo disk = 1;
   DiskCloneMethod clone_method = 2;
+  reserved 10 to 19;
+}
+
+message CacheBaseInfo {
+  string key = 1;
+  string digest_sha256 = 2;
+  uint64 logical_bytes = 3;
+  uint64 allocated_bytes = 4;
+  uint64 block_size = 5;
+  reserved 10 to 19;
+}
+
+message PromoteCacheBaseRequest {
+  string source_disk_id = 1;
+  string cache_key = 2;
+  reserved 10 to 19;
+}
+
+message PromoteCacheBaseResponse {
+  CacheBaseInfo cache = 1;
+  reserved 10 to 19;
+}
+
+message ListCacheBasesRequest {
+  reserved 10 to 19;
+}
+
+message ListCacheBasesResponse {
+  repeated CacheBaseInfo caches = 1;
+  reserved 10 to 19;
+}
+
+message DeleteCacheBaseRequest {
+  string cache_key = 1;
+  reserved 10 to 19;
+}
+
+message DeleteCacheBaseResponse {
+  string cache_key = 1;
+  bool deleted = 2;
   reserved 10 to 19;
 }
 

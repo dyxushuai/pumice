@@ -3,31 +3,31 @@
 use std::collections::{BTreeMap, HashMap};
 
 use pumice_proto::v1::{
-    CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus, CreateSandboxRequest,
-    DiffWorkspaceRequest, DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest,
-    ForkWorkspaceBranchRequest, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
-    NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode, PtySessionInfo, PtySessionState,
-    SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo, SandboxState, SandboxWorkspaceInfo,
-    SecretPlaceholderConfig, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
-    SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    CacheBaseInfo, CapabilityFlags, CheckpointInfo, CommandExit, CommandExitStatus,
+    CreateSandboxRequest, DiffWorkspaceRequest, DiffWorkspaceResponse, DiskCloneMethod, DiskInfo,
+    ForkSandboxRequest, ForkWorkspaceBranchRequest, MergeBackWorkspaceRequest,
+    MergeBackWorkspaceResponse, NetworkConfig, PersistentDiskConfig, ProxyUpstreamTlsMode,
+    PtySessionInfo, PtySessionState, SandboxDiskInfo, SandboxInfo, SandboxNetworkInfo,
+    SandboxState, SandboxWorkspaceInfo, SecretPlaceholderConfig, SnapshotWorkspaceRequest,
+    SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
     SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, WorkspaceBranchInfo,
     WorkspaceCommitInfo, WorkspaceConfig, WorkspaceDiffEntry, WorkspaceDiffKind,
     WorkspaceDiffStats, WorkspaceDriftEntry, WorkspaceDriftPolicy, WorkspaceGitMergeMode,
 };
 
 use super::types::{
-    CapabilityFlagsJson, CheckpointInfoJson, CommandExitJson, CommandExitStatusJson,
-    CreateSandboxRequestJson, DiffWorkspaceRequestJson, DiffWorkspaceResponseJson,
-    DiskCloneMethodJson, DiskInfoJson, ForkSandboxRequestJson, ForkWorkspaceBranchRequestJson,
-    MergeBackWorkspaceRequestJson, MergeBackWorkspaceResponseJson, NetworkConfigJson,
-    PersistentDiskConfigJson, ProxyUpstreamTlsModeJson, PtySessionInfoJson, PtySessionStateJson,
-    SandboxDiskInfoJson, SandboxInfoJson, SandboxNetworkInfoJson, SandboxStateJson,
-    SandboxWorkspaceInfoJson, SecretPlaceholderConfigJson, SnapshotWorkspaceRequestJson,
-    SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson, SyncWorkspaceFromResponseJson,
-    SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson, WorkspaceBranchInfoJson,
-    WorkspaceCommitInfoJson, WorkspaceConfigJson, WorkspaceDiffEntryJson, WorkspaceDiffKindJson,
-    WorkspaceDiffStatsJson, WorkspaceDriftEntryJson, WorkspaceDriftPolicyJson,
-    WorkspaceGitMergeModeJson,
+    CacheBaseInfoJson, CapabilityFlagsJson, CheckpointInfoJson, CommandExitJson,
+    CommandExitStatusJson, CreateSandboxRequestJson, DiffWorkspaceRequestJson,
+    DiffWorkspaceResponseJson, DiskCloneMethodJson, DiskInfoJson, ForkSandboxRequestJson,
+    ForkWorkspaceBranchRequestJson, MergeBackWorkspaceRequestJson, MergeBackWorkspaceResponseJson,
+    NetworkConfigJson, PersistentDiskConfigJson, ProxyUpstreamTlsModeJson, PtySessionInfoJson,
+    PtySessionStateJson, SandboxDiskInfoJson, SandboxInfoJson, SandboxNetworkInfoJson,
+    SandboxStateJson, SandboxWorkspaceInfoJson, SecretPlaceholderConfigJson,
+    SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson,
+    SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson,
+    WorkspaceBranchInfoJson, WorkspaceCommitInfoJson, WorkspaceConfigJson, WorkspaceDiffEntryJson,
+    WorkspaceDiffKindJson, WorkspaceDiffStatsJson, WorkspaceDriftEntryJson,
+    WorkspaceDriftPolicyJson, WorkspaceGitMergeModeJson,
 };
 
 fn btree_to_hash(map: BTreeMap<String, String>) -> HashMap<String, String> {
@@ -187,6 +187,19 @@ impl From<PersistentDiskConfigJson> for PersistentDiskConfig {
             disk_id: d.disk_id,
             mount_path: d.mount_path,
             read_only: d.read_only,
+            cache_key: d.cache_key,
+        }
+    }
+}
+
+impl From<CacheBaseInfo> for CacheBaseInfoJson {
+    fn from(c: CacheBaseInfo) -> Self {
+        Self {
+            key: c.key,
+            digest_sha256: c.digest_sha256,
+            logical_bytes: c.logical_bytes,
+            allocated_bytes: c.allocated_bytes,
+            block_size: c.block_size,
         }
     }
 }
@@ -246,6 +259,8 @@ impl From<SandboxDiskInfo> for SandboxDiskInfoJson {
             mount_path: d.mount_path,
             read_only: d.read_only,
             device_path: d.device_path,
+            cache_key: d.cache_key,
+            ephemeral: d.ephemeral,
         }
     }
 }

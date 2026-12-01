@@ -11,23 +11,24 @@ use pumice_proto::v1::{
     ClosePtySessionResponse, CopyFormat as ProtoCopyFormat, CopyFromSandboxHeader,
     CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest,
     CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest,
-    CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest,
-    DeleteDiskResponse, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
-    DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest, ForkSandboxResponse,
-    ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse, GetCapabilitiesRequest,
-    GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse, GetSandboxRequest,
-    GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse, ListDisksRequest,
-    ListDisksResponse, ListPtySessionsRequest, ListPtySessionsResponse, ListSandboxesRequest,
-    ListSandboxesResponse, ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse,
-    MergeBackWorkspaceRequest, MergeBackWorkspaceResponse, ReloadSecretsRequest,
-    ReloadSecretsResponse, RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest,
-    RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse, RollbackSandboxRequest,
-    RollbackSandboxResponse, RunCommandEvent, RunCommandRequest, RunInteractiveRequest,
-    SandboxInfo, SandboxNetworkInfo, SnapshotDiskRequest, SnapshotDiskResponse,
-    SnapshotWorkspaceRequest, SnapshotWorkspaceResponse, SyncWorkspaceFromSandboxRequest,
-    SyncWorkspaceFromSandboxResponse, SyncWorkspaceToSandboxRequest,
-    SyncWorkspaceToSandboxResponse, UpdateSandboxNetworkRequest, UpdateSandboxNetworkResponse,
-    copy_from_sandbox_response, copy_to_sandbox_request,
+    CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse, DeleteCacheBaseRequest,
+    DeleteCacheBaseResponse, DeleteDiskRequest, DeleteDiskResponse, DeleteWorkspaceBranchRequest,
+    DeleteWorkspaceBranchResponse, DiffWorkspaceRequest, DiffWorkspaceResponse, ForkSandboxRequest,
+    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
+    GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
+    GetSandboxRequest, GetSandboxResponse, ListCacheBasesRequest, ListCacheBasesResponse,
+    ListCheckpointsRequest, ListCheckpointsResponse, ListDisksRequest, ListDisksResponse,
+    ListPtySessionsRequest, ListPtySessionsResponse, ListSandboxesRequest, ListSandboxesResponse,
+    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
+    MergeBackWorkspaceResponse, PromoteCacheBaseRequest, PromoteCacheBaseResponse,
+    ReloadSecretsRequest, ReloadSecretsResponse, RemoveCheckpointRequest, RemoveCheckpointResponse,
+    RemoveSandboxRequest, RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse,
+    RollbackSandboxRequest, RollbackSandboxResponse, RunCommandEvent, RunCommandRequest,
+    RunInteractiveRequest, SandboxInfo, SandboxNetworkInfo, SnapshotDiskRequest,
+    SnapshotDiskResponse, SnapshotWorkspaceRequest, SnapshotWorkspaceResponse,
+    SyncWorkspaceFromSandboxRequest, SyncWorkspaceFromSandboxResponse,
+    SyncWorkspaceToSandboxRequest, SyncWorkspaceToSandboxResponse, UpdateSandboxNetworkRequest,
+    UpdateSandboxNetworkResponse, copy_from_sandbox_response, copy_to_sandbox_request,
 };
 use pumice_proto::wire::{CopyFormat as WireCopyFormat, PROTOCOL_VERSION};
 use tokio::sync::mpsc;
@@ -758,6 +759,47 @@ impl SandboxService for SandboxServiceImpl {
             .manager
             .disks()
             .rollback_disk(&req.disk_id, &req.snapshot_id)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn promote_cache_base(
+        &self,
+        request: Request<PromoteCacheBaseRequest>,
+    ) -> Result<Response<PromoteCacheBaseResponse>, Status> {
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .promote_cache_base(&req.source_disk_id, &req.cache_key)
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn list_cache_bases(
+        &self,
+        _request: Request<ListCacheBasesRequest>,
+    ) -> Result<Response<ListCacheBasesResponse>, Status> {
+        let resp = self
+            .manager
+            .disks()
+            .list_cache_bases()
+            .await
+            .map_err(map_sandbox_error)?;
+        Ok(Response::new(resp))
+    }
+
+    async fn delete_cache_base(
+        &self,
+        request: Request<DeleteCacheBaseRequest>,
+    ) -> Result<Response<DeleteCacheBaseResponse>, Status> {
+        let req = request.into_inner();
+        let resp = self
+            .manager
+            .disks()
+            .delete_cache_base(&req.cache_key)
             .await
             .map_err(map_sandbox_error)?;
         Ok(Response::new(resp))

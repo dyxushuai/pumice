@@ -162,6 +162,10 @@ pub struct SandboxDiskView {
     pub mount_path: String,
     pub read_only: bool,
     pub device_path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cache_key: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 impl From<&SandboxDiskInfo> for SandboxDiskView {
@@ -171,6 +175,8 @@ impl From<&SandboxDiskInfo> for SandboxDiskView {
             mount_path: d.mount_path.clone(),
             read_only: d.read_only,
             device_path: d.device_path.clone(),
+            cache_key: d.cache_key.clone(),
+            ephemeral: d.ephemeral,
         }
     }
 }
@@ -631,7 +637,14 @@ pub fn print_sandbox_attachments(sb: &SandboxInfo) {
         } else {
             &disk.mount_path
         };
-        println!("Disk:          {} -> {} ({mode})", disk.disk_id, mount);
+        if !disk.cache_key.is_empty() {
+            println!(
+                "Cache:         {} -> {} ({mode}, ephemeral: {})",
+                disk.cache_key, mount, disk.disk_id
+            );
+        } else {
+            println!("Disk:          {} -> {} ({mode})", disk.disk_id, mount);
+        }
     }
 }
 
@@ -713,7 +726,13 @@ pub fn format_sandbox_detail(sb: &SandboxInfo) -> String {
         } else {
             &disk.mount_path
         };
-        if disk.device_path.is_empty() {
+        if !disk.cache_key.is_empty() {
+            let _ = writeln!(
+                out,
+                "Cache:         {} -> {} ({mode}, ephemeral: {})",
+                disk.cache_key, mount, disk.disk_id
+            );
+        } else if disk.device_path.is_empty() {
             let _ = writeln!(out, "Disk:          {} -> {} ({mode})", disk.disk_id, mount);
         } else {
             let _ = writeln!(

@@ -11,20 +11,22 @@ use std::time::Duration;
 
 use pumice_proto::v1::sandbox_service_server::{SandboxService, SandboxServiceServer};
 use pumice_proto::v1::{
-    CapabilityFlags, CheckpointInfo, CloneDiskRequest, CloneDiskResponse, ClosePtySessionRequest,
-    ClosePtySessionResponse, CommandExit, CommandExitStatus, CopyFormat, CopyFromSandboxHeader,
-    CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer, CopyToSandboxRequest,
-    CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse, CreateDiskRequest,
-    CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse, DeleteDiskRequest,
-    DeleteDiskResponse, DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse,
-    DiffWorkspaceRequest, DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest,
-    ForkSandboxResponse, ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse,
-    GetCapabilitiesRequest, GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse,
-    GetSandboxRequest, GetSandboxResponse, ListCheckpointsRequest, ListCheckpointsResponse,
-    ListDisksRequest, ListDisksResponse, ListPtySessionsRequest, ListPtySessionsResponse,
-    ListSandboxesRequest, ListSandboxesResponse, ListWorkspaceBranchesRequest,
-    ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest, MergeBackWorkspaceResponse,
-    NetworkConfig, PersistentDiskConfig, PtySessionInfo, PtySessionState, ReloadSecretsRequest,
+    CacheBaseInfo, CapabilityFlags, CheckpointInfo, CloneDiskRequest, CloneDiskResponse,
+    ClosePtySessionRequest, ClosePtySessionResponse, CommandExit, CommandExitStatus, CopyFormat,
+    CopyFromSandboxHeader, CopyFromSandboxRequest, CopyFromSandboxResponse, CopyFromSandboxTrailer,
+    CopyToSandboxRequest, CopyToSandboxResponse, CreateCheckpointRequest, CreateCheckpointResponse,
+    CreateDiskRequest, CreateDiskResponse, CreateSandboxRequest, CreateSandboxResponse,
+    DeleteCacheBaseRequest, DeleteCacheBaseResponse, DeleteDiskRequest, DeleteDiskResponse,
+    DeleteWorkspaceBranchRequest, DeleteWorkspaceBranchResponse, DiffWorkspaceRequest,
+    DiffWorkspaceResponse, DiskCloneMethod, DiskInfo, ForkSandboxRequest, ForkSandboxResponse,
+    ForkWorkspaceBranchRequest, ForkWorkspaceBranchResponse, GetCapabilitiesRequest,
+    GetCapabilitiesResponse, GetDiskRequest, GetDiskResponse, GetSandboxRequest,
+    GetSandboxResponse, ListCacheBasesRequest, ListCacheBasesResponse, ListCheckpointsRequest,
+    ListCheckpointsResponse, ListDisksRequest, ListDisksResponse, ListPtySessionsRequest,
+    ListPtySessionsResponse, ListSandboxesRequest, ListSandboxesResponse,
+    ListWorkspaceBranchesRequest, ListWorkspaceBranchesResponse, MergeBackWorkspaceRequest,
+    MergeBackWorkspaceResponse, NetworkConfig, PersistentDiskConfig, PromoteCacheBaseRequest,
+    PromoteCacheBaseResponse, PtySessionInfo, PtySessionState, ReloadSecretsRequest,
     ReloadSecretsResponse, RemoveCheckpointRequest, RemoveCheckpointResponse, RemoveSandboxRequest,
     RemoveSandboxResponse, RollbackDiskRequest, RollbackDiskResponse, RollbackSandboxRequest,
     RollbackSandboxResponse, RunCommandEvent, RunCommandRequest, RunInteractiveRequest,
@@ -73,6 +75,7 @@ struct MockDb {
     sandboxes: HashMap<String, SandboxRecord>,
     checkpoints: HashMap<String, CheckpointRecord>,
     disks: HashMap<String, DiskInfo>,
+    caches: HashMap<String, CacheBaseInfo>,
     pty_sessions: HashMap<(String, String), MockPtySession>,
     next_sandbox_id: u64,
     next_checkpoint_id: u64,
@@ -1750,6 +1753,63 @@ impl SandboxService for MockSandboxService {
         }))
     }
 
+    async fn promote_cache_base(
+        &self,
+        request: Request<PromoteCacheBaseRequest>,
+    ) -> Result<Response<PromoteCacheBaseResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let mut db = self.state.db.lock().unwrap();
+        let src =
+            db.disks.get(&req.source_disk_id).cloned().ok_or_else(|| {
+                Status::not_found(format!("disk {} not found", req.source_disk_id))
+            })?;
+        if db.caches.contains_key(&req.cache_key) {
+            return Err(Status::failed_precondition(format!(
+                "cache {} already exists",
+                req.cache_key
+            )));
+        }
+        let info = CacheBaseInfo {
+            key: req.cache_key.clone(),
+            digest_sha256: "deadbeef".repeat(8),
+            logical_bytes: src.logical_bytes,
+            allocated_bytes: src.allocated_bytes,
+            block_size: 4096,
+        };
+        db.caches.insert(req.cache_key, info.clone());
+        Ok(Response::new(PromoteCacheBaseResponse {
+            cache: Some(info),
+        }))
+    }
+
+    async fn list_cache_bases(
+        &self,
+        _request: Request<ListCacheBasesRequest>,
+    ) -> Result<Response<ListCacheBasesResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let db = self.state.db.lock().unwrap();
+        let mut caches: Vec<_> = db.caches.values().cloned().collect();
+        caches.sort_by(|a, b| a.key.cmp(&b.key));
+        Ok(Response::new(ListCacheBasesResponse { caches }))
+    }
+
+    async fn delete_cache_base(
+        &self,
+        request: Request<DeleteCacheBaseRequest>,
+    ) -> Result<Response<DeleteCacheBaseResponse>, Status> {
+        self.state.total_rpcs.fetch_add(1, Ordering::Relaxed);
+        let req = request.into_inner();
+        let mut db = self.state.db.lock().unwrap();
+        db.caches
+            .remove(&req.cache_key)
+            .ok_or_else(|| Status::not_found(format!("cache {} not found", req.cache_key)))?;
+        Ok(Response::new(DeleteCacheBaseResponse {
+            cache_key: req.cache_key,
+            deleted: true,
+        }))
+    }
+
     async fn update_sandbox_network(
         &self,
         request: Request<UpdateSandboxNetworkRequest>,
@@ -1847,8 +1907,14 @@ fn mock_network_info(n: NetworkConfig, idx: u64) -> Option<SandboxNetworkInfo> {
 }
 
 fn mock_disk_info(d: PersistentDiskConfig) -> SandboxDiskInfo {
+    let ephemeral = !d.cache_key.is_empty();
+    let disk_id = if d.disk_id.is_empty() && ephemeral {
+        "cache-sb-mock".to_string()
+    } else {
+        d.disk_id
+    };
     SandboxDiskInfo {
-        disk_id: d.disk_id,
+        disk_id,
         mount_path: if d.mount_path.is_empty() {
             "/mnt/disk".to_string()
         } else {
@@ -1856,5 +1922,7 @@ fn mock_disk_info(d: PersistentDiskConfig) -> SandboxDiskInfo {
         },
         read_only: d.read_only,
         device_path: "/dev/vdb".to_string(),
+        cache_key: d.cache_key,
+        ephemeral,
     }
 }

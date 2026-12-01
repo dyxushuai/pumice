@@ -1710,3 +1710,72 @@ async fn pumiced_binary_wires_http_and_metrics_and_rejects_non_loopback() {
         "auth token leaked into stderr logs!"
     );
 }
+
+#[tokio::test]
+async fn http_gateway_cache_base_crud_and_openapi_routes() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let cfg = make_test_config(&tmp);
+    let bound = DaemonServer::bind(cfg).unwrap();
+    let mgr = Arc::clone(bound.manager());
+    let server = HttpGatewayServer::bind("127.0.0.1:0".parse().unwrap(), Arc::clone(&mgr), None)
+        .await
+        .unwrap();
+    let addr = server.local_addr();
+    let (http_tx, http_rx) = oneshot::channel::<()>();
+    let http_task = tokio::spawn(async move {
+        server
+            .serve_with_shutdown(async {
+                let _ = http_rx.await;
+            })
+            .await
+            .unwrap();
+    });
+
+    mgr.disks()
+        .create_disk("seed-http-cache", 8 * 1024 * 1024, "seed".into())
+        .await
+        .unwrap();
+
+    let promoted = send_json(
+        addr,
+        "POST",
+        "/v1/caches",
+        None,
+        Some(json!({
+            "source_disk_id": "seed-http-cache",
+            "cache_key": "node-deps"
+        })),
+    )
+    .await;
+    assert_eq!(
+        promoted.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&promoted.body)
+    );
+    assert_eq!(promoted.json()["cache"]["key"], "node-deps");
+
+    let listed = send_json(addr, "GET", "/v1/caches", None, None).await;
+    assert_eq!(listed.status, 200);
+    assert_eq!(listed.json()["caches"].as_array().unwrap().len(), 1);
+    assert_eq!(listed.json()["caches"][0]["key"], "node-deps");
+
+    let spec = send_json(addr, "GET", "/openapi.json", None, None).await;
+    assert_eq!(spec.status, 200);
+    let spec_json = spec.json();
+    assert!(spec_json["paths"]["/v1/caches"]["get"].is_object());
+    assert!(spec_json["paths"]["/v1/caches"]["post"].is_object());
+    assert!(spec_json["paths"]["/v1/caches/{key}"]["delete"].is_object());
+
+    let deleted = send_json(addr, "DELETE", "/v1/caches/node-deps", None, None).await;
+    assert_eq!(deleted.status, 200);
+    assert_eq!(deleted.json()["cache_key"], "node-deps");
+    assert_eq!(deleted.json()["deleted"], true);
+
+    let listed_empty = send_json(addr, "GET", "/v1/caches", None, None).await;
+    assert_eq!(listed_empty.status, 200);
+    assert!(listed_empty.json()["caches"].as_array().unwrap().is_empty());
+
+    let _ = http_tx.send(());
+    http_task.await.unwrap();
+}

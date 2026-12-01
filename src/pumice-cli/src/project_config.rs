@@ -37,6 +37,9 @@ pub struct ProjectConfig {
     /// Optional persistent CoW disk attachment.
     #[serde(default)]
     pub disk: Option<DiskProjectConfig>,
+    /// Optional ephemeral CoW clone from an immutable `0o444` cache base (mutually exclusive with `[disk]`).
+    #[serde(default)]
+    pub cache: Option<CacheProjectConfig>,
     /// Default-deny outbound egress proxy policy.
     #[serde(default)]
     pub network: NetworkProjectConfig,
@@ -82,6 +85,16 @@ pub struct WorkspaceProjectConfig {
 #[serde(deny_unknown_fields)]
 pub struct DiskProjectConfig {
     pub id: String,
+    pub mount_path: Option<String>,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+/// Anti-poisoning immutable cache base settings inside `[cache]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheProjectConfig {
+    pub key: String,
     pub mount_path: Option<String>,
     #[serde(default)]
     pub read_only: bool,
@@ -164,8 +177,14 @@ impl ProjectConfig {
                 .with_context(|| format!("invalid [remote].profile `{profile}`"))?;
         }
         validate_workspace(&self.workspace)?;
+        if self.disk.is_some() && self.cache.is_some() {
+            bail!("[disk] and [cache] cannot both be set in pumice.toml");
+        }
         if let Some(ref disk) = self.disk {
             validate_disk(disk)?;
+        }
+        if let Some(ref cache) = self.cache {
+            validate_cache(cache)?;
         }
         validate_network(&self.network)?;
         validate_secrets(&self.secrets)?;
@@ -212,14 +231,26 @@ impl LoadedProjectConfig {
             .collect()
     }
 
-    /// Convert `[disk]` to `PersistentDiskConfig`.
+    /// Convert `[disk]` or `[cache]` into `PersistentDiskConfig`.
     #[must_use]
     pub fn resolve_disk_config(&self) -> Option<PersistentDiskConfig> {
-        self.config.disk.as_ref().map(|disk| PersistentDiskConfig {
-            disk_id: disk.id.clone(),
-            mount_path: disk.mount_path.clone().unwrap_or_default(),
-            read_only: disk.read_only,
-        })
+        if let Some(ref disk) = self.config.disk {
+            return Some(PersistentDiskConfig {
+                disk_id: disk.id.clone(),
+                mount_path: disk.mount_path.clone().unwrap_or_default(),
+                read_only: disk.read_only,
+                cache_key: String::new(),
+            });
+        }
+        self.config
+            .cache
+            .as_ref()
+            .map(|cache| PersistentDiskConfig {
+                disk_id: String::new(),
+                mount_path: cache.mount_path.clone().unwrap_or_default(),
+                read_only: cache.read_only,
+                cache_key: cache.key.clone(),
+            })
     }
 }
 
@@ -279,21 +310,45 @@ fn validate_workspace(ws: &WorkspaceProjectConfig) -> Result<()> {
     Ok(())
 }
 
-fn validate_disk(disk: &DiskProjectConfig) -> Result<()> {
-    if disk.id.is_empty()
-        || disk.id.contains('/')
-        || disk.id.contains(':')
-        || disk.id.chars().any(char::is_whitespace)
+fn validate_storage_attachment(
+    id_or_key: &str,
+    mount_path: Option<&str>,
+    id_field: &str,
+    mount_field: &str,
+) -> Result<()> {
+    if id_or_key.is_empty()
+        || id_or_key == "."
+        || id_or_key == ".."
+        || id_or_key.contains('/')
+        || id_or_key.contains(':')
+        || id_or_key.chars().any(char::is_whitespace)
     {
         bail!(
-            "[disk].id `{}` must be non-empty and cannot contain whitespace, '/', or ':'",
-            disk.id
+            "{id_field} `{id_or_key}` must be non-empty and cannot be `.`/`..` or contain whitespace, '/', or ':'"
         );
     }
-    if let Some(ref mount) = disk.mount_path {
-        validate_guest_abs_path(mount, "[disk].mount_path")?;
+    if let Some(mount) = mount_path {
+        validate_guest_abs_path(mount, mount_field)?;
     }
     Ok(())
+}
+
+fn validate_disk(disk: &DiskProjectConfig) -> Result<()> {
+    validate_storage_attachment(
+        &disk.id,
+        disk.mount_path.as_deref(),
+        "[disk].id",
+        "[disk].mount_path",
+    )
+}
+
+fn validate_cache(cache: &CacheProjectConfig) -> Result<()> {
+    validate_storage_attachment(
+        &cache.key,
+        cache.mount_path.as_deref(),
+        "[cache].key",
+        "[cache].mount_path",
+    )
 }
 
 fn validate_host_list(hosts: &[String], field: &str) -> Result<()> {
@@ -626,5 +681,42 @@ allowed_hosts = ["api.example.com"]
             secrets[0].host_file_path,
             tmp.path().join("./secrets/token.txt").display().to_string()
         );
+    }
+
+    #[test]
+    fn parses_cache_section_and_rejects_disk_plus_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pumice.toml");
+        std::fs::write(
+            &path,
+            r#"
+version = 1
+
+[cache]
+key = "rust-deps"
+mount_path = "/cargo-cache"
+read_only = true
+"#,
+        )
+        .unwrap();
+        let loaded = load_project_config_from_path(&path).unwrap();
+        let resolved = loaded.resolve_disk_config().unwrap();
+        assert!(resolved.disk_id.is_empty());
+        assert_eq!(resolved.cache_key, "rust-deps");
+        assert_eq!(resolved.mount_path, "/cargo-cache");
+        assert!(resolved.read_only);
+
+        let _ = ProjectConfig::parse_str(
+            r#"
+version = 1
+
+[disk]
+id = "d1"
+
+[cache]
+key = "c1"
+"#,
+        )
+        .unwrap_err();
     }
 }

@@ -4,8 +4,9 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
-    CloneDiskRequest, CreateDiskRequest, DeleteDiskRequest, DeleteWorkspaceBranchRequest,
-    GetDiskRequest, ListDisksRequest, ListWorkspaceBranchesRequest, RollbackDiskRequest,
+    CloneDiskRequest, CreateDiskRequest, DeleteCacheBaseRequest, DeleteDiskRequest,
+    DeleteWorkspaceBranchRequest, GetDiskRequest, ListCacheBasesRequest, ListDisksRequest,
+    ListWorkspaceBranchesRequest, PromoteCacheBaseRequest, RollbackDiskRequest,
     SnapshotDiskRequest,
 };
 use tonic::Request as TonicRequest;
@@ -13,11 +14,13 @@ use tonic::Request as TonicRequest;
 use super::GatewayState;
 use super::convert::disk_clone_method_from_i32;
 use super::types::{
-    CloneDiskRequestJson, CreateDiskRequestJson, DeletedResponseJson, DiffWorkspaceRequestJson,
+    CacheBaseEnvelopeJson, CloneDiskRequestJson, CreateDiskRequestJson,
+    DeleteCacheBaseResponseJson, DeletedResponseJson, DiffWorkspaceRequestJson,
     DiffWorkspaceResponseJson, DiskCloneResponseJson, DiskEnvelopeJson,
     ForkWorkspaceBranchRequestJson, ForkWorkspaceBranchResponseJson, HttpGatewayError, JsonBody,
-    JsonResponse, ListDisksResponseJson, ListWorkspaceBranchesResponseJson,
-    MergeBackWorkspaceRequestJson, MergeBackWorkspaceResponseJson, OptionalJsonBody,
+    JsonResponse, ListCacheBasesResponseJson, ListDisksResponseJson,
+    ListWorkspaceBranchesResponseJson, MergeBackWorkspaceRequestJson,
+    MergeBackWorkspaceResponseJson, OptionalJsonBody, PromoteCacheBaseRequestJson,
     RollbackDiskRequestJson, SnapshotDiskRequestJson, SnapshotDiskResponseJson,
     SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson,
     SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson,
@@ -190,6 +193,64 @@ pub(super) async fn handle_rollback_disk(
     Ok(JsonResponse(DiskCloneResponseJson {
         disk: disk.into(),
         clone_method: disk_clone_method_from_i32(resp.clone_method),
+    }))
+}
+
+pub(super) async fn handle_list_caches(
+    State(state): State<GatewayState>,
+) -> Result<JsonResponse<ListCacheBasesResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .list_cache_bases(TonicRequest::new(ListCacheBasesRequest {}))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(ListCacheBasesResponseJson {
+        caches: resp.caches.into_iter().map(Into::into).collect(),
+    }))
+}
+
+pub(super) async fn handle_promote_cache(
+    State(state): State<GatewayState>,
+    JsonBody(body): JsonBody<PromoteCacheBaseRequestJson>,
+) -> Result<(StatusCode, JsonResponse<CacheBaseEnvelopeJson>), HttpGatewayError> {
+    let resp = state
+        .service
+        .promote_cache_base(TonicRequest::new(PromoteCacheBaseRequest {
+            source_disk_id: body.source_disk_id,
+            cache_key: body.cache_key,
+        }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    let cache = resp.cache.ok_or_else(|| {
+        HttpGatewayError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "PromoteCacheBase response omitted cache metadata",
+        )
+    })?;
+    Ok((
+        StatusCode::CREATED,
+        JsonResponse(CacheBaseEnvelopeJson {
+            cache: cache.into(),
+        }),
+    ))
+}
+
+pub(super) async fn handle_delete_cache(
+    State(state): State<GatewayState>,
+    Path(key): Path<String>,
+) -> Result<JsonResponse<DeleteCacheBaseResponseJson>, HttpGatewayError> {
+    let resp = state
+        .service
+        .delete_cache_base(TonicRequest::new(DeleteCacheBaseRequest { cache_key: key }))
+        .await
+        .map_err(HttpGatewayError::from)?
+        .into_inner();
+    Ok(JsonResponse(DeleteCacheBaseResponseJson {
+        cache_key: resp.cache_key,
+        deleted: resp.deleted,
     }))
 }
 

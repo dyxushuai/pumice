@@ -168,9 +168,16 @@ pub struct SandboxExtensionArgs {
     /// Attach a persistent CoW disk (`<ID>[:<MOUNT_PATH>[:ro]]`).
     #[arg(long, value_parser = parse_disk_spec)]
     pub disk: Option<PersistentDiskConfig>,
+
+    /// Attach an ephemeral CoW clone of an immutable cache base (`<KEY>[:<MOUNT_PATH>[:ro]]`).
+    #[arg(long, conflicts_with = "disk", value_parser = parse_cache_spec)]
+    pub cache: Option<PersistentDiskConfig>,
 }
 
 impl SandboxExtensionArgs {
+    fn to_disk_config(&self) -> Option<PersistentDiskConfig> {
+        self.disk.clone().or_else(|| self.cache.clone())
+    }
     fn to_network_config(&self) -> Result<Option<NetworkConfig>> {
         let has_active_tls_mode = matches!(
             self.upstream_tls_mode,
@@ -767,7 +774,7 @@ fn apply_project_config_to_extensions(
         }
     }
 
-    if ext.disk.is_none() {
+    if ext.disk.is_none() && ext.cache.is_none() {
         ext.disk = loaded.resolve_disk_config();
     }
 }
@@ -833,7 +840,7 @@ pub async fn run_create(ctx: &CommandContext, mut args: CreateArgs) -> Result<Ex
 
     let network = args.extensions.to_network_config()?;
     let workspace = args.extensions.to_workspace_config()?;
-    let disk = args.extensions.disk;
+    let disk = args.extensions.to_disk_config();
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
@@ -1673,7 +1680,7 @@ pub async fn run_fork(ctx: &CommandContext, mut args: ForkArgs) -> Result<ExitCo
 
     let network = args.extensions.to_network_config()?;
     let workspace = args.extensions.to_workspace_config()?;
-    let disk = args.extensions.disk;
+    let disk = args.extensions.to_disk_config();
 
     let mut client = connect_uds(&ctx.socket_path).await?;
     let resp = client
@@ -1973,60 +1980,93 @@ pub fn parse_secret_placeholder_spec(raw: &str) -> Result<SecretPlaceholderConfi
     })
 }
 
-fn parse_disk_spec(raw: &str) -> Result<PersistentDiskConfig> {
-    let mut segments = raw.split(':');
-    let disk_id = segments.next().unwrap_or("").trim();
-    if disk_id.is_empty() || disk_id == "." || disk_id == ".." || disk_id.contains('/') {
-        bail!("invalid --disk spec '{raw}': invalid disk ID");
-    }
-    let (mount_path, read_only) = match (segments.next(), segments.next(), segments.next()) {
-        (None, _, _) => (String::new(), false),
+fn parse_mount_and_mode_tail(
+    mut segments: std::str::Split<'_, char>,
+    flag: &str,
+    spec_usage: &str,
+    raw: &str,
+) -> Result<(String, bool)> {
+    match (segments.next(), segments.next(), segments.next()) {
+        (None, _, _) => Ok((String::new(), false)),
         (Some(seg1), None, _) => {
             let seg1 = seg1.trim();
             if seg1.is_empty() {
-                bail!("invalid --disk spec '{raw}': empty mount path after ':'");
+                bail!("invalid {flag} spec '{raw}': empty mount path after ':'");
             }
             if seg1 == "ro" {
-                (String::new(), true)
+                Ok((String::new(), true))
             } else if seg1 == "rw" {
-                (String::new(), false)
+                Ok((String::new(), false))
             } else {
                 if seg1.contains('\0') {
-                    bail!("invalid --disk spec '{raw}': mount path cannot contain NUL bytes");
+                    bail!("invalid {flag} spec '{raw}': mount path cannot contain NUL bytes");
                 }
                 if !seg1.starts_with('/') {
-                    bail!("invalid --disk spec '{raw}': mount path '{seg1}' must start with '/'");
+                    bail!("invalid {flag} spec '{raw}': mount path '{seg1}' must start with '/'");
                 }
-                (seg1.to_string(), false)
+                Ok((seg1.to_string(), false))
             }
         }
         (Some(seg1), Some(seg2), None) => {
             let mount = seg1.trim();
             let mode = seg2.trim();
             if mount.contains('\0') {
-                bail!("invalid --disk spec '{raw}': mount path cannot contain NUL bytes");
+                bail!("invalid {flag} spec '{raw}': mount path cannot contain NUL bytes");
             }
             if !mount.is_empty() && !mount.starts_with('/') {
-                bail!("invalid --disk spec '{raw}': mount path '{mount}' must start with '/'");
+                bail!("invalid {flag} spec '{raw}': mount path '{mount}' must start with '/'");
             }
             let ro = match mode {
                 "ro" => true,
                 "rw" => false,
                 other => bail!(
-                    "invalid --disk spec '{raw}': unknown mode '{other}' (expected 'ro' or 'rw')"
+                    "invalid {flag} spec '{raw}': unknown mode '{other}' (expected 'ro' or 'rw')"
                 ),
             };
-            (mount.to_string(), ro)
+            Ok((mount.to_string(), ro))
         }
         (Some(_), Some(_), Some(_)) => {
-            bail!("invalid --disk spec '{raw}': expected <ID>[:<MOUNT_PATH>[:ro]]");
+            bail!("invalid {flag} spec '{raw}': expected {spec_usage}");
         }
-    };
+    }
+}
+
+fn parse_disk_spec(raw: &str) -> Result<PersistentDiskConfig> {
+    let mut segments = raw.split(':');
+    let disk_id = segments.next().unwrap_or("").trim();
+    if disk_id.is_empty() || disk_id == "." || disk_id == ".." || disk_id.contains('/') {
+        bail!("invalid --disk spec '{raw}': invalid disk ID");
+    }
+    let (mount_path, read_only) =
+        parse_mount_and_mode_tail(segments, "--disk", "<ID>[:<MOUNT_PATH>[:ro]]", raw)?;
 
     Ok(PersistentDiskConfig {
         disk_id: disk_id.to_string(),
         mount_path,
         read_only,
+        cache_key: String::new(),
+    })
+}
+
+fn parse_cache_spec(raw: &str) -> Result<PersistentDiskConfig> {
+    let mut segments = raw.split(':');
+    let cache_key = segments.next().unwrap_or("").trim();
+    if cache_key.is_empty()
+        || cache_key == "."
+        || cache_key == ".."
+        || cache_key.contains('/')
+        || cache_key.chars().any(char::is_whitespace)
+    {
+        bail!("invalid --cache spec '{raw}': invalid cache key");
+    }
+    let (mount_path, read_only) =
+        parse_mount_and_mode_tail(segments, "--cache", "<KEY>[:<MOUNT_PATH>[:ro]]", raw)?;
+
+    Ok(PersistentDiskConfig {
+        disk_id: String::new(),
+        mount_path,
+        read_only,
+        cache_key: cache_key.to_string(),
     })
 }
 
@@ -2198,6 +2238,32 @@ mod tests {
         let _ = parse_disk_spec("work-disk:relative").unwrap_err();
         let _ = parse_disk_spec("work-disk:/mnt/work:bad").unwrap_err();
         let _ = parse_disk_spec("work-disk:/mnt/work:ro:extra").unwrap_err();
+    }
+
+    #[test]
+    fn cache_spec_parsing_and_disk_conflict() {
+        use clap::Parser;
+
+        let bare = parse_cache_spec("rust-deps").unwrap();
+        assert!(bare.disk_id.is_empty());
+        assert_eq!(bare.cache_key, "rust-deps");
+        assert!(bare.mount_path.is_empty());
+        assert!(!bare.read_only);
+
+        let mounted_ro = parse_cache_spec("node-deps:/deps:ro").unwrap();
+        assert!(mounted_ro.disk_id.is_empty());
+        assert_eq!(mounted_ro.cache_key, "node-deps");
+        assert_eq!(mounted_ro.mount_path, "/deps");
+        assert!(mounted_ro.read_only);
+
+        let _ = parse_cache_spec("").unwrap_err();
+        let _ = parse_cache_spec("bad/key").unwrap_err();
+        let _ = parse_cache_spec("rust-deps:relative").unwrap_err();
+
+        let _ = crate::commands::Cli::try_parse_from([
+            "pumice", "sandbox", "create", "--disk", "d1", "--cache", "c1",
+        ])
+        .unwrap_err();
     }
 
     #[test]

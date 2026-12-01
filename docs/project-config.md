@@ -38,7 +38,7 @@ Override or disable automatic discovery explicitly:
 
 Merge behavior:
 
-- Scalar fields (`--vcpus`, `--mem-mib`, `--boot-timeout-ms`, `--image`, `<CHECKPOINT_ID>`, `--disk`, workspace source) fall back to `pumice.toml` only when omitted on the CLI.
+- Scalar fields (`--vcpus`, `--mem-mib`, `--boot-timeout-ms`, `--image`, `<CHECKPOINT_ID>`, `--disk` / `--cache`, workspace source) fall back to `pumice.toml` only when omitted on the CLI.
 - `env`, `labels`, `allow_hosts`, `upstream_tls_hosts`, `mitm_hosts`, and `secrets` combine project defaults with CLI overrides, with CLI values winning on conflicting keys or secret names.
 - Relative `[workspace].dir` and `[[secrets]].host_file` paths resolve relative to the directory containing `pumice.toml`.
 - `pumice mcp` and `pumice mcp config` use `[remote].profile` when neither `--remote-url` nor `--remote-profile` (`PUMICE_REMOTE_URL` / `PUMICE_PROFILE`) is passed.
@@ -68,9 +68,14 @@ git = true
 # branch = "feature-x"
 
 [disk]
-id = "cargo-cache"
-mount_path = "/cargo-cache"
-read_only = true
+id = "workspace-data"
+mount_path = "/data"
+read_only = false
+# Or attach an ephemeral CoW clone from an immutable 0o444 cache base (`pumice cache promote`):
+# [cache]
+# key = "cargo-cache"
+# mount_path = "/cargo-cache"
+# read_only = true
 
 [network]
 enabled = true
@@ -97,4 +102,5 @@ inject_body = true
 
 - Unknown TOML keys are rejected (`deny_unknown_fields`).
 - Inline secret literals are never accepted: `[[secrets]]` requires either `host_env_var` (an env var name without `=` or whitespace) or `host_file`, and conflicts with reserved proxy env vars (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) are rejected.
-- Guest paths (`[workspace].mount_path`, `[disk].mount_path`) must be absolute `/` paths without `..` or NUL bytes.
+- Guest paths (`[workspace].mount_path`, `[disk].mount_path`, `[cache].mount_path`) must be absolute `/` paths without `..` or NUL bytes.
+- `[disk]` and `[cache]` are mutually exclusive in `pumice.toml` (and `--disk` / `--cache` on the CLI).
