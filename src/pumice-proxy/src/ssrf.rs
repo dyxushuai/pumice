@@ -50,7 +50,7 @@ impl fmt::Display for ForbiddenIpReason {
 
 /// Canonicalize an [`IpAddr`], unwrapping IPv4-mapped IPv6 (`::ffff:a.b.c.d`) into its IPv4 form.
 #[must_use]
-pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+pub(crate) fn canonicalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(v4) => IpAddr::V4(v4),
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -62,7 +62,7 @@ pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
 
 /// Return `true` if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`).
 #[must_use]
-pub fn is_loopback_canonical(ip: IpAddr) -> bool {
+pub(crate) fn is_loopback_canonical(ip: IpAddr) -> bool {
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => v4.is_loopback(),
         IpAddr::V6(v6) => v6.is_loopback(),
@@ -105,7 +105,7 @@ fn extract_embedded_ipv4(ip: Ipv6Addr) -> Option<Ipv4Addr> {
 /// `169.254.170.2`, `100.100.100.200`, AWS IPv6 IMDS `fd00:ec2::254`, or an IPv4-embedded IPv6
 /// representation of any of those endpoints such as `::ffff:`, NAT64, or 6to4).
 #[must_use]
-pub fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
+pub(crate) fn is_cloud_metadata_ip(ip: IpAddr) -> bool {
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => is_ipv4_cloud_metadata(v4),
         IpAddr::V6(v6) => {

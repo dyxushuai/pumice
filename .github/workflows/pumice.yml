@@ -146,7 +146,8 @@ jobs:
             -p pumice-daemon \
             -p pumice-cli \
             -p pumice-bench \
-            --no-deps
+            --no-deps \
+            --document-private-items
 
       - name: Check embedded VMM crate
         run: cargo check -p pumice-vmm

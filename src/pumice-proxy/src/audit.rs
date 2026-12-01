@@ -321,7 +321,7 @@ impl AuditSink for MemoryAuditSink {
 
 /// Lock-free atomic metrics counters maintained by a proxy server.
 #[derive(Debug, Default)]
-pub struct ProxyMetrics {
+pub(crate) struct ProxyMetrics {
     pub(crate) requests_total: AtomicU64,
     pub(crate) http_allowed: AtomicU64,
     pub(crate) connect_allowed: AtomicU64,
@@ -341,7 +341,7 @@ pub struct ProxyMetrics {
 impl ProxyMetrics {
     /// Capture an immutable point-in-time [`MetricsSnapshot`].
     #[must_use]
-    pub fn snapshot(&self) -> MetricsSnapshot {
+    pub(crate) fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             requests_total: self.requests_total.load(Ordering::Relaxed),
             http_allowed: self.http_allowed.load(Ordering::Relaxed),

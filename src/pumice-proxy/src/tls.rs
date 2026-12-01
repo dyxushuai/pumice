@@ -38,13 +38,13 @@ use crate::error::{PolicyError, TlsError};
 use crate::policy::{AllowRule, HostPattern, normalize_host};
 
 /// Default validity duration for a generated ephemeral MITM root CA (30 days).
-pub const DEFAULT_MITM_CA_VALIDITY: Duration = Duration::from_secs(30 * 24 * 3600);
+const DEFAULT_MITM_CA_VALIDITY: Duration = Duration::from_secs(30 * 24 * 3600);
 
 /// Default validity duration for minted per-host leaf certificates (24 hours).
-pub const DEFAULT_MITM_LEAF_VALIDITY: Duration = Duration::from_secs(24 * 3600);
+const DEFAULT_MITM_LEAF_VALIDITY: Duration = Duration::from_secs(24 * 3600);
 
 /// Default maximum number of minted per-host leaf certificates retained in memory.
-pub const DEFAULT_MAX_CACHED_LEAF_CERTS: usize = 256;
+const DEFAULT_MAX_CACHED_LEAF_CERTS: usize = 256;
 
 /// Clock-skew backdate applied to `notBefore` on generated CA and leaf certificates.
 const CERT_NOT_BEFORE_BACKDATE: Duration = Duration::from_secs(3600);

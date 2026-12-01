@@ -325,7 +325,7 @@ impl<'de> Deserialize<'de> for HostPattern {
 ///
 /// # Errors
 /// Returns [`PolicyError::InvalidHostPattern`] if the host is empty or syntactically invalid.
-pub fn normalize_host(raw: &str) -> Result<String, PolicyError> {
+pub(crate) fn normalize_host(raw: &str) -> Result<String, PolicyError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(PolicyError::InvalidHostPattern {

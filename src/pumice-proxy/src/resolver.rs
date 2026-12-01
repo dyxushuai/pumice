@@ -14,7 +14,7 @@ use crate::policy::{EgressPolicy, PolicyDecision, normalize_host};
 use crate::ssrf::canonicalize_ip;
 
 /// Default timeout for host DNS resolution.
-pub const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+const DEFAULT_DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Asynchronous hostname resolver abstraction so tests and callers can supply deterministic
 /// resolution without hitting public DNS.
