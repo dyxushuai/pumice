@@ -552,11 +552,15 @@ jobs:
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Check pumice-cli on macOS x86_64
-        run: cargo check -p pumice-cli --all-targets --target x86_64-apple-darwin
+      - name: Check pumice-cli binary & lib on macOS x86_64
+        run: cargo check -p pumice-cli --lib --bins --target x86_64-apple-darwin
 
-      - name: Run pumice-cli unit tests on macOS arm64
-        run: cargo test -p pumice-cli --lib
+      - name: Test pumice-cas and pumice-cli libs and build pumice binary on macOS arm64
+        run: |
+          cargo test -p pumice-cas --lib
+          cargo test -p pumice-cli --lib
+          cargo build -p pumice-cli --bin pumice
+          ./build/cargo_target/debug/pumice --help >/dev/null
 
   site:
     name: Site & Installer (shellcheck, node)
