@@ -1,6 +1,6 @@
 [package]
 name = "pumice-daemon"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Local microVM sandbox daemon (`pumiced`) for the Pumice engine."
 license = "Apache-2.0"
@@ -25,10 +25,10 @@ bytes = "1.12.2"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 libc = "0.2.191"
-pumice-cas = { version = "0.4.0", path = "../pumice-cas" }
-pumice-disk = { version = "0.4.0", path = "../pumice-disk" }
-pumice-proto = { version = "0.4.0", path = "../pumice-proto" }
-pumice-proxy = { version = "0.4.0", path = "../pumice-proxy" }
+pumice-cas = { version = "0.5.0", path = "../pumice-cas" }
+pumice-disk = { version = "0.5.0", path = "../pumice-disk" }
+pumice-proto = { version = "0.5.0", path = "../pumice-proto" }
+pumice-proxy = { version = "0.5.0", path = "../pumice-proxy" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.10.9"

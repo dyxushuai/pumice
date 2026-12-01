@@ -1,6 +1,6 @@
 [package]
 name = "pumice-agent"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "Minimal static PID 1 guest agent for Pumice microVMs."
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ bench = false
 [dependencies]
 flate2 = { version = "1.1.11", default-features = false, features = ["miniz_oxide"] }
 libc = "0.2.186"
-pumice-proto = { version = "0.4.0", path = "../pumice-proto", default-features = false }
+pumice-proto = { version = "0.5.0", path = "../pumice-proto", default-features = false }
 tar = { version = "0.4.46", default-features = false }
 
 [lints]
