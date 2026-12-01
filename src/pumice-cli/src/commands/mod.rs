@@ -1,5 +1,6 @@
 //! CLI command tree and dispatcher for `pumice`.
 
+pub mod cache;
 pub mod checkpoint;
 pub mod config;
 pub mod daemon;
@@ -55,6 +56,8 @@ pub enum Command {
     Workspace(workspace::WorkspaceArgs),
     /// Manage persistent CoW workspace disks.
     Disk(disk::DiskArgs),
+    /// Manage immutable anti-poisoning CoW cache base volumes.
+    Cache(cache::CacheArgs),
     /// Manage saved remote `pumiced` gateway profiles.
     Remote(remote::RemoteArgs),
     /// Mint, list, and revoke scoped agent tokens on a remote `pumiced` gateway.
@@ -136,6 +139,7 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Image(args) => image::execute(&ctx, args).await,
         Command::Workspace(args) => workspace::execute(&ctx, args).await,
         Command::Disk(args) => disk::execute(&ctx, args).await,
+        Command::Cache(args) => cache::execute(&ctx, args).await,
         Command::Remote(args) => remote::execute(&ctx, args).await,
         Command::Token(args) => token::execute(&ctx, args).await,
         Command::Mcp(args) => mcp::execute(&ctx, args).await,

@@ -527,6 +527,8 @@ pub struct PersistentDiskConfigJson {
     pub mount_path: String,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub read_only: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cache_key: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -560,6 +562,10 @@ pub struct SandboxDiskInfoJson {
     pub mount_path: String,
     pub read_only: bool,
     pub device_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub cache_key: String,
+    #[serde(default)]
+    pub ephemeral: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -635,6 +641,15 @@ pub struct DiskInfoJson {
     pub label: String,
     pub attached_sandbox_id: String,
     pub snapshots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheBaseInfoJson {
+    pub key: String,
+    pub digest_sha256: String,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub block_size: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

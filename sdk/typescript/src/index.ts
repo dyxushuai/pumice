@@ -23,6 +23,7 @@ export { RolloutPool } from "./pool.js";
 export { SandboxHandle } from "./sandbox.js";
 export {
   buildCheckpointTree,
+  type CacheBaseInfo,
   type Capabilities,
   type CapabilityFlags,
   type CgroupDiagnostics,
@@ -42,6 +43,7 @@ export {
   type CreateSandboxRequest,
   type CreateSandboxResponse,
   decodeOutputBase64,
+  type DeleteCacheBaseResult,
   type DeleteDiskResult,
   type DeleteWorkspaceBranchResult,
   type DiffWorkspaceRequest,
@@ -62,6 +64,7 @@ export {
   type MergeBackWorkspaceRequest,
   type NetworkConfig,
   type PersistentDiskConfig,
+  type PromoteCacheBaseRequest,
   ProxyUpstreamTlsMode,
   type PtySessionInfo,
   PtySessionState,

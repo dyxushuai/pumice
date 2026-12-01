@@ -192,6 +192,21 @@ class SandboxServiceStub:
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
                 response_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
                 _registered_method=True)
+        self.PromoteCacheBase = channel.unary_unary(
+                '/pumice.v1.SandboxService/PromoteCacheBase',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseResponse.FromString,
+                _registered_method=True)
+        self.ListCacheBases = channel.unary_unary(
+                '/pumice.v1.SandboxService/ListCacheBases',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesResponse.FromString,
+                _registered_method=True)
+        self.DeleteCacheBase = channel.unary_unary(
+                '/pumice.v1.SandboxService/DeleteCacheBase',
+                request_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseRequest.SerializeToString,
+                response_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseResponse.FromString,
+                _registered_method=True)
         self.UpdateSandboxNetwork = channel.unary_unary(
                 '/pumice.v1.SandboxService/UpdateSandboxNetwork',
                 request_serializer=pumice_dot_v1_dot_sandbox__pb2.UpdateSandboxNetworkRequest.SerializeToString,
@@ -427,6 +442,27 @@ class SandboxServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def PromoteCacheBase(self, request, context):
+        """Promote a persistent disk into an immutable 0o444 CoW cache base volume (`pumice-disk`).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def ListCacheBases(self, request, context):
+        """List immutable 0o444 CoW cache base volumes (`pumice-disk`).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteCacheBase(self, request, context):
+        """Delete an immutable 0o444 CoW cache base volume (`pumice-disk`).
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def UpdateSandboxNetwork(self, request, context):
         """Hot-update network allowlist, TLS/MITM policy, and/or secret configuration for a running
         sandbox without restarting its microVM or dropping active PTY sessions.
@@ -600,6 +636,21 @@ def add_SandboxServiceServicer_to_server(servicer, server):
                     servicer.RollbackDisk,
                     request_deserializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.FromString,
                     response_serializer=pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.SerializeToString,
+            ),
+            'PromoteCacheBase': grpc.unary_unary_rpc_method_handler(
+                    servicer.PromoteCacheBase,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseResponse.SerializeToString,
+            ),
+            'ListCacheBases': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListCacheBases,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesResponse.SerializeToString,
+            ),
+            'DeleteCacheBase': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteCacheBase,
+                    request_deserializer=pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseRequest.FromString,
+                    response_serializer=pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseResponse.SerializeToString,
             ),
             'UpdateSandboxNetwork': grpc.unary_unary_rpc_method_handler(
                     servicer.UpdateSandboxNetwork,
@@ -1452,6 +1503,87 @@ class SandboxService:
             '/pumice.v1.SandboxService/RollbackDisk',
             pumice_dot_v1_dot_sandbox__pb2.RollbackDiskRequest.SerializeToString,
             pumice_dot_v1_dot_sandbox__pb2.RollbackDiskResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PromoteCacheBase(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/PromoteCacheBase',
+            pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.PromoteCacheBaseResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListCacheBases(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/ListCacheBases',
+            pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.ListCacheBasesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteCacheBase(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/pumice.v1.SandboxService/DeleteCacheBase',
+            pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseRequest.SerializeToString,
+            pumice_dot_v1_dot_sandbox__pb2.DeleteCacheBaseResponse.FromString,
             options,
             channel_credentials,
             insecure,

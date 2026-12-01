@@ -4,7 +4,7 @@
 //! attachments when no writer holds the disk, blocks destructive or mutating disk operations while
 //! attached, and executes blocking `DiskStore` calls off the Tokio async executor.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,15 +13,17 @@ use std::sync::{Arc, Mutex};
 use std::time::UNIX_EPOCH;
 
 use pumice_disk::{
-    CloneMethod, DiskError, DiskFormatOptions, DiskId, DiskStore, OverwritePolicy, SnapshotId,
-    clone_image, file_usage,
+    CacheBaseInfo, CacheKey, CloneMethod, DiskError, DiskFormatOptions, DiskId, DiskStore,
+    OverwritePolicy, SnapshotId, clone_image, file_usage,
 };
 use pumice_proto::v1::{
-    CloneDiskResponse, CreateDiskResponse, DeleteDiskResponse, DiskCloneMethod, DiskInfo,
-    GetDiskResponse, ListDisksResponse, PersistentDiskConfig, RollbackDiskResponse,
-    SnapshotDiskResponse,
+    CacheBaseInfo as ProtoCacheBaseInfo, CloneDiskResponse, CreateDiskResponse,
+    DeleteCacheBaseResponse, DeleteDiskResponse, DiskCloneMethod, DiskInfo, GetDiskResponse,
+    ListCacheBasesResponse, ListDisksResponse, PersistentDiskConfig, PromoteCacheBaseResponse,
+    RollbackDiskResponse, SandboxDiskInfo, SnapshotDiskResponse,
 };
 use serde::{Deserialize, Serialize};
+use tracing::warn;
 
 use crate::archive::validate_guest_path;
 use crate::baseline::now_unix_ms;
@@ -93,12 +95,29 @@ impl CheckpointDiskUnmount {
 /// `created_at_unix_ms`).
 const META_DIR: &str = "meta";
 
-/// Validated persistent disk attachment specification resolved before VM boot or fork.
+/// Source backing a sandbox `/dev/vda` attachment.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiskAttachmentSource {
+    /// Persistent mutable/shared CoW disk tracked by `DiskStore`.
+    Persistent(DiskId),
+    /// Ephemeral CoW clone forked from an immutable `0o444` cache base.
+    CacheBase(CacheKey),
+}
+
+/// Validated persistent disk or cache base attachment specification resolved before VM boot or fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidatedDiskSpec {
-    pub disk_id: DiskId,
+    pub source: DiskAttachmentSource,
     pub mount_path: String,
     pub read_only: bool,
+}
+
+/// Host path, guest metadata, and RAII lease guard produced by attaching a disk or cache clone.
+#[derive(Debug)]
+pub struct AttachedDisk {
+    pub host_path: PathBuf,
+    pub info: SandboxDiskInfo,
+    pub lease: DiskLeaseGuard,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -121,13 +140,15 @@ struct DiskLockState {
     maint_op: Option<&'static str>,
 }
 
-/// RAII lease guard releasing an attached persistent disk from [`DiskManager`] on drop.
+/// RAII lease guard releasing an attached persistent disk (and deleting any ephemeral cache
+/// clone) from [`DiskManager`] on drop.
 #[derive(Debug)]
 pub struct DiskLeaseGuard {
     manager: Arc<DiskManager>,
     disk_id: String,
     sandbox_id: String,
     read_only: bool,
+    ephemeral_disk_id: Option<DiskId>,
     released: bool,
 }
 
@@ -150,6 +171,9 @@ impl DiskLeaseGuard {
         self.released = true;
         self.manager
             .release_attachment(&self.disk_id, &self.sandbox_id, self.read_only);
+        if let Some(ephemeral_id) = self.ephemeral_disk_id.take() {
+            self.manager.cleanup_ephemeral_disk(&ephemeral_id);
+        }
     }
 }
 
@@ -185,6 +209,7 @@ pub struct DiskManager {
     store: Arc<DiskStore>,
     meta_dir: PathBuf,
     locks: Arc<Mutex<HashMap<String, DiskLockState>>>,
+    ephemeral_disks: Arc<Mutex<HashSet<String>>>,
     checkpoint_mode: AtomicU8,
 }
 
@@ -204,6 +229,7 @@ impl DiskManager {
             store: Arc::new(store),
             meta_dir,
             locks: Arc::new(Mutex::new(HashMap::new())),
+            ephemeral_disks: Arc::new(Mutex::new(HashSet::new())),
             checkpoint_mode: AtomicU8::new(default_mode as u8),
         })
     }
@@ -320,48 +346,134 @@ impl DiskManager {
         &self,
         cfg: &PersistentDiskConfig,
     ) -> Result<Option<ValidatedDiskSpec>, SandboxError> {
-        if cfg.disk_id.is_empty() {
+        if cfg.disk_id.is_empty() && cfg.cache_key.is_empty() {
             if !cfg.mount_path.is_empty() || cfg.read_only {
                 return Err(SandboxError::InvalidArgument(
-                    "disk.disk_id must not be empty when mount_path or read_only are set"
+                    "disk.disk_id or disk.cache_key must not be empty when mount_path or read_only are set"
                         .to_string(),
                 ));
             }
             return Ok(None);
         }
+        if !cfg.disk_id.is_empty() && !cfg.cache_key.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "disk.disk_id and disk.cache_key cannot both be set".to_string(),
+            ));
+        }
 
-        let disk_id = DiskId::try_new(&cfg.disk_id)
-            .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk.disk_id: {e}")))?;
+        let source = if !cfg.cache_key.is_empty() {
+            let key = CacheKey::try_new(&cfg.cache_key).map_err(|e| {
+                SandboxError::InvalidArgument(format!("invalid disk.cache_key: {e}"))
+            })?;
+            DiskAttachmentSource::CacheBase(key)
+        } else {
+            let disk_id = DiskId::try_new(&cfg.disk_id)
+                .map_err(|e| SandboxError::InvalidArgument(format!("invalid disk.disk_id: {e}")))?;
+            DiskAttachmentSource::Persistent(disk_id)
+        };
         let mount_path = normalize_disk_mount_path(&cfg.mount_path)?;
         Ok(Some(ValidatedDiskSpec {
-            disk_id,
+            source,
             mount_path,
             read_only: cfg.read_only,
         }))
     }
 
-    /// Acquire an attachment lease for `spec` on `sandbox_id` and return the host image path plus
-    /// an RAII [`DiskLeaseGuard`].
-    ///
-    /// Enforces single-writer exclusivity:
-    /// - A read-write attachment requires zero active attachments (RW or RO) and zero maintenance
-    ///   ops.
-    /// - A read-only attachment requires no active RW attachment and zero maintenance ops.
-    ///
-    /// # Errors
-    /// Returns [`SandboxError::NotFound`] if the disk does not exist or
-    /// [`SandboxError::FailedPrecondition`] if another sandbox or maintenance operation holds an
-    /// incompatible lease.
+    /// Attach either a persistent disk or an ephemeral CoW clone of a read-only cache base.
+    pub async fn attach_for_sandbox(
+        self: &Arc<Self>,
+        spec: &ValidatedDiskSpec,
+        sandbox_id: &str,
+    ) -> Result<AttachedDisk, SandboxError> {
+        match &spec.source {
+            DiskAttachmentSource::Persistent(disk_id) => {
+                let (host_path, lease) =
+                    self.acquire_persistent_attachment(disk_id, spec.read_only, sandbox_id, None)?;
+                Ok(AttachedDisk {
+                    host_path,
+                    info: SandboxDiskInfo {
+                        disk_id: disk_id.as_str().to_string(),
+                        mount_path: spec.mount_path.clone(),
+                        read_only: spec.read_only,
+                        device_path: "/dev/vda".to_string(),
+                        cache_key: String::new(),
+                        ephemeral: false,
+                    },
+                    lease,
+                })
+            }
+            DiskAttachmentSource::CacheBase(cache_key) => {
+                let ephem_id = DiskId::try_new(format!("cache-{sandbox_id}")).map_err(|e| {
+                    SandboxError::InvalidArgument(format!("invalid ephemeral cache disk id: {e}"))
+                })?;
+                self.register_ephemeral_disk(ephem_id.as_str())?;
+
+                let store = Arc::clone(&self.store);
+                let key_clone = cache_key.clone();
+                let dst_clone = ephem_id.clone();
+                if let Err(err) = run_blocking(move || {
+                    store
+                        .clone_ephemeral_cache(&key_clone, &dst_clone)
+                        .map_err(map_disk_error)
+                })
+                .await
+                {
+                    self.unregister_ephemeral_disk(ephem_id.as_str());
+                    return Err(err);
+                }
+
+                match self.acquire_persistent_attachment(
+                    &ephem_id,
+                    spec.read_only,
+                    sandbox_id,
+                    Some(ephem_id.clone()),
+                ) {
+                    Ok((host_path, lease)) => Ok(AttachedDisk {
+                        host_path,
+                        info: SandboxDiskInfo {
+                            disk_id: ephem_id.as_str().to_string(),
+                            mount_path: spec.mount_path.clone(),
+                            read_only: spec.read_only,
+                            device_path: "/dev/vda".to_string(),
+                            cache_key: cache_key.as_str().to_string(),
+                            ephemeral: true,
+                        },
+                        lease,
+                    }),
+                    Err(err) => {
+                        self.cleanup_ephemeral_disk(&ephem_id);
+                        Err(err)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Acquire an attachment lease for a persistent disk `spec` on `sandbox_id` and return the
+    /// host image path plus an RAII [`DiskLeaseGuard`].
     pub fn acquire_attachment(
         self: &Arc<Self>,
         spec: &ValidatedDiskSpec,
         sandbox_id: &str,
     ) -> Result<(PathBuf, DiskLeaseGuard), SandboxError> {
-        self.store
-            .disk_usage(&spec.disk_id)
-            .map_err(map_disk_error)?;
+        let DiskAttachmentSource::Persistent(ref disk_id) = spec.source else {
+            return Err(SandboxError::InvalidArgument(
+                "cache_key attachments require async attach_for_sandbox".to_string(),
+            ));
+        };
+        self.acquire_persistent_attachment(disk_id, spec.read_only, sandbox_id, None)
+    }
 
-        let key = spec.disk_id.as_str().to_string();
+    fn acquire_persistent_attachment(
+        self: &Arc<Self>,
+        disk_id: &DiskId,
+        read_only: bool,
+        sandbox_id: &str,
+        ephemeral_disk_id: Option<DiskId>,
+    ) -> Result<(PathBuf, DiskLeaseGuard), SandboxError> {
+        self.store.disk_usage(disk_id).map_err(map_disk_error)?;
+
+        let key = disk_id.as_str().to_string();
         {
             let mut guard = self
                 .locks
@@ -370,13 +482,12 @@ impl DiskManager {
             let entry = guard.entry(key.clone()).or_default();
             if let Some(op) = entry.maint_op {
                 return Err(SandboxError::FailedPrecondition(format!(
-                    "disk '{}' is busy with `{op}`",
-                    spec.disk_id
+                    "disk '{disk_id}' is busy with `{op}`",
                 )));
             }
             match &mut entry.attachment {
                 None => {
-                    entry.attachment = Some(if spec.read_only {
+                    entry.attachment = Some(if read_only {
                         let mut set = BTreeSet::new();
                         set.insert(sandbox_id.to_string());
                         AttachmentState::ReadOnly { sandbox_ids: set }
@@ -388,17 +499,15 @@ impl DiskManager {
                 }
                 Some(AttachmentState::ReadWrite { sandbox_id: holder }) => {
                     return Err(SandboxError::FailedPrecondition(format!(
-                        "disk '{}' is already attached read-write to sandbox '{holder}'",
-                        spec.disk_id
+                        "disk '{disk_id}' is already attached read-write to sandbox '{holder}'",
                     )));
                 }
                 Some(AttachmentState::ReadOnly { sandbox_ids }) => {
-                    if !spec.read_only {
+                    if !read_only {
                         let holders: Vec<&str> = sandbox_ids.iter().map(String::as_str).collect();
                         return Err(SandboxError::FailedPrecondition(format!(
-                            "disk '{}' is currently attached read-only to sandbox(es) {}; cannot \
+                            "disk '{disk_id}' is currently attached read-only to sandbox(es) {}; cannot \
                              attach read-write",
-                            spec.disk_id,
                             holders.join(", ")
                         )));
                     }
@@ -407,16 +516,45 @@ impl DiskManager {
             }
         }
 
-        let host_path = self.store.disk_path(&spec.disk_id);
+        let host_path = self.store.disk_path(disk_id);
         let guard = DiskLeaseGuard {
             manager: Arc::clone(self),
             disk_id: key,
             sandbox_id: sandbox_id.to_string(),
-            read_only: spec.read_only,
+            read_only,
+            ephemeral_disk_id,
             released: false,
         };
         crate::metrics::DaemonMetrics::global().record_disk_lease_acquire();
         Ok((host_path, guard))
+    }
+
+    fn register_ephemeral_disk(&self, disk_id: &str) -> Result<(), SandboxError> {
+        let mut guard = self
+            .ephemeral_disks
+            .lock()
+            .map_err(|_| SandboxError::Internal("ephemeral disk lock poisoned".to_string()))?;
+        guard.insert(disk_id.to_string());
+        Ok(())
+    }
+
+    fn unregister_ephemeral_disk(&self, disk_id: &str) {
+        if let Ok(mut guard) = self.ephemeral_disks.lock() {
+            guard.remove(disk_id);
+        }
+    }
+
+    fn cleanup_ephemeral_disk(&self, disk_id: &DiskId) {
+        if let Err(err) = self.store.delete_disk(disk_id)
+            && !matches!(err, DiskError::NotFound(_))
+        {
+            warn!(
+                disk_id = %disk_id,
+                error = %err,
+                "failed to clean up ephemeral cache disk"
+            );
+        }
+        self.unregister_ephemeral_disk(disk_id.as_str());
     }
 
     fn release_attachment(&self, disk_id: &str, sandbox_id: &str, read_only: bool) {
@@ -557,11 +695,19 @@ impl DiskManager {
     /// # Errors
     /// Returns [`SandboxError::Internal`] on store read failures.
     pub async fn list_disks(&self) -> Result<ListDisksResponse, SandboxError> {
+        let ephemeral_ids: HashSet<String> = self
+            .ephemeral_disks
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
         let store = Arc::clone(&self.store);
         let entries = run_blocking(move || {
             let ids = store.list_disks().map_err(map_disk_error)?;
             let mut out = Vec::with_capacity(ids.len());
             for id in ids {
+                if ephemeral_ids.contains(id.as_str()) {
+                    continue;
+                }
                 match store.disk_usage(&id) {
                     Ok(usage) => {
                         let snaps = store.list_snapshots(&id).unwrap_or_default();
@@ -834,6 +980,81 @@ impl DiskManager {
         })
     }
 
+    /// Promote an unattached or read-only-attached disk into an immutable `0o444` cache base
+    /// volume (`PromoteCacheBase`).
+    pub async fn promote_cache_base(
+        &self,
+        raw_source_disk_id: &str,
+        raw_cache_key: &str,
+    ) -> Result<PromoteCacheBaseResponse, SandboxError> {
+        if raw_source_disk_id.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "source_disk_id must not be empty".to_string(),
+            ));
+        }
+        if raw_cache_key.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "cache_key must not be empty".to_string(),
+            ));
+        }
+        let src_id = DiskId::try_new(raw_source_disk_id)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid source_disk_id: {e}")))?;
+        let key = CacheKey::try_new(raw_cache_key)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid cache_key: {e}")))?;
+
+        let maint = self.acquire_maint(
+            src_id.as_str(),
+            "promote_cache",
+            false,
+            "cannot promote cache base while source disk is attached read-write; detach or use read-only attachment",
+        )?;
+
+        let store = Arc::clone(&self.store);
+        let info = run_blocking(move || {
+            let _maint = maint;
+            store
+                .promote_cache_base(&src_id, &key)
+                .map_err(map_disk_error)
+        })
+        .await?;
+
+        Ok(PromoteCacheBaseResponse {
+            cache: Some(map_cache_base_info(info)),
+        })
+    }
+
+    /// List all immutable `0o444` cache base volumes (`ListCacheBases`).
+    pub async fn list_cache_bases(&self) -> Result<ListCacheBasesResponse, SandboxError> {
+        let store = Arc::clone(&self.store);
+        let caches = run_blocking(move || store.list_cache_bases().map_err(map_disk_error)).await?;
+        Ok(ListCacheBasesResponse {
+            caches: caches.into_iter().map(map_cache_base_info).collect(),
+        })
+    }
+
+    /// Delete an immutable `0o444` cache base volume (`DeleteCacheBase`).
+    pub async fn delete_cache_base(
+        &self,
+        raw_cache_key: &str,
+    ) -> Result<DeleteCacheBaseResponse, SandboxError> {
+        if raw_cache_key.is_empty() {
+            return Err(SandboxError::InvalidArgument(
+                "cache_key must not be empty".to_string(),
+            ));
+        }
+        let key = CacheKey::try_new(raw_cache_key)
+            .map_err(|e| SandboxError::InvalidArgument(format!("invalid cache_key: {e}")))?;
+
+        let store = Arc::clone(&self.store);
+        let key_clone = key.clone();
+        run_blocking(move || store.delete_cache_base(&key_clone).map_err(map_disk_error)).await?;
+
+        Ok(DeleteCacheBaseResponse {
+            cache_key: key.as_str().to_string(),
+            deleted: true,
+        })
+    }
+
     fn acquire_maint(
         &self,
         disk_id: &str,
@@ -1084,6 +1305,16 @@ const fn map_clone_method(method: CloneMethod) -> DiskCloneMethod {
     }
 }
 
+fn map_cache_base_info(info: CacheBaseInfo) -> ProtoCacheBaseInfo {
+    ProtoCacheBaseInfo {
+        key: info.key.as_str().to_string(),
+        digest_sha256: info.digest_sha256,
+        logical_bytes: info.logical_bytes,
+        allocated_bytes: info.allocated_bytes,
+        block_size: info.block_size,
+    }
+}
+
 fn format_unmount_failure_detail(code: i32, stdout: &str, stderr: &str) -> String {
     let err_trimmed = stderr.trim();
     let out_trimmed = stdout.trim();
@@ -1155,30 +1386,42 @@ mod tests {
             disk_id: "proj-a".into(),
             mount_path: "/".into(),
             read_only: false,
+            cache_key: String::new(),
         })
         .unwrap_err();
         mgr.validate_disk_config(&PersistentDiskConfig {
             disk_id: "proj-a".into(),
             mount_path: "/data/../etc".into(),
             read_only: false,
+            cache_key: String::new(),
         })
         .unwrap_err();
         mgr.validate_disk_config(&PersistentDiskConfig {
             disk_id: "proj-a".into(),
             mount_path: "/data/./sub".into(),
             read_only: false,
+            cache_key: String::new(),
         })
         .unwrap_err();
         mgr.validate_disk_config(&PersistentDiskConfig {
             disk_id: "proj-a".into(),
             mount_path: "relative/path".into(),
             read_only: false,
+            cache_key: String::new(),
         })
         .unwrap_err();
         mgr.validate_disk_config(&PersistentDiskConfig {
             disk_id: "".into(),
             mount_path: "/data".into(),
             read_only: false,
+            cache_key: String::new(),
+        })
+        .unwrap_err();
+        mgr.validate_disk_config(&PersistentDiskConfig {
+            disk_id: "proj-a".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+            cache_key: "cargo-cache".into(),
         })
         .unwrap_err();
     }
@@ -1203,6 +1446,7 @@ mod tests {
                 disk_id: "work".into(),
                 mount_path: "/data".into(),
                 read_only: false,
+                cache_key: String::new(),
             })
             .unwrap()
             .unwrap();
@@ -1211,6 +1455,7 @@ mod tests {
                 disk_id: "work".into(),
                 mount_path: "/data".into(),
                 read_only: true,
+                cache_key: String::new(),
             })
             .unwrap()
             .unwrap();
@@ -1420,5 +1665,95 @@ mod tests {
             .unwrap(),
             CheckpointDiskUnmount::SkippedBusy
         );
+    }
+
+    #[tokio::test]
+    async fn cache_base_promote_anti_poisoning_ephemeral_clones_and_raii_cleanup() {
+        use std::io::Write;
+
+        let tmp = TempDir::new().unwrap();
+        let mgr = Arc::new(DiskManager::open(tmp.path()).unwrap());
+
+        mgr.create_disk("seed-deps", 8 * 1024 * 1024, "seed".into())
+            .await
+            .unwrap();
+
+        // RW-attached disk cannot be promoted.
+        let rw_spec = mgr
+            .validate_disk_config(&PersistentDiskConfig {
+                disk_id: "seed-deps".into(),
+                mount_path: "/deps".into(),
+                read_only: false,
+                cache_key: String::new(),
+            })
+            .unwrap()
+            .unwrap();
+        let (_p, rw_lease) = mgr.acquire_attachment(&rw_spec, "sb-writer").unwrap();
+        assert!(matches!(
+            mgr.promote_cache_base("seed-deps", "rust-deps")
+                .await
+                .unwrap_err(),
+            SandboxError::FailedPrecondition(_)
+        ));
+        drop(rw_lease);
+
+        let promoted = mgr
+            .promote_cache_base("seed-deps", "rust-deps")
+            .await
+            .unwrap()
+            .cache
+            .unwrap();
+        assert_eq!(promoted.key, "rust-deps");
+        assert_eq!(promoted.digest_sha256.len(), 64);
+
+        let listed = mgr.list_cache_bases().await.unwrap();
+        assert_eq!(listed.caches.len(), 1);
+        assert_eq!(listed.caches[0].digest_sha256, promoted.digest_sha256);
+
+        let cache_spec = mgr
+            .validate_disk_config(&PersistentDiskConfig {
+                disk_id: String::new(),
+                mount_path: "/deps".into(),
+                read_only: false,
+                cache_key: "rust-deps".into(),
+            })
+            .unwrap()
+            .unwrap();
+
+        let att1 = mgr.attach_for_sandbox(&cache_spec, "sb-a").await.unwrap();
+        let att2 = mgr.attach_for_sandbox(&cache_spec, "sb-b").await.unwrap();
+        assert!(att1.info.ephemeral);
+        assert!(att2.info.ephemeral);
+        assert_eq!(att1.info.cache_key, "rust-deps");
+        assert_ne!(att1.host_path, att2.host_path);
+
+        // Ephemeral per-sandbox clones must stay hidden from user `list_disks`.
+        let user_disks = mgr.list_disks().await.unwrap();
+        assert_eq!(user_disks.disks.len(), 1);
+        assert_eq!(user_disks.disks[0].id, "seed-deps");
+
+        // Mutating sb-a's clone never poisons the 0o444 cache base or sb-b's clone.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&att1.host_path)
+            .unwrap()
+            .write_all(b"POISON-ATTEMPT-MUTATION")
+            .unwrap();
+        let listed_after = mgr.list_cache_bases().await.unwrap();
+        assert_eq!(listed_after.caches[0].digest_sha256, promoted.digest_sha256);
+
+        // Dropping leases deletes the ephemeral disk images cleanly.
+        let path1 = att1.host_path.clone();
+        let path2 = att2.host_path.clone();
+        assert!(path1.exists());
+        assert!(path2.exists());
+        drop(att1);
+        drop(att2);
+        assert!(!path1.exists());
+        assert!(!path2.exists());
+
+        let del = mgr.delete_cache_base("rust-deps").await.unwrap();
+        assert!(del.deleted);
+        assert!(mgr.list_cache_bases().await.unwrap().caches.is_empty());
     }
 }

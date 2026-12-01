@@ -17,6 +17,7 @@ from pumice.paths import (
     resolve_socket_path,
 )
 from pumice.types import (
+    CacheBaseInfo,
     Capabilities,
     CapabilityFlags,
     CheckpointInfo,
@@ -66,6 +67,7 @@ __all__ = [
     "AsyncPumiceClient",
     "AsyncRolloutPool",
     "AsyncSandbox",
+    "CacheBaseInfo",
     "Capabilities",
     "CapabilityFlags",
     "CheckpointInfo",

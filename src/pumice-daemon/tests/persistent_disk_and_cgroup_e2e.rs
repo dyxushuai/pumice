@@ -149,6 +149,7 @@ mod tests {
                     disk_id: "enospc-disk".into(),
                     mount_path: "/data".into(),
                     read_only: false,
+                    cache_key: String::new(),
                 }),
                 ..Default::default()
             })
@@ -288,6 +289,7 @@ mod tests {
                     disk_id: "enospc-disk".into(),
                     mount_path: "/data".into(),
                     read_only: true,
+                    cache_key: String::new(),
                 }),
                 ..Default::default()
             })
@@ -358,6 +360,7 @@ mod tests {
                     disk_id: "cp-hardening-disk".into(),
                     mount_path: "/data".into(),
                     read_only: false,
+                    cache_key: String::new(),
                 }),
                 ..Default::default()
             })
@@ -519,6 +522,7 @@ mod tests {
                     disk_id: "cp-hardening-disk".into(),
                     mount_path: "/data dir".into(),
                     read_only: false,
+                    cache_key: String::new(),
                 }),
                 ..Default::default()
             })

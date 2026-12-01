@@ -370,6 +370,13 @@ fn build_paths() -> Value {
         "/v1/disks/{id}/rollback": {
             "post": op("rollbackDisk", "Roll back a persistent disk to a snapshot", vec![id_disk], Some(req_body("RollbackDiskRequest", true)), "200", "DiskCloneResponse", false)
         },
+        "/v1/caches": {
+            "get": op("listCaches", "List immutable 0o444 CoW cache base volumes", vec![], None, "200", "ListCacheBasesResponse", false),
+            "post": op("promoteCache", "Promote a persistent disk to an immutable 0o444 CoW cache base volume", vec![], Some(req_body("PromoteCacheBaseRequest", true)), "201", "CacheBaseEnvelope", false)
+        },
+        "/v1/caches/{key}": {
+            "delete": op("deleteCache", "Delete an immutable 0o444 CoW cache base volume", vec![param_path("key", "Cache key")], None, "200", "DeleteCacheBaseResponse", false)
+        },
         "/v1/workspaces/branches": {
             "get": op("listWorkspaceBranches", "List CAS workspace branches", vec![], None, "200", "ListWorkspaceBranchesResponse", false)
         },

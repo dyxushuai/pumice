@@ -1321,4 +1321,73 @@ mod tests {
             "get_after_upd_text={get_after_upd_text}"
         );
     }
+
+    #[tokio::test]
+    async fn cli_cache_promote_ls_rm_and_sandbox_cache_attachment() {
+        let server = MockServer::start().await;
+
+        let mk = run_pumice(
+            &server.socket_path,
+            &["disk", "create", "seed-disk", "--size", "64M", "--json"],
+        )
+        .await;
+        assert!(
+            mk.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mk.stderr)
+        );
+
+        let promoted = run_pumice(
+            &server.socket_path,
+            &["cache", "promote", "seed-disk", "rust-deps", "--json"],
+        )
+        .await;
+        assert!(
+            promoted.status.success(),
+            "{}",
+            String::from_utf8_lossy(&promoted.stderr)
+        );
+        let promoted_json: Value = serde_json::from_slice(&promoted.stdout).unwrap();
+        assert_eq!(promoted_json["cache"]["key"], "rust-deps");
+
+        let listed = run_pumice(&server.socket_path, &["cache", "ls"]).await;
+        assert!(listed.status.success());
+        let listed_text = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            listed_text.contains("rust-deps"),
+            "listed_text={listed_text}"
+        );
+
+        let sb = run_pumice(
+            &server.socket_path,
+            &[
+                "sandbox",
+                "create",
+                "--cache",
+                "rust-deps:/deps:ro",
+                "--json",
+            ],
+        )
+        .await;
+        assert!(
+            sb.status.success(),
+            "{}",
+            String::from_utf8_lossy(&sb.stderr)
+        );
+        let sb_json: Value = serde_json::from_slice(&sb.stdout).unwrap();
+        assert_eq!(sb_json["sandbox"]["disk"]["cache_key"], "rust-deps");
+        assert_eq!(sb_json["sandbox"]["disk"]["ephemeral"], true);
+        assert_eq!(sb_json["sandbox"]["disk"]["mount_path"], "/deps");
+        assert_eq!(sb_json["sandbox"]["disk"]["read_only"], true);
+
+        let rm = run_pumice(&server.socket_path, &["cache", "rm", "rust-deps", "--json"]).await;
+        assert!(
+            rm.status.success(),
+            "{}",
+            String::from_utf8_lossy(&rm.stderr)
+        );
+        let rm_json: Value = serde_json::from_slice(&rm.stdout).unwrap();
+        assert_eq!(rm_json["cache_key"], "rust-deps");
+        assert_eq!(rm_json["deleted"], true);
+    }
 }

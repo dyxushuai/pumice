@@ -468,6 +468,7 @@ async fn grpc_disk_lifecycle_validation_and_rollback_guard() {
                 disk_id: "disk-alpha".into(),
                 mount_path: "/data".into(),
                 read_only: false,
+                cache_key: String::new(),
             }),
             ..Default::default()
         })
@@ -1065,6 +1066,7 @@ async fn live_kvm_e2e_cow_persistent_disk() {
                 disk_id: "persist-1".into(),
                 mount_path: "/data".into(),
                 read_only: false,
+                cache_key: String::new(),
             }),
             ..Default::default()
         })
@@ -1157,6 +1159,7 @@ async fn live_kvm_e2e_cow_persistent_disk() {
                 disk_id: "persist-1".into(),
                 mount_path: "/data".into(),
                 read_only: false,
+                cache_key: String::new(),
             }),
             ..Default::default()
         })
@@ -1214,6 +1217,7 @@ async fn live_kvm_e2e_cow_persistent_disk() {
                 disk_id: "persist-fork".into(),
                 mount_path: "/data".into(),
                 read_only: false,
+                cache_key: String::new(),
             }),
             ..Default::default()
         })
@@ -1259,6 +1263,7 @@ async fn live_kvm_e2e_cow_persistent_disk() {
                 disk_id: "persist-1".into(),
                 mount_path: "/mnt/ro".into(),
                 read_only: true,
+                cache_key: String::new(),
             }),
             ..Default::default()
         })

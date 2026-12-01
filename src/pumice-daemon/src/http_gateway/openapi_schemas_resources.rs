@@ -344,6 +344,53 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
         "RollbackDiskRequest".into(),
         obj_schema(vec![("snapshot_id", str_s())], &["snapshot_id"]),
     );
+    s.insert(
+        "CacheBaseInfo".into(),
+        obj_schema(
+            vec![
+                ("key", str_s()),
+                ("digest_sha256", str_s()),
+                ("logical_bytes", int_s()),
+                ("allocated_bytes", int_s()),
+                ("block_size", int_s()),
+            ],
+            &[
+                "key",
+                "digest_sha256",
+                "logical_bytes",
+                "allocated_bytes",
+                "block_size",
+            ],
+        ),
+    );
+    s.insert(
+        "ListCacheBasesResponse".into(),
+        obj_schema(
+            vec![(
+                "caches",
+                json!({"type": "array", "items": ref_s("CacheBaseInfo")}),
+            )],
+            &["caches"],
+        ),
+    );
+    s.insert(
+        "CacheBaseEnvelope".into(),
+        obj_schema(vec![("cache", ref_s("CacheBaseInfo"))], &["cache"]),
+    );
+    s.insert(
+        "PromoteCacheBaseRequest".into(),
+        obj_schema(
+            vec![("source_disk_id", str_s()), ("cache_key", str_s())],
+            &["source_disk_id", "cache_key"],
+        ),
+    );
+    s.insert(
+        "DeleteCacheBaseResponse".into(),
+        obj_schema(
+            vec![("cache_key", str_s()), ("deleted", bool_s())],
+            &["cache_key", "deleted"],
+        ),
+    );
 
     s.insert(
         "WorkspaceCommitInfo".into(),

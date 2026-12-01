@@ -26,6 +26,7 @@ from pumice.archive import (
 from pumice.errors import PumiceError, SandboxNotFoundError, raise_for_rpc_error
 from pumice.paths import resolve_image_assets_dir, resolve_socket_path, socket_to_grpc_target
 from pumice.types import (
+    CacheBaseInfo,
     Capabilities,
     CheckpointInfo,
     CheckpointNode,
@@ -1629,6 +1630,47 @@ class PumiceClient:
                 timeout=self.timeout,
             )
             return DiskRollbackResult.from_proto(resp)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def promote_cache_base(self, source_disk_id: str, cache_key: str) -> CacheBaseInfo:
+        if not source_disk_id or not source_disk_id.strip():
+            raise ValueError("source_disk_id must not be empty")
+        if not cache_key or not cache_key.strip():
+            raise ValueError("cache_key must not be empty")
+        try:
+            resp = self._stub.PromoteCacheBase(
+                pb.PromoteCacheBaseRequest(
+                    source_disk_id=source_disk_id,
+                    cache_key=cache_key,
+                ),
+                timeout=self.timeout,
+            )
+            if not resp.HasField("cache"):
+                raise PumiceError("PromoteCacheBase response omitted cache metadata")
+            return CacheBaseInfo.from_proto(resp.cache)
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def list_cache_bases(self) -> builtins.list[CacheBaseInfo]:
+        try:
+            resp = self._stub.ListCacheBases(
+                pb.ListCacheBasesRequest(),
+                timeout=self.timeout,
+            )
+            return [CacheBaseInfo.from_proto(c) for c in resp.caches]
+        except grpc.RpcError as err:
+            raise_for_rpc_error(err)
+
+    def delete_cache_base(self, cache_key: str) -> bool:
+        if not cache_key or not cache_key.strip():
+            raise ValueError("cache_key must not be empty")
+        try:
+            resp = self._stub.DeleteCacheBase(
+                pb.DeleteCacheBaseRequest(cache_key=cache_key),
+                timeout=self.timeout,
+            )
+            return bool(resp.deleted)
         except grpc.RpcError as err:
             raise_for_rpc_error(err)
 

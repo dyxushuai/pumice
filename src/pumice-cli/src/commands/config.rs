@@ -314,6 +314,14 @@ fn print_project_config_summary(loaded: &LoadedProjectConfig) {
             if disk.read_only { "ro" } else { "rw" }
         );
     }
+    if let Some(ref cache) = cfg.cache {
+        println!(
+            "Cache: {} ({}, {})",
+            cache.key,
+            cache.mount_path.as_deref().unwrap_or("/data"),
+            if cache.read_only { "ro" } else { "rw" }
+        );
+    }
     if cfg.network.enabled || !cfg.network.allow_hosts.is_empty() || !cfg.secrets.is_empty() {
         println!(
             "Network: enabled={}, allow_hosts={:?}, secrets={}",

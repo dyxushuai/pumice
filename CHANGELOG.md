@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+- Wire anti-poisoning read-only (`0o444`) CoW cache volumes end-to-end across `pumice-proto`, `pumiced` (`PromoteCacheBase`/`ListCacheBases`/`DeleteCacheBase`, RAII ephemeral CoW clones, `/v1/caches` HTTP/OpenAPI endpoints), `pumice cache promote|ls|rm`, `pumice sandbox create|fork --cache`, and `[cache]` in `pumice.toml`.
 - Add declarative project configuration (`pumice.toml`), `pumice init` preset templates (`minimal`, `rust`, `python`, `node`), `pumice config show|validate`, and automatic defaults in `pumice sandbox create|fork` and `pumice mcp`.
 - Centralize shared Rust crate metadata (`[workspace.package]`) and shared dependency versions (`[workspace.dependencies]`) in root `Cargo.toml`.
 - Add `tools/pumice-release` `bash -n` and `shellcheck` checks to CI (`Pumice CI`).

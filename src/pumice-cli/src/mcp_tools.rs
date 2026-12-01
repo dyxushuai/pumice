@@ -1687,6 +1687,7 @@ fn parse_disk_config(args: &Value) -> Result<Option<PersistentDiskConfig>> {
         disk_id: trimmed_id.to_string(),
         mount_path,
         read_only,
+        cache_key: String::new(),
     }))
 }
 

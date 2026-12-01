@@ -231,15 +231,20 @@ class WorkspaceConfig:
 
 @dataclass(frozen=True, slots=True)
 class PersistentDiskConfig:
-    """Persistent CoW virtio-blk disk attachment configuration (`pumice-disk`)."""
+    """Persistent CoW disk or immutable cache base attachment configuration (`pumice-disk`)."""
 
-    disk_id: str
+    disk_id: str = ""
     mount_path: str = ""
     read_only: bool = False
+    cache_key: str = ""
 
     def __post_init__(self) -> None:
-        if not self.disk_id or not self.disk_id.strip():
-            raise ValueError("PersistentDiskConfig.disk_id must not be empty")
+        has_disk = bool(self.disk_id and self.disk_id.strip())
+        has_cache = bool(self.cache_key and self.cache_key.strip())
+        if not has_disk and not has_cache:
+            raise ValueError("PersistentDiskConfig requires either disk_id or cache_key")
+        if has_disk and has_cache:
+            raise ValueError("PersistentDiskConfig cannot set both disk_id and cache_key")
         if self.mount_path and not self.mount_path.strip():
             raise ValueError("PersistentDiskConfig.mount_path must not be whitespace")
 
@@ -248,6 +253,7 @@ class PersistentDiskConfig:
             disk_id=self.disk_id,
             mount_path=self.mount_path,
             read_only=self.read_only,
+            cache_key=self.cache_key,
         )
 
 
@@ -416,6 +422,8 @@ class SandboxDiskInfo:
     mount_path: str = ""
     read_only: bool = False
     device_path: str = ""
+    cache_key: str = ""
+    ephemeral: bool = False
 
     @classmethod
     def from_proto(cls, msg: pb.SandboxDiskInfo) -> SandboxDiskInfo:
@@ -424,6 +432,8 @@ class SandboxDiskInfo:
             mount_path=msg.mount_path,
             read_only=msg.read_only,
             device_path=msg.device_path,
+            cache_key=msg.cache_key,
+            ephemeral=msg.ephemeral,
         )
 
 
@@ -1041,6 +1051,27 @@ class DiskRollbackResult:
         return cls(
             disk=DiskInfo.from_proto(msg.disk),
             clone_method=DiskCloneMethod(msg.clone_method),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CacheBaseInfo:
+    """Immutable `0o444` anti-poisoning CoW cache base metadata."""
+
+    key: str
+    digest_sha256: str
+    logical_bytes: int
+    allocated_bytes: int
+    block_size: int
+
+    @classmethod
+    def from_proto(cls, msg: pb.CacheBaseInfo) -> CacheBaseInfo:
+        return cls(
+            key=msg.key,
+            digest_sha256=msg.digest_sha256,
+            logical_bytes=msg.logical_bytes,
+            allocated_bytes=msg.allocated_bytes,
+            block_size=msg.block_size,
         )
 
 

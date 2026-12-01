@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    CheckpointInfoJson, CommandExitStatusJson, DiskCloneMethodJson, DiskInfoJson,
-    NetworkConfigJson, PersistentDiskConfigJson, PtySessionInfoJson, SandboxInfoJson,
+    CacheBaseInfoJson, CheckpointInfoJson, CommandExitStatusJson, DiskCloneMethodJson,
+    DiskInfoJson, NetworkConfigJson, PersistentDiskConfigJson, PtySessionInfoJson, SandboxInfoJson,
     SandboxNetworkInfoJson, SecretPlaceholderConfigJson, WorkspaceBranchInfoJson,
     WorkspaceCommitInfoJson, WorkspaceConfigJson, WorkspaceDiffEntryJson, WorkspaceDiffStatsJson,
     WorkspaceDriftEntryJson, WorkspaceDriftPolicyJson, WorkspaceGitMergeModeJson,
@@ -227,6 +227,30 @@ pub struct DiskCloneResponseJson {
 pub struct RollbackDiskRequestJson {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub snapshot_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListCacheBasesResponseJson {
+    pub caches: Vec<CacheBaseInfoJson>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CacheBaseEnvelopeJson {
+    pub cache: CacheBaseInfoJson,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct PromoteCacheBaseRequestJson {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub source_disk_id: String,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub cache_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteCacheBaseResponseJson {
+    pub cache_key: String,
+    pub deleted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -171,14 +171,16 @@ class WorkspaceConfig(_message.Message):
     def __init__(self, host_repo_path: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only_anchor: _Optional[bool] = ..., branch: _Optional[str] = ..., git_repo: _Optional[bool] = ...) -> None: ...
 
 class PersistentDiskConfig(_message.Message):
-    __slots__ = ("disk_id", "mount_path", "read_only")
+    __slots__ = ("disk_id", "mount_path", "read_only", "cache_key")
     DISK_ID_FIELD_NUMBER: _ClassVar[int]
     MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
     READ_ONLY_FIELD_NUMBER: _ClassVar[int]
+    CACHE_KEY_FIELD_NUMBER: _ClassVar[int]
     disk_id: str
     mount_path: str
     read_only: bool
-    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ...) -> None: ...
+    cache_key: str
+    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ..., cache_key: _Optional[str] = ...) -> None: ...
 
 class SandboxNetworkInfo(_message.Message):
     __slots__ = ("enabled", "proxy_url", "allowed_hosts", "secret_names", "secret_placeholders", "deny_connect", "upstream_tls_mode", "mitm_enabled", "mitm_ca_cert_pem", "mitm_ca_guest_path", "mitm_hosts")
@@ -230,16 +232,20 @@ class SandboxWorkspaceInfo(_message.Message):
     def __init__(self, branch: _Optional[str] = ..., mount_path: _Optional[str] = ..., base_commit: _Optional[str] = ..., head_commit: _Optional[str] = ..., tree_id: _Optional[str] = ..., host_repo_path: _Optional[str] = ...) -> None: ...
 
 class SandboxDiskInfo(_message.Message):
-    __slots__ = ("disk_id", "mount_path", "read_only", "device_path")
+    __slots__ = ("disk_id", "mount_path", "read_only", "device_path", "cache_key", "ephemeral")
     DISK_ID_FIELD_NUMBER: _ClassVar[int]
     MOUNT_PATH_FIELD_NUMBER: _ClassVar[int]
     READ_ONLY_FIELD_NUMBER: _ClassVar[int]
     DEVICE_PATH_FIELD_NUMBER: _ClassVar[int]
+    CACHE_KEY_FIELD_NUMBER: _ClassVar[int]
+    EPHEMERAL_FIELD_NUMBER: _ClassVar[int]
     disk_id: str
     mount_path: str
     read_only: bool
     device_path: str
-    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ..., device_path: _Optional[str] = ...) -> None: ...
+    cache_key: str
+    ephemeral: bool
+    def __init__(self, disk_id: _Optional[str] = ..., mount_path: _Optional[str] = ..., read_only: _Optional[bool] = ..., device_path: _Optional[str] = ..., cache_key: _Optional[str] = ..., ephemeral: _Optional[bool] = ...) -> None: ...
 
 class PtyConfig(_message.Message):
     __slots__ = ("enabled", "rows", "cols", "term", "session_id", "detach_on_disconnect", "replay_bytes")
@@ -1175,6 +1181,58 @@ class RollbackDiskResponse(_message.Message):
     disk: DiskInfo
     clone_method: DiskCloneMethod
     def __init__(self, disk: _Optional[_Union[DiskInfo, _Mapping]] = ..., clone_method: _Optional[_Union[DiskCloneMethod, str]] = ...) -> None: ...
+
+class CacheBaseInfo(_message.Message):
+    __slots__ = ("key", "digest_sha256", "logical_bytes", "allocated_bytes", "block_size")
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    DIGEST_SHA256_FIELD_NUMBER: _ClassVar[int]
+    LOGICAL_BYTES_FIELD_NUMBER: _ClassVar[int]
+    ALLOCATED_BYTES_FIELD_NUMBER: _ClassVar[int]
+    BLOCK_SIZE_FIELD_NUMBER: _ClassVar[int]
+    key: str
+    digest_sha256: str
+    logical_bytes: int
+    allocated_bytes: int
+    block_size: int
+    def __init__(self, key: _Optional[str] = ..., digest_sha256: _Optional[str] = ..., logical_bytes: _Optional[int] = ..., allocated_bytes: _Optional[int] = ..., block_size: _Optional[int] = ...) -> None: ...
+
+class PromoteCacheBaseRequest(_message.Message):
+    __slots__ = ("source_disk_id", "cache_key")
+    SOURCE_DISK_ID_FIELD_NUMBER: _ClassVar[int]
+    CACHE_KEY_FIELD_NUMBER: _ClassVar[int]
+    source_disk_id: str
+    cache_key: str
+    def __init__(self, source_disk_id: _Optional[str] = ..., cache_key: _Optional[str] = ...) -> None: ...
+
+class PromoteCacheBaseResponse(_message.Message):
+    __slots__ = ("cache",)
+    CACHE_FIELD_NUMBER: _ClassVar[int]
+    cache: CacheBaseInfo
+    def __init__(self, cache: _Optional[_Union[CacheBaseInfo, _Mapping]] = ...) -> None: ...
+
+class ListCacheBasesRequest(_message.Message):
+    __slots__ = ()
+    def __init__(self) -> None: ...
+
+class ListCacheBasesResponse(_message.Message):
+    __slots__ = ("caches",)
+    CACHES_FIELD_NUMBER: _ClassVar[int]
+    caches: _containers.RepeatedCompositeFieldContainer[CacheBaseInfo]
+    def __init__(self, caches: _Optional[_Iterable[_Union[CacheBaseInfo, _Mapping]]] = ...) -> None: ...
+
+class DeleteCacheBaseRequest(_message.Message):
+    __slots__ = ("cache_key",)
+    CACHE_KEY_FIELD_NUMBER: _ClassVar[int]
+    cache_key: str
+    def __init__(self, cache_key: _Optional[str] = ...) -> None: ...
+
+class DeleteCacheBaseResponse(_message.Message):
+    __slots__ = ("cache_key", "deleted")
+    CACHE_KEY_FIELD_NUMBER: _ClassVar[int]
+    DELETED_FIELD_NUMBER: _ClassVar[int]
+    cache_key: str
+    deleted: bool
+    def __init__(self, cache_key: _Optional[str] = ..., deleted: _Optional[bool] = ...) -> None: ...
 
 class PtySessionInfo(_message.Message):
     __slots__ = ("session_id", "sandbox_id", "state", "argv", "cols", "rows", "term", "created_at_unix_ms", "last_attached_unix_ms", "buffered_bytes", "exit", "detach_on_disconnect")
