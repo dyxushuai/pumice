@@ -923,7 +923,7 @@ class MockPumiceHttpServer {
   }
 }
 
-describe("@pumice/sdk PumiceClient", () => {
+describe("@pumice-sh/sdk PumiceClient", () => {
   const servers: MockPumiceHttpServer[] = [];
 
   async function startServer(): Promise<MockPumiceHttpServer> {

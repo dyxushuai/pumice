@@ -373,7 +373,7 @@ pub struct CapabilitiesResponseJson {
 }
 
 // ---------------------------------------------------------------------------
-// Enums (SCREAMING_SNAKE_CASE matching pumice-cli --json & @pumice/sdk)
+// Enums (SCREAMING_SNAKE_CASE matching pumice-cli --json & TypeScript SDK)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]

@@ -1,5 +1,5 @@
 {
-  "name": "@pumice/sdk",
+  "name": "@pumice-sh/sdk",
   "version": "0.5.0",
   "description": "Zero-dependency TypeScript ESM SDK for the Pumice microVM fork/rollback REST API.",
   "license": "Apache-2.0",

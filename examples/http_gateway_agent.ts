@@ -1,5 +1,5 @@
 /**
- * Coding-agent lifecycle, hot-reload, and rollout pool example using `@pumice/sdk`
+ * Coding-agent lifecycle, hot-reload, and rollout pool example using `@pumice-sh/sdk`
  * over `pumiced`'s opt-in loopback HTTP / OpenAPI 3.1 gateway.
  *
  * Demonstrates:
@@ -32,7 +32,7 @@ import {
   RolloutPool,
   type SandboxHandle,
   type SecretPlaceholderConfig,
-} from "@pumice/sdk";
+} from "@pumice-sh/sdk";
 
 interface CliOptions {
   baseUrl: string;
