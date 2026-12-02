@@ -155,6 +155,14 @@ fn resolve_sandbox_id(
                     .ok_or_else(|| RpcError::invalid_params("`sandbox_id` is required"))
             }
         }
+        AuthPrincipal::Lease(scope) => match provided {
+            Some(id) if id != scope.sandbox_id => Err(RpcError::scope_mismatch(format!(
+                "sandbox scope mismatch: lease token is bound to `{}`, got `{id}`",
+                scope.sandbox_id
+            ))),
+            Some(id) => Ok(id),
+            None => Ok(scope.sandbox_id.clone()),
+        },
         AuthPrincipal::Operator => provided
             .filter(|s| !s.is_empty())
             .ok_or_else(|| RpcError::invalid_params("`sandbox_id` is required")),
@@ -179,6 +187,20 @@ fn resolve_workspace_branch(
                 provided
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| RpcError::invalid_params("`target_branch` is required"))
+            }
+        }
+        AuthPrincipal::Lease(scope) => {
+            let Some(ref bound) = scope.workspace_branch else {
+                return Err(RpcError::scope_mismatch(
+                    "lease token is not bound to a workspace branch",
+                ));
+            };
+            match provided {
+                Some(branch) if branch != *bound => Err(RpcError::scope_mismatch(format!(
+                    "workspace branch scope mismatch: lease token is bound to `{bound}`, got `{branch}`"
+                ))),
+                Some(branch) => Ok(branch),
+                None => Ok(bound.clone()),
             }
         }
         AuthPrincipal::Operator => provided
@@ -422,6 +444,32 @@ async fn handle_tools_call(
     } else {
         call_params.arguments
     };
+
+    if let AuthPrincipal::Lease(scope) = principal {
+        match call_params.name.as_str() {
+            "sandbox_exec" | "sandbox_read_file" | "sandbox_write_file" if !scope.allow_exec => {
+                return Err(RpcError::scope_mismatch(
+                    "lease token lacks allow_exec capability",
+                ));
+            }
+            "sandbox_rollback" if !scope.allow_rollback => {
+                return Err(RpcError::scope_mismatch(
+                    "lease token lacks allow_rollback capability",
+                ));
+            }
+            "workspace_diff" if !scope.allow_cas_sync => {
+                return Err(RpcError::scope_mismatch(
+                    "lease token lacks allow_cas_sync capability",
+                ));
+            }
+            "sandbox_fork" | "sandbox_checkpoint" => {
+                return Err(RpcError::scope_mismatch(
+                    "lease tokens cannot fork new sandboxes or create checkpoints",
+                ));
+            }
+            _ => {}
+        }
+    }
 
     match call_params.name.as_str() {
         "sandbox_exec" => call_sandbox_exec(state, principal, args).await,
@@ -785,6 +833,11 @@ async fn call_workspace_diff(
     let target_branch = resolve_workspace_branch(principal, args.target_branch)?;
     if args.base_branch.is_empty() {
         return Err(RpcError::invalid_params("`base_branch` must not be empty"));
+    }
+    if matches!(principal, AuthPrincipal::Lease(_)) && args.base_branch != target_branch {
+        return Err(RpcError::scope_mismatch(
+            "lease token cannot diff against a different base_branch",
+        ));
     }
 
     let detailed = match state

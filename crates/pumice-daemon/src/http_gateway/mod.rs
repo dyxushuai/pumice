@@ -9,7 +9,9 @@ mod handlers_cas_sync;
 mod handlers_io;
 mod handlers_resources;
 mod handlers_sandbox;
+pub mod lease_auth;
 pub mod mcp;
+mod node_status;
 pub mod openapi;
 mod openapi_schemas;
 mod openapi_schemas_resources;
@@ -67,6 +69,11 @@ use handlers_sandbox::{
     handle_reload_secrets, handle_remove_checkpoint, handle_remove_sandbox,
     handle_rollback_sandbox, handle_run_command, handle_update_sandbox_network,
 };
+use lease_auth::{
+    LeaseTokenScope, LeaseTokenStore, handle_list_lease_tokens, handle_mint_lease_token,
+    handle_revoke_lease_token,
+};
+use node_status::{handle_node_status, probe_ficlone_supported, resolve_or_persist_node_id};
 use types::{
     CapabilitiesResponseJson, HealthzResponse, HostDiagnosticsJson, HttpGatewayError, JsonResponse,
 };
@@ -81,6 +88,9 @@ struct GatewayState {
     auth_token_digest: Option<([u8; 32], usize)>,
     has_static_agent_token: bool,
     agent_tokens: Arc<AgentTokenStore>,
+    lease_tokens: Arc<LeaseTokenStore>,
+    node_id: String,
+    ficlone_supported: bool,
 }
 
 impl std::fmt::Debug for GatewayState {
@@ -153,12 +163,17 @@ impl HttpGatewayServer {
                 },
             )?;
         }
+        let node_id = resolve_or_persist_node_id(manager.config())?;
+        let ficlone_supported = probe_ficlone_supported(manager.disks().store().root());
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
             auth_token_digest: auth_token.as_deref().map(token_digest),
             has_static_agent_token,
             agent_tokens,
+            lease_tokens: Arc::new(LeaseTokenStore::new()),
+            node_id,
+            ficlone_supported,
         };
         Ok(Self {
             listener,
@@ -179,14 +194,26 @@ impl HttpGatewayServer {
         &self.state.agent_tokens
     }
 
+    /// Access the gateway's [`LeaseTokenStore`].
+    #[must_use]
+    pub fn lease_tokens(&self) -> &Arc<LeaseTokenStore> {
+        &self.state.lease_tokens
+    }
+
     /// Build the configured Axum [`Router`] (useful for in-process `tower::ServiceExt` tests).
     pub fn router(manager: Arc<SandboxManager>, auth_token: Option<String>) -> Router {
+        let node_id = resolve_or_persist_node_id(manager.config())
+            .unwrap_or_else(|_| uuid::Uuid::new_v4().to_string());
+        let ficlone_supported = probe_ficlone_supported(manager.disks().store().root());
         let state = GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
             auth_token_digest: auth_token.as_deref().map(token_digest),
             has_static_agent_token: false,
             agent_tokens: Arc::new(AgentTokenStore::new()),
+            lease_tokens: Arc::new(LeaseTokenStore::new()),
+            node_id,
+            ficlone_supported,
         };
         build_router(state)
     }
@@ -226,6 +253,7 @@ fn build_router(state: GatewayState) -> Router {
         .route("/v1/healthz", get(handle_healthz))
         .route("/openapi.json", get(handle_openapi))
         .route("/v1/capabilities", get(handle_capabilities))
+        .route("/v1/node/status", get(handle_node_status))
         .route(
             "/v1/sandboxes",
             get(handle_list_sandboxes).post(handle_create_sandbox),
@@ -303,6 +331,11 @@ fn build_router(state: GatewayState) -> Router {
             get(handle_list_agent_tokens).post(handle_mint_agent_token),
         )
         .route("/v1/agent-tokens/{id}", delete(handle_revoke_agent_token))
+        .route(
+            "/v1/lease-tokens",
+            get(handle_list_lease_tokens).post(handle_mint_lease_token),
+        )
+        .route("/v1/lease-tokens/{id}", delete(handle_revoke_lease_token))
         .route("/v1/cas/missing-blobs", post(handle_missing_blobs))
         .route(
             "/v1/cas/blobs/{digest}",
@@ -363,6 +396,8 @@ async fn bearer_auth_middleware(
                 AuthPrincipal::Operator
             } else if let Some(scope) = state.agent_tokens.verify(provided) {
                 AuthPrincipal::Agent(scope)
+            } else if let Some(scope) = state.lease_tokens.verify(provided) {
+                AuthPrincipal::Lease(scope)
             } else {
                 return HttpGatewayError::unauthenticated("invalid bearer token").into_response();
             }
@@ -377,15 +412,78 @@ async fn bearer_auth_middleware(
         }
     };
 
-    if matches!(principal, AuthPrincipal::Agent(_))
-        && !(req.uri().path() == "/mcp" && req.method() == Method::POST)
-    {
-        return HttpGatewayError::forbidden("agent tokens may only access POST /mcp")
-            .into_response();
+    match &principal {
+        AuthPrincipal::Operator => {}
+        AuthPrincipal::Agent(_) => {
+            if !(req.uri().path() == "/mcp" && req.method() == Method::POST) {
+                return HttpGatewayError::forbidden("agent tokens may only access POST /mcp")
+                    .into_response();
+            }
+        }
+        AuthPrincipal::Lease(scope) => {
+            if let Err(msg) = lease_route_allowed(req.method(), req.uri().path(), scope) {
+                return HttpGatewayError::forbidden(msg).into_response();
+            }
+        }
     }
 
     req.extensions_mut().insert(principal);
     next.run(req).await
+}
+
+fn lease_route_allowed(
+    method: &Method,
+    path: &str,
+    scope: &LeaseTokenScope,
+) -> std::result::Result<(), &'static str> {
+    let trimmed = path.strip_prefix('/').unwrap_or(path);
+    let segments: Vec<&str> = trimmed.split('/').collect();
+
+    match (method, segments.as_slice()) {
+        (&Method::GET, ["v1", "sandboxes", id]) if *id == scope.sandbox_id => Ok(()),
+        (&Method::POST, ["v1", "sandboxes", id, "run"])
+        | (&Method::POST, ["v1", "sandboxes", id, "run", "stream"])
+        | (&Method::GET, ["v1", "sandboxes", id, "files"])
+        | (&Method::PUT, ["v1", "sandboxes", id, "files"]) => {
+            if *id != scope.sandbox_id {
+                Err("lease token is bound to a different sandbox_id")
+            } else if !scope.allow_exec {
+                Err("lease token lacks allow_exec capability")
+            } else {
+                Ok(())
+            }
+        }
+        (&Method::POST, ["v1", "sandboxes", id, "rollback"]) => {
+            if *id != scope.sandbox_id {
+                Err("lease token is bound to a different sandbox_id")
+            } else if !scope.allow_rollback {
+                Err("lease token lacks allow_rollback capability")
+            } else {
+                Ok(())
+            }
+        }
+        (&Method::POST, ["v1", "cas", "missing-blobs"])
+        | (&Method::PUT | &Method::GET, ["v1", "cas", "blobs", _])
+        | (&Method::POST, ["v1", "cas", "commits"])
+        | (&Method::POST, ["v1", "cas", "export-delta"]) => {
+            if !scope.allow_cas_sync || scope.workspace_branch.is_none() {
+                Err("lease token lacks allow_cas_sync capability")
+            } else {
+                Ok(())
+            }
+        }
+        (&Method::POST, ["mcp"]) => {
+            if scope.allow_mcp {
+                Ok(())
+            } else {
+                Err("lease token lacks allow_mcp capability")
+            }
+        }
+        (&Method::GET, ["v1", "sandboxes", _]) => {
+            Err("lease token is bound to a different sandbox_id")
+        }
+        _ => Err("lease token is not permitted to access this endpoint"),
+    }
 }
 
 async fn handle_not_found() -> HttpGatewayError {

@@ -978,6 +978,7 @@ mod tests {
                 is_default_baseline: false,
                 has_data_drive: false,
                 data_drive_read_only: false,
+                warm_spec_hash: None,
                 snapshot_path: snap,
                 mem_file_path: mem,
                 ref_count: 0,

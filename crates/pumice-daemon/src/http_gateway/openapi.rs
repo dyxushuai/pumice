@@ -232,6 +232,9 @@ fn build_paths() -> Value {
         "/v1/capabilities": {
             "get": op("getCapabilities", "Query daemon capabilities and host diagnostics", vec![], None, "200", "CapabilitiesResponse", false)
         },
+        "/v1/node/status": {
+            "get": op("getNodeStatus", "Query host capacity, labels, warm checkpoints, and cache keys for fleet scheduling", vec![], None, "200", "NodeStatusResponse", false)
+        },
         "/v1/sandboxes": {
             "get": op(
                 "listSandboxes",
@@ -416,6 +419,13 @@ fn insert_remote_gateway_paths(paths: &mut Map<String, Value>) {
         },
         "/v1/agent-tokens/{id}": {
             "delete": op("revokeAgentToken", "Revoke an issued agent bearer token", vec![param_path("id", "Agent token ID")], None, "200", "DeletedResponse", false)
+        },
+        "/v1/lease-tokens": {
+            "get": op("listLeaseTokens", "List redacted metadata for active lease bearer tokens", vec![], None, "200", "ListLeaseTokensResponse", false),
+            "post": op("mintLeaseToken", "Mint a short-lived sandbox-confined lease bearer token", vec![], Some(req_body("MintLeaseTokenRequest", true)), "201", "MintLeaseTokenResponse", false)
+        },
+        "/v1/lease-tokens/{id}": {
+            "delete": op("revokeLeaseToken", "Revoke an active lease bearer token", vec![param_path("id", "Lease token ID")], None, "200", "DeletedResponse", false)
         },
         "/v1/cas/missing-blobs": {
             "post": op("casMissingBlobs", "Query which SHA-256 blob digests are absent from the remote CAS store", vec![], Some(req_body("CasMissingBlobsRequest", true)), "200", "CasMissingBlobsResponse", false)

@@ -1,5 +1,6 @@
 //! CLI configuration, runtime path resolution, and single-instance `flock` locking for `pumiced`.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -29,6 +30,37 @@ pub const DEFAULT_MEM_SIZE_MIB: u32 = 512;
 pub const DEFAULT_COMMAND_TIMEOUT_MS: u64 = 60_000;
 /// Default pre-spawned spare Firecracker VMM pool size.
 pub const DEFAULT_SPARE_POOL_SIZE: usize = 2;
+/// Default maximum concurrent sandboxes advertised in `/v1/node/status`.
+pub const DEFAULT_MAX_SANDBOXES: u32 = 64;
+/// Default host memory headroom (MiB) reserved from fleet placement.
+pub const DEFAULT_MEM_RESERVE_MIB: u64 = 1024;
+
+fn parse_node_label(raw: &str) -> std::result::Result<(String, String), String> {
+    let Some((key, val)) = raw.split_once('=') else {
+        return Err(format!("invalid node label `{raw}`: expected `key=value`"));
+    };
+    let key = key.trim();
+    let val = val.trim();
+    if key.is_empty() || val.is_empty() {
+        return Err(format!(
+            "invalid node label `{raw}`: both key and value must be non-empty"
+        ));
+    }
+    if key.chars().any(char::is_whitespace) || key.contains('\0') || val.contains('\0') {
+        return Err(format!(
+            "invalid node label `{raw}`: key cannot contain whitespace and neither side may contain NUL"
+        ));
+    }
+    Ok((key.to_owned(), val.to_owned()))
+}
+
+fn parse_non_empty_node_id(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') || trimmed.chars().any(char::is_whitespace) {
+        return Err("node-id must be a non-empty identifier without whitespace".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
 
 /// Command-line flags for the `pumiced` binary.
 #[derive(Clone, Parser)]
@@ -127,6 +159,32 @@ pub struct CliArgs {
     /// Never logged.
     #[arg(long, env = "PUMICE_HTTP_AGENT_TOKEN")]
     pub http_agent_token: Option<String>,
+
+    /// Explicit fleet node identifier (defaults to a persistent UUID under `<state_dir>/node_id`).
+    #[arg(long, env = "PUMICE_NODE_ID", value_parser = parse_non_empty_node_id)]
+    pub node_id: Option<String>,
+
+    /// Host scheduling label (`key=value`, repeatable or comma-separated via `PUMICE_NODE_LABELS`).
+    #[arg(
+        long = "node-label",
+        env = "PUMICE_NODE_LABELS",
+        value_delimiter = ',',
+        value_parser = parse_node_label
+    )]
+    pub node_labels: Vec<(String, String)>,
+
+    /// Maximum concurrent sandboxes advertised for fleet scheduling (`>= 1`).
+    #[arg(
+        long,
+        env = "PUMICE_MAX_SANDBOXES",
+        default_value_t = DEFAULT_MAX_SANDBOXES,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub max_sandboxes: u32,
+
+    /// Host RAM headroom (MiB) reserved from fleet scheduling capacity.
+    #[arg(long, env = "PUMICE_MEM_RESERVE_MIB", default_value_t = DEFAULT_MEM_RESERVE_MIB)]
+    pub mem_reserve_mib: u64,
 }
 
 impl fmt::Debug for CliArgs {
@@ -160,6 +218,10 @@ impl fmt::Debug for CliArgs {
                 "http_agent_token",
                 &self.http_agent_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("node_id", &self.node_id)
+            .field("node_labels", &self.node_labels)
+            .field("max_sandboxes", &self.max_sandboxes)
+            .field("mem_reserve_mib", &self.mem_reserve_mib)
             .finish()
     }
 }
@@ -186,6 +248,10 @@ pub struct DaemonConfig {
     pub http_auth_token: Option<String>,
     pub http_allow_remote: bool,
     pub http_agent_token: Option<String>,
+    pub node_id: Option<String>,
+    pub node_labels: BTreeMap<String, String>,
+    pub max_sandboxes: u32,
+    pub mem_reserve_mib: u64,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -219,6 +285,10 @@ impl fmt::Debug for DaemonConfig {
                 "http_agent_token",
                 &self.http_agent_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("node_id", &self.node_id)
+            .field("node_labels", &self.node_labels)
+            .field("max_sandboxes", &self.max_sandboxes)
+            .field("mem_reserve_mib", &self.mem_reserve_mib)
             .finish()
     }
 }
@@ -318,6 +388,10 @@ impl DaemonConfig {
             http_auth_token: args.http_auth_token,
             http_allow_remote: args.http_allow_remote,
             http_agent_token: args.http_agent_token,
+            node_id: args.node_id,
+            node_labels: args.node_labels.into_iter().collect(),
+            max_sandboxes: args.max_sandboxes.max(1),
+            mem_reserve_mib: args.mem_reserve_mib,
         }
     }
 
@@ -758,5 +832,41 @@ mod tests {
         let cfg = DaemonConfig::from_cli(args);
         assert!(cfg.http_allow_remote);
         assert!(!format!("{cfg:?}").contains("agent-secret-token"));
+    }
+
+    #[test]
+    fn cli_args_parse_and_validate_node_fleet_flags() {
+        use clap::Parser;
+
+        let args = CliArgs::parse_from([
+            "pumiced",
+            "--node-id",
+            "node-fsn1-01",
+            "--node-label",
+            "tier=untrusted-pr",
+            "--node-label",
+            "zone=eu",
+            "--max-sandboxes",
+            "32",
+            "--mem-reserve-mib",
+            "2048",
+        ]);
+        let cfg = DaemonConfig::from_cli(args);
+        assert_eq!(cfg.node_id.as_deref(), Some("node-fsn1-01"));
+        assert_eq!(
+            cfg.node_labels,
+            BTreeMap::from([
+                ("tier".to_owned(), "untrusted-pr".to_owned()),
+                ("zone".to_owned(), "eu".to_owned()),
+            ])
+        );
+        assert_eq!(cfg.max_sandboxes, 32);
+        assert_eq!(cfg.mem_reserve_mib, 2048);
+
+        let _ = CliArgs::try_parse_from(["pumiced", "--node-label", "missing_equals"]).unwrap_err();
+        let _ = CliArgs::try_parse_from(["pumiced", "--node-label", "empty="]).unwrap_err();
+        let _ = CliArgs::try_parse_from(["pumiced", "--node-label", "=empty"]).unwrap_err();
+        let _ = CliArgs::try_parse_from(["pumiced", "--node-id", "  "]).unwrap_err();
+        let _ = CliArgs::try_parse_from(["pumiced", "--max-sandboxes", "0"]).unwrap_err();
     }
 }

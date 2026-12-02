@@ -455,6 +455,7 @@ async fn grpc_disk_lifecycle_validation_and_rollback_guard() {
             is_default_baseline: false,
             has_data_drive: false,
             data_drive_read_only: false,
+            warm_spec_hash: None,
             snapshot_path: snap_p,
             mem_file_path: mem_p,
             ref_count: 0,

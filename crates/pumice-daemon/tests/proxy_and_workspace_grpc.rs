@@ -1130,6 +1130,7 @@ async fn grpc_rollback_invalidates_workspace_sync_and_type_change_incremental_sy
             is_default_baseline: false,
             has_data_drive: false,
             data_drive_read_only: false,
+            warm_spec_hash: None,
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,

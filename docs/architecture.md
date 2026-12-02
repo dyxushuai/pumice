@@ -57,7 +57,7 @@ In-place rollback (`PUT /vm/rollback`) resets dirty guest memory without copying
 
 | Area | Path | Purpose |
 | --- | --- | --- |
-| ADRs | [`docs/adr/`](adr/0001-fork-rollback-engine-base-with-host-side-platform-extensions.md) | Engine split (`0001`), offline OCI (`0002`), no guest FUSE (`0003`), proxy tunnel (`0004`) |
+| ADRs | [`docs/adr/`](adr/0001-fork-rollback-engine-base-with-host-side-platform-extensions.md) | Engine split (`0001`), offline OCI (`0002`), no guest FUSE (`0003`), proxy tunnel (`0004`), fleet & CI compute (`0005`) |
 | Embedded VMM | [`crates/pumice-vmm/`](../crates/pumice-vmm/), [`src/vmm/`](../src/vmm/) | `pumice-vmm` + VMM core: `MADV_DONTNEED` rollback, dirty tracking, `VirtioConsole` epochs |
 | Control plane | [`crates/pumice-daemon/`](../crates/pumice-daemon/) | gRPC + HTTP/OpenAPI + Prometheus daemon, `SpareVmmPool`, [`cgroup/`](../crates/pumice-daemon/src/cgroup/) |
 | Guest PID 1 | [`crates/pumice-agent/`](../crates/pumice-agent/) | Static musl guest supervisor: Port 0 exec/PTY/copy/sync, Port 1 `127.0.0.1:3128` mux |

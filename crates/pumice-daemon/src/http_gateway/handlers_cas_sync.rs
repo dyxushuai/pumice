@@ -1,7 +1,8 @@
 //! Operator-only Remote CAS Delta Sync HTTP handlers (`/v1/cas/*`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
+use axum::Extension;
 use axum::body::Body;
 use axum::extract::{Path, Request, State};
 use axum::http::header::{CONTENT_LENGTH, CONTENT_TYPE};
@@ -17,6 +18,8 @@ use crate::service::map_sandbox_error;
 use crate::workspace_cas::map_cas_error;
 
 use super::GatewayState;
+use super::auth::AuthPrincipal;
+use super::lease_auth::LeaseTokenScope;
 use super::types::{
     HttpGatewayError, JsonBody, JsonResponse, deserialize_null_default, encode_base64,
 };
@@ -167,6 +170,56 @@ fn resolve_base_tree(
     }
 }
 
+fn ensure_lease_branch_access(
+    scope: &LeaseTokenScope,
+    requested_branch: &str,
+) -> Result<(), HttpGatewayError> {
+    if !scope.allow_cas_sync {
+        return Err(HttpGatewayError::forbidden(
+            "lease token lacks allow_cas_sync capability",
+        ));
+    }
+    match scope.workspace_branch.as_deref() {
+        Some(bound) if bound == requested_branch => Ok(()),
+        Some(_) => Err(HttpGatewayError::forbidden(
+            "lease token is bound to a different workspace branch",
+        )),
+        None => Err(HttpGatewayError::forbidden(
+            "lease token is not bound to a workspace branch",
+        )),
+    }
+}
+
+fn is_commit_ancestor(
+    store: &WorkspaceStore,
+    head_commit: Digest,
+    target_commit: Digest,
+) -> Result<bool, HttpGatewayError> {
+    const MAX_ANCESTRY_VISITS: usize = 4096;
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::from([head_commit]);
+
+    while let Some(cur) = queue.pop_front() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if cur == target_commit {
+            return Ok(true);
+        }
+        if visited.len() >= MAX_ANCESTRY_VISITS {
+            break;
+        }
+        if let Ok(commit) = store.get_commit(cur) {
+            for parent in commit.parents {
+                if !visited.contains(&parent) {
+                    queue.push_back(parent);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) async fn handle_missing_blobs(
     State(state): State<GatewayState>,
     JsonBody(body): JsonBody<CasMissingBlobsRequestJson>,
@@ -258,13 +311,43 @@ pub(super) async fn handle_put_blob(
 
 pub(super) async fn handle_get_blob(
     State(state): State<GatewayState>,
+    Extension(principal): Extension<AuthPrincipal>,
     Path(digest_hex): Path<String>,
 ) -> Result<Response, HttpGatewayError> {
     let digest = parse_digest_param(&digest_hex)?;
     let store = state.manager.workspaces().store().clone();
-    let bytes =
-        run_cas_blocking(move || store.objects().get_blob(digest).map_err(map_cas_http_error))
-            .await?;
+    let bytes = run_cas_blocking(move || {
+        if let AuthPrincipal::Lease(ref scope) = principal {
+            if !scope.allow_cas_sync {
+                return Err(HttpGatewayError::forbidden(
+                    "lease token lacks allow_cas_sync capability",
+                ));
+            }
+            let Some(ref raw_branch) = scope.workspace_branch else {
+                return Err(HttpGatewayError::forbidden(
+                    "lease token is not bound to a workspace branch",
+                ));
+            };
+            let branch = BranchName::parse(raw_branch)
+                .map_err(|_| HttpGatewayError::forbidden("invalid lease workspace branch"))?;
+            let reachable = store
+                .branch_head(&branch)
+                .and_then(|head| store.get_commit(head))
+                .and_then(|commit| store.objects().flatten_tree(commit.tree))
+                .map(|flat| {
+                    flat.values()
+                        .any(|entry| entry.file_digest() == Some(digest))
+                })
+                .unwrap_or(false);
+            if !reachable {
+                return Err(HttpGatewayError::forbidden(
+                    "blob is not reachable from the lease workspace branch",
+                ));
+            }
+        }
+        store.objects().get_blob(digest).map_err(map_cas_http_error)
+    })
+    .await?;
 
     let content_len = bytes.len().to_string();
     let mut resp = Response::new(Body::from(bytes));
@@ -281,9 +364,13 @@ pub(super) async fn handle_get_blob(
 
 pub(super) async fn handle_commit_flat_tree(
     State(state): State<GatewayState>,
+    Extension(principal): Extension<AuthPrincipal>,
     JsonBody(body): JsonBody<CasCommitRequestJson>,
 ) -> Result<(StatusCode, JsonResponse<CasCommitResponseJson>), HttpGatewayError> {
     let branch = BranchName::parse(&body.branch).map_err(map_cas_http_error)?;
+    if let AuthPrincipal::Lease(ref scope) = principal {
+        ensure_lease_branch_access(scope, branch.as_str())?;
+    }
     let mut flat_entries = BTreeMap::new();
     for (raw_path, entry) in body.entries {
         let rel = RelPath::parse(&raw_path).map_err(map_cas_http_error)?;
@@ -329,21 +416,42 @@ pub(super) async fn handle_commit_flat_tree(
 
 pub(super) async fn handle_export_delta(
     State(state): State<GatewayState>,
+    Extension(principal): Extension<AuthPrincipal>,
     JsonBody(body): JsonBody<CasExportDeltaRequestJson>,
 ) -> Result<JsonResponse<CasExportDeltaResponseJson>, HttpGatewayError> {
     let target_branch = BranchName::parse(&body.target_branch).map_err(map_cas_http_error)?;
+    if let AuthPrincipal::Lease(ref scope) = principal {
+        ensure_lease_branch_access(scope, target_branch.as_str())?;
+    }
     let base_commit = body.base_commit;
     let base_branch = body.base_branch;
     let store = state.manager.workspaces().store().clone();
 
     let result = run_cas_blocking(move || {
-        let base_tree = resolve_base_tree(&store, base_commit.as_deref(), base_branch.as_deref())?;
         let target_commit_id = store
             .branch_head(&target_branch)
             .map_err(map_cas_http_error)?;
         let target_commit = store
             .get_commit(target_commit_id)
             .map_err(map_cas_http_error)?;
+        if let AuthPrincipal::Lease(_) = principal {
+            if let Some(raw_branch) = base_branch.as_deref().filter(|s| !s.is_empty())
+                && raw_branch != target_branch.as_str()
+            {
+                return Err(HttpGatewayError::forbidden(
+                    "lease token cannot reference a different base_branch",
+                ));
+            }
+            if let Some(raw_commit) = base_commit.as_deref().filter(|s| !s.is_empty()) {
+                let base_digest = parse_digest_param(raw_commit)?;
+                if !is_commit_ancestor(&store, target_commit_id, base_digest)? {
+                    return Err(HttpGatewayError::forbidden(
+                        "base_commit is not an ancestor of the lease workspace branch",
+                    ));
+                }
+            }
+        }
+        let base_tree = resolve_base_tree(&store, base_commit.as_deref(), base_branch.as_deref())?;
         let bundle = store
             .export_delta_bundle(base_tree, target_commit.tree, Compression::Gzip)
             .map_err(map_cas_http_error)?;
