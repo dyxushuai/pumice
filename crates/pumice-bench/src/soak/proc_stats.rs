@@ -156,7 +156,7 @@ pub(super) fn collect_zombie_descendants_from_table(
     zombies
 }
 
-pub(super) fn signed_delta_usize(after: usize, before: usize) -> isize {
+pub(crate) fn signed_delta_usize(after: usize, before: usize) -> isize {
     if after >= before {
         isize::try_from(after - before).unwrap_or(isize::MAX)
     } else {

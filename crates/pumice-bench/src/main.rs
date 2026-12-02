@@ -4,6 +4,7 @@
 //! `pumiced`, `pumice` (`pumice mcp`), and verified offline base assets on `/dev/kvm`.
 
 mod assets;
+mod fleet_soak;
 mod gates;
 mod mcp_dogfood;
 mod soak;
@@ -30,6 +31,7 @@ use crate::assets::{
     HostEnv, ResolvedAssets, RootfsFs, RootfsFsArg, SingleRootfsSelection, collect_host_env,
     is_host_contended, prepare_assets_view, read_host_loadavg, validate_assets_selection,
 };
+use crate::fleet_soak::{FleetSoakConfig, print_fleet_soak_report, run_fleet_soak};
 use crate::gates::{
     BenchParams, Gate1Result, Gate2Result, Gate3Result, Gate4Result, Gate5Result, run_command_ok,
     run_gate1_control_plane, run_gate2_warm_fork, run_gate3_rollback, run_gate4_idle_cpu,
@@ -46,13 +48,14 @@ use crate::soak::{
     about = "Pumice MVP 1 live KVM 6-gate benchmark & acceptance suite"
 )]
 struct Args {
-    /// Path to musl release `pumice-vmm` binary (must use default seccomp).
+    /// Path to musl release `pumice-vmm` binary (must use default seccomp; required unless
+    /// `--fleet-soak` is enabled).
     #[arg(long, env = "PUMICE_VMM_BIN")]
-    vmm_bin: PathBuf,
+    vmm_bin: Option<PathBuf>,
 
-    /// Path to release `pumiced` daemon binary.
+    /// Path to release `pumiced` daemon binary (required unless `--fleet-soak` is enabled).
     #[arg(long, env = "PUMICE_DAEMON_BIN")]
-    pumiced_bin: PathBuf,
+    pumiced_bin: Option<PathBuf>,
 
     /// Path to release `pumice` CLI binary (required for 6-gate mode; optional in `--soak` mode).
     #[arg(long, env = "PUMICE_CLI_BIN")]
@@ -130,6 +133,34 @@ struct Args {
     /// Optional maximum allowed PSS drift (KiB) between post-warmup baseline and post-soak.
     #[arg(long, env = "PUMICE_BENCH_SOAK_MAX_PSS_DRIFT_KIB")]
     soak_max_pss_drift_kib: Option<i64>,
+
+    /// Run multi-host `pumice-hub` fleet soak validation instead of local KVM acceptance.
+    #[arg(long, env = "PUMICE_BENCH_FLEET_SOAK")]
+    fleet_soak: bool,
+
+    /// Number of simulated `pumiced` hosts enrolled in `--fleet-soak` mode.
+    #[arg(long, default_value_t = 3, env = "PUMICE_BENCH_FLEET_SOAK_HOSTS")]
+    fleet_soak_hosts: usize,
+
+    /// Concurrent worker loops in `--fleet-soak` mode.
+    #[arg(long, default_value_t = 8, env = "PUMICE_BENCH_FLEET_SOAK_CONCURRENCY")]
+    fleet_soak_concurrency: usize,
+
+    /// Lease -> run -> rollback -> release iterations per worker in `--fleet-soak` mode.
+    #[arg(long, default_value_t = 24, env = "PUMICE_BENCH_FLEET_SOAK_ITERATIONS")]
+    fleet_soak_iterations: usize,
+
+    /// Deliberately unreleased short-TTL leases tested via reaper in `--fleet-soak` mode.
+    #[arg(long, default_value_t = 4, env = "PUMICE_BENCH_FLEET_SOAK_TTL_REAP")]
+    fleet_soak_ttl_reap_count: usize,
+
+    /// Host drain/undrain cycles run concurrently during `--fleet-soak`.
+    #[arg(
+        long,
+        default_value_t = 2,
+        env = "PUMICE_BENCH_FLEET_SOAK_DRAIN_CYCLES"
+    )]
+    fleet_soak_drain_cycles: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -320,19 +351,48 @@ fn default_assets_dir() -> PathBuf {
     PathBuf::from(".local/share/pumice/assets/default")
 }
 
+fn canonicalize_required_path(label: &str, opt: Option<&Path>) -> Result<PathBuf> {
+    let path = opt.with_context(|| format!("--{label} is required in local KVM mode"))?;
+    if !path.exists() {
+        bail!("{label} does not exist: {}", path.display());
+    }
+    std::fs::canonicalize(path)
+        .with_context(|| format!("failed to canonicalize {label} {}", path.display()))
+}
+
 async fn run() -> Result<bool> {
     let mut args = Args::parse();
-    for (label, path) in [
-        ("vmm-bin", &mut args.vmm_bin),
-        ("pumiced-bin", &mut args.pumiced_bin),
-        ("assets-dir", &mut args.assets_dir),
-    ] {
-        if !path.exists() {
-            bail!("{label} does not exist: {}", path.display());
+    if args.fleet_soak {
+        let report = run_fleet_soak(FleetSoakConfig {
+            hosts: args.fleet_soak_hosts,
+            concurrency: args.fleet_soak_concurrency,
+            iterations_per_worker: args.fleet_soak_iterations,
+            ttl_reap_count: args.fleet_soak_ttl_reap_count,
+            drain_cycles: args.fleet_soak_drain_cycles,
+        })
+        .await?;
+        if let Some(json_out) = &args.json_out {
+            write_json_report(json_out, &report)?;
         }
-        *path = std::fs::canonicalize(&*path)
-            .with_context(|| format!("failed to canonicalize {label} {}", path.display()))?;
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print_fleet_soak_report(&report);
+        }
+        return Ok(report.passed);
     }
+
+    let vmm_bin = canonicalize_required_path("vmm-bin", args.vmm_bin.as_deref())?;
+    let pumiced_bin = canonicalize_required_path("pumiced-bin", args.pumiced_bin.as_deref())?;
+    if !args.assets_dir.exists() {
+        bail!("assets-dir does not exist: {}", args.assets_dir.display());
+    }
+    args.assets_dir = std::fs::canonicalize(&args.assets_dir).with_context(|| {
+        format!(
+            "failed to canonicalize assets-dir {}",
+            args.assets_dir.display()
+        )
+    })?;
 
     if let Some(pumice_bin) = &mut args.pumice_bin {
         if !pumice_bin.exists() {
@@ -362,7 +422,7 @@ async fn run() -> Result<bool> {
 
     if args.soak {
         let soak_cfg = build_soak_config(&args)?;
-        return run_soak_mode(&args, soak_cfg).await;
+        return run_soak_mode(&args, &vmm_bin, &pumiced_bin, soak_cfg).await;
     }
 
     match args.rootfs_fs {
@@ -382,12 +442,22 @@ async fn run() -> Result<bool> {
             )
             .context("erofs asset pre-validation failed")?;
 
-            let ext4 = run_single_fs(&args, SingleRootfsSelection::Specific(RootfsFs::Ext4))
-                .await
-                .context("ext4 benchmark run failed")?;
-            let erofs = run_single_fs(&args, SingleRootfsSelection::Specific(RootfsFs::Erofs))
-                .await
-                .context("erofs benchmark run failed")?;
+            let ext4 = run_single_fs(
+                &args,
+                &vmm_bin,
+                &pumiced_bin,
+                SingleRootfsSelection::Specific(RootfsFs::Ext4),
+            )
+            .await
+            .context("ext4 benchmark run failed")?;
+            let erofs = run_single_fs(
+                &args,
+                &vmm_bin,
+                &pumiced_bin,
+                SingleRootfsSelection::Specific(RootfsFs::Erofs),
+            )
+            .await
+            .context("erofs benchmark run failed")?;
             let all_passed = ext4.all_passed && erofs.all_passed;
             let cmp = ComparisonReport {
                 ext4,
@@ -413,7 +483,7 @@ async fn run() -> Result<bool> {
                 RootfsFsArg::Erofs => SingleRootfsSelection::Specific(RootfsFs::Erofs),
                 RootfsFsArg::Both => unreachable!("handled above"),
             };
-            let report = run_single_fs(&args, selection).await?;
+            let report = run_single_fs(&args, &vmm_bin, &pumiced_bin, selection).await?;
             if let Some(json_out) = &args.json_out {
                 write_json_report(json_out, &report)?;
             }
@@ -451,7 +521,12 @@ fn build_soak_config(args: &Args) -> Result<SoakConfig> {
     })
 }
 
-async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
+async fn run_soak_mode(
+    args: &Args,
+    vmm_bin: &Path,
+    pumiced_bin: &Path,
+    soak_cfg: SoakConfig,
+) -> Result<bool> {
     match args.rootfs_fs {
         RootfsFsArg::Both => {
             validate_assets_selection(
@@ -469,6 +544,8 @@ async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
 
             let ext4 = run_soak_single_fs(
                 args,
+                vmm_bin,
+                pumiced_bin,
                 SingleRootfsSelection::Specific(RootfsFs::Ext4),
                 soak_cfg,
             )
@@ -476,6 +553,8 @@ async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
             .context("ext4 soak run failed")?;
             let erofs = run_soak_single_fs(
                 args,
+                vmm_bin,
+                pumiced_bin,
                 SingleRootfsSelection::Specific(RootfsFs::Erofs),
                 soak_cfg,
             )
@@ -505,7 +584,8 @@ async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
                 RootfsFsArg::Erofs => SingleRootfsSelection::Specific(RootfsFs::Erofs),
                 RootfsFsArg::Both => unreachable!("handled above"),
             };
-            let report = run_soak_single_fs(args, selection, soak_cfg).await?;
+            let report =
+                run_soak_single_fs(args, vmm_bin, pumiced_bin, selection, soak_cfg).await?;
             if let Some(json_out) = &args.json_out {
                 write_json_report(json_out, &report)?;
             }
@@ -521,6 +601,8 @@ async fn run_soak_mode(args: &Args, soak_cfg: SoakConfig) -> Result<bool> {
 
 async fn run_soak_single_fs(
     args: &Args,
+    vmm_bin: &Path,
+    pumiced_bin: &Path,
     selection: SingleRootfsSelection,
     soak_cfg: SoakConfig,
 ) -> Result<SoakReport> {
@@ -540,8 +622,8 @@ async fn run_soak_single_fs(
 
     let spare_pool_size = soak_cfg.concurrency.clamp(4, 16);
     let daemon = DaemonGuard::spawn(
-        &args.pumiced_bin,
-        &args.vmm_bin,
+        pumiced_bin,
+        vmm_bin,
         &resolved.daemon_assets_dir,
         &sock_path,
         &state_dir,
@@ -571,8 +653,8 @@ async fn run_soak_single_fs(
         drop(client);
 
         run_soak_suite(
-            &args.vmm_bin,
-            &args.pumiced_bin,
+            vmm_bin,
+            pumiced_bin,
             &args.assets_dir,
             &resolved,
             guest_rootfs_verified,
@@ -614,7 +696,12 @@ fn dump_daemon_log_tail(log_path: &Path, rootfs_fs: RootfsFs) {
     }
 }
 
-async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<SuiteReport> {
+async fn run_single_fs(
+    args: &Args,
+    vmm_bin: &Path,
+    pumiced_bin: &Path,
+    selection: SingleRootfsSelection,
+) -> Result<SuiteReport> {
     let tmp = tempfile::tempdir().context("failed to create bench tempdir")?;
     let view_dir = tmp.path().join("assets-view");
     let resolved = prepare_assets_view(
@@ -630,8 +717,8 @@ async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<
     std::fs::create_dir_all(sock_path.parent().context("sock parent")?)?;
 
     let daemon = DaemonGuard::spawn(
-        &args.pumiced_bin,
-        &args.vmm_bin,
+        pumiced_bin,
+        vmm_bin,
         &resolved.daemon_assets_dir,
         &sock_path,
         &state_dir,
@@ -639,7 +726,16 @@ async fn run_single_fs(args: &Args, selection: SingleRootfsSelection) -> Result<
         4,
     )?;
 
-    let suite_res = run_suite(args, &resolved, &sock_path, &state_dir, tmp.path()).await;
+    let suite_res = run_suite(
+        args,
+        vmm_bin,
+        pumiced_bin,
+        &resolved,
+        &sock_path,
+        &state_dir,
+        tmp.path(),
+    )
+    .await;
     daemon.shutdown();
 
     match suite_res {
@@ -746,6 +842,8 @@ async fn prepare_c0_baseline(
 
 async fn run_suite(
     args: &Args,
+    vmm_bin: &Path,
+    pumiced_bin: &Path,
     resolved: &ResolvedAssets,
     sock_path: &Path,
     state_dir: &Path,
@@ -789,16 +887,9 @@ async fn run_suite(
     // Wait briefly so SpareVmmPool has pre-warmed idle Firecracker processes ready.
     tokio::time::sleep(Duration::from_millis(250)).await;
 
-    let gate1 = run_gate1_control_plane(
-        &mut client,
-        &args.vmm_bin,
-        &c0_id,
-        &c0_snap,
-        &c0_mem,
-        &params,
-    )
-    .await
-    .context("Gate 1 failed")?;
+    let gate1 = run_gate1_control_plane(&mut client, vmm_bin, &c0_id, &c0_snap, &c0_mem, &params)
+        .await
+        .context("Gate 1 failed")?;
 
     let gate2 = run_gate2_warm_fork(&mut client, &c0_id, &params)
         .await
@@ -845,8 +936,8 @@ async fn run_suite(
     );
 
     Ok(SuiteReport {
-        vmm_bin: args.vmm_bin.display().to_string(),
-        pumiced_bin: args.pumiced_bin.display().to_string(),
+        vmm_bin: vmm_bin.display().to_string(),
+        pumiced_bin: pumiced_bin.display().to_string(),
         pumice_bin: pumice_bin.display().to_string(),
         assets_dir: args.assets_dir.display().to_string(),
         rootfs_fs: resolved.rootfs_fs.as_str().to_owned(),
