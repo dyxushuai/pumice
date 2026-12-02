@@ -22,7 +22,6 @@ bench = false
 [dependencies]
 anyhow.workspace = true
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
-base64.workspace = true
 bytes.workspace = true
 clap.workspace = true
 http.workspace = true
@@ -54,6 +53,7 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
 pumice-cas.workspace = true
 tempfile.workspace = true
 
