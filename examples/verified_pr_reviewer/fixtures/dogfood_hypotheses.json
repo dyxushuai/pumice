@@ -1,0 +1,34 @@
+{
+  "hypotheses": [
+    {
+      "id": "fp-case-insensitive-workflow-guard",
+      "title": "False positive: classifyHighRiskPaths misses uppercase .GITHUB/WORKFLOWS paths",
+      "severity": "medium",
+      "file": "actions/pumice-run/src/sync.mjs",
+      "line": 39,
+      "summary": "Claimed that uppercase `.GITHUB/WORKFLOWS/deploy.yml` bypasses `merge_guard` classification.",
+      "poc_files": [],
+      "verify_command": "node -e 'import(\"./actions/pumice-run/src/sync.mjs\").then(({ classifyHighRiskPaths }) => { const w = classifyHighRiskPaths([\".GITHUB/WORKFLOWS/deploy.yml\"]); if (w.length === 0) process.exit(1); })'",
+      "repro_signal": "nonzero_exit",
+      "suggested_patch": ""
+    },
+    {
+      "id": "dogfood-unbounded-max-retries",
+      "title": "configFromEnv accepts unbounded max-retries without upper clamp",
+      "severity": "low",
+      "file": "actions/pumice-run/src/index.mjs",
+      "line": 51,
+      "summary": "`INPUT_MAX_RETRIES=999` produces `maxRetries: 999` rather than clamping excessive retry counts.",
+      "poc_files": [
+        {
+          "path": ".pumice-review-poc/repro_retry_limit.mjs",
+          "mode": "0755",
+          "content": "import assert from \"node:assert/strict\";\nimport { configFromEnv } from \"../actions/pumice-run/src/index.mjs\";\nconst cfg = configFromEnv({ INPUT_MAX_RETRIES: \"999\" });\nassert.ok(cfg.maxRetries <= 10, `expected maxRetries <= 10, got ${cfg.maxRetries}`);\n"
+        }
+      ],
+      "verify_command": "node .pumice-review-poc/repro_retry_limit.mjs",
+      "repro_signal": "nonzero_exit",
+      "suggested_patch": "--- a/.github/workflows/pumice.yml\n+++ b/.github/workflows/pumice.yml\n@@ -1,1 +1,1 @@\n-# workflow touch test\n+# simulated high-risk patch blocked by merge_guard\n"
+    }
+  ]
+}

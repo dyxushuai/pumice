@@ -46,7 +46,9 @@ export function createHubClient({ hubUrl, bearer, fetchImpl = fetch }) {
     const res = await fetchImpl(joinUrl(baseUrl, path), init);
     if (!res.ok) {
       const msg = await parseErrorMessage(res);
-      throw new Error(`${method} ${path} failed (HTTP ${res.status}): ${msg}`);
+      const err = new Error(`${method} ${path} failed (HTTP ${res.status}): ${msg}`);
+      err.status = res.status;
+      throw err;
     }
     return res.json();
   }
@@ -71,7 +73,9 @@ export function createHubClient({ hubUrl, bearer, fetchImpl = fetch }) {
       );
       if (!res.ok && res.status !== 404) {
         const msg = await parseErrorMessage(res);
-        throw new Error(`DELETE lease ${leaseId} failed (HTTP ${res.status}): ${msg}`);
+        const err = new Error(`DELETE lease ${leaseId} failed (HTTP ${res.status}): ${msg}`);
+        err.status = res.status;
+        throw err;
       }
       if (res.status === 404) {
         return { released: true, state: "EXPIRED" };
@@ -95,9 +99,39 @@ export function createHubClient({ hubUrl, bearer, fetchImpl = fetch }) {
       });
       if (!res.ok) {
         const msg = await parseErrorMessage(res);
-        throw new Error(`PUT workspace tar.gz failed (HTTP ${res.status}): ${msg}`);
+        const err = new Error(`PUT workspace tar.gz failed (HTTP ${res.status}): ${msg}`);
+        err.status = res.status;
+        throw err;
       }
       return res.json();
+    },
+
+    async uploadSingleFile(proxyPath, sandboxId, guestPath, contentBytes, mode = "0644") {
+      const url = joinUrl(
+        baseUrl,
+        `${proxyPath}/v1/sandboxes/${encodeURIComponent(sandboxId)}/files?path=${encodeURIComponent(guestPath)}&format=single_file&mode=${encodeURIComponent(mode)}`,
+      );
+      const res = await fetchImpl(url, {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${bearer}`,
+          Accept: "application/json",
+          "Content-Type": "application/octet-stream",
+        },
+        body: contentBytes,
+      });
+      if (!res.ok) {
+        const msg = await parseErrorMessage(res);
+        const err = new Error(`PUT single file ${guestPath} failed (HTTP ${res.status}): ${msg}`);
+        err.status = res.status;
+        throw err;
+      }
+      return res.json();
+    },
+
+    getSandbox(proxyPath, sandboxId) {
+      const path = joinUrl(proxyPath, `/v1/sandboxes/${encodeURIComponent(sandboxId)}`);
+      return requestJson("GET", path);
     },
 
     runCommand(proxyPath, sandboxId, { argv, cwd, timeoutMs }) {

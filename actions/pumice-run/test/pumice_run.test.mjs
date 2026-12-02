@@ -6,6 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { PassThrough } from "node:stream";
 
+import { createHubClient } from "../src/hub_client.mjs";
 import { runAction } from "../src/index.mjs";
 
 async function startServer(handler) {
@@ -295,6 +296,52 @@ test("failing command cleans up lease even when failOnNonzero throws", async () 
       /exited with code 2/,
     );
     assert.equal(deleted, true);
+  } finally {
+    await hubSrv.close();
+  }
+});
+
+test("hub client supports uploadSingleFile, getSandbox, and preserves HTTP error status", async () => {
+  const seenUrls = [];
+  let uploadedBody = "";
+  const hubSrv = await startServer((req, res, body) => {
+    seenUrls.push(`${req.method} ${req.url}`);
+    if (req.method === "PUT" && req.url.startsWith("/v1/fleet/leases/ls-u/proxy/v1/sandboxes/sb-u/files")) {
+      uploadedBody = body.toString("utf8");
+      return sendJson(res, 200, { bytes_written: body.length });
+    }
+    if (req.method === "GET" && req.url === "/v1/fleet/leases/ls-u/proxy/v1/sandboxes/sb-u") {
+      return sendJson(res, 200, { sandbox_id: "sb-u", rollback_count: 1, last_rollback_us: 420 });
+    }
+    if (req.method === "POST" && req.url.endsWith("/rollback")) {
+      return sendJson(res, 412, { error: { code: "failed_precondition", message: "cold sandbox" } });
+    }
+    return sendJson(res, 404, {});
+  });
+
+  try {
+    const client = createHubClient({ hubUrl: hubSrv.url, bearer: "pm_hub_test" });
+    const putRes = await client.uploadSingleFile(
+      "/v1/fleet/leases/ls-u/proxy",
+      "sb-u",
+      "/workspace/repro.mjs",
+      "console.log('hi');\n",
+      "0755",
+    );
+    assert.equal(putRes.bytes_written, 19);
+    assert.equal(uploadedBody, "console.log('hi');\n");
+    assert.ok(
+      seenUrls.some((u) => u.includes("format=single_file") && u.includes("mode=0755")),
+    );
+
+    const sb = await client.getSandbox("/v1/fleet/leases/ls-u/proxy", "sb-u");
+    assert.equal(sb.rollback_count, 1);
+    assert.equal(sb.last_rollback_us, 420);
+
+    await assert.rejects(
+      () => client.rollbackSandbox("/v1/fleet/leases/ls-u/proxy", "sb-u"),
+      (err) => err.status === 412 && /cold sandbox/.test(err.message),
+    );
   } finally {
     await hubSrv.close();
   }

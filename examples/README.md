@@ -17,6 +17,7 @@ Runnable end-to-end examples covering RL rollout pools, SWE-bench candidate patc
 | [`coding_agent_workspace.py`](coding_agent_workspace.py) | `pumice` (UDS gRPC) | `pumice-cas` snapshot/branch, default-deny egress + secret placeholder injection (optional `--enable-mitm` & `--disk-id`), structured diff, and drift-checked Git merge-back |
 | [`swe_bench_eval_loop.py`](swe_bench_eval_loop.py) | `pumice` (UDS gRPC + optional `/metrics`) | Parallel SWE-bench-style candidate patch evaluation with `RolloutPool`, per-candidate CAS branches (`workspace_snapshot`/`branch`/`push`/`pull`/`diff`), `<1 ms` rollback, and optional Prometheus `/metrics` delta |
 | [`http_gateway_agent.ts`](http_gateway_agent.ts) | `@pumice-sh/sdk` (HTTP/OpenAPI 3.1) | `/v1/healthz` & `/openapi.json` discovery, `caps.host.host_arch`, `/v1/checkpoints/{id}/fork`, `copyInBytes`/`copyOutBytes` (`/v1/sandboxes/{id}/files`), `runStream` (`/v1/sandboxes/{id}/run/stream`), `updateNetwork`/`reloadSecrets`/`rollback`, and `RolloutPool` over `pumiced --http-addr` |
+| [`verified_pr_reviewer/`](verified_pr_reviewer/README.md) | `pumice-hub` HTTP + GitHub OIDC (`Node.js >= 20`) | Execution-verified AI PR reviewer: proposes bug hypotheses, executes PoCs inside leased microVMs, suppresses false positives with `<1 ms` VM rollback, enforces `merge_guard`, and posts verified-only PR comments |
 
 ## Running the Examples
 

@@ -83,6 +83,8 @@ jobs:
               - '.github/workflows/pumice.yml'
             actions:
               - 'actions/**'
+              - 'examples/verified_pr_reviewer/**'
+              - 'docs/examples/verified-ai-review.yml'
               - '.github/workflows/pumice.yml'
 
   rust:
@@ -635,6 +637,9 @@ jobs:
 
       - name: Run actions/pumice-run tests
         run: node --test actions/pumice-run/test/*.test.mjs
+
+      - name: Run verified_pr_reviewer dogfood & E2E tests
+        run: node --test examples/verified_pr_reviewer/test/*.test.mjs
 
   site:
     name: Site & Installer (shellcheck, node)
