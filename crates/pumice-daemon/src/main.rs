@@ -8,7 +8,7 @@ use pumice_daemon::config::{CliArgs, DaemonConfig, validate_http_agent_token, va
 use pumice_daemon::doctor::set_default_rootfs_fs;
 use pumice_daemon::http_gateway::HttpGatewayServer;
 use pumice_daemon::metrics::{DaemonMetrics, MetricsServer, validate_metrics_addr};
-use pumice_daemon::server::DaemonServer;
+use pumice_daemon::server::{DaemonServer, ShutdownSignal};
 use pumice_daemon::vmm_proc::pin_process_to_perf_cores;
 use tokio::sync::oneshot;
 use tracing::{error, info, warn};
@@ -85,6 +85,9 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     let http_allow_remote = config.http_allow_remote;
     let http_agent_token = config.http_agent_token.clone();
 
+    // Install SIGTERM/SIGINT handlers before any listener binds so clients polling /v1/healthz
+    // cannot send SIGTERM during the startup window before the signal handler is registered.
+    let shutdown = ShutdownSignal::install();
     let bound = DaemonServer::bind(config)?;
     let metrics_server = match metrics_addr {
         Some(addr) => Some(
@@ -135,7 +138,7 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
         (tx, task)
     });
 
-    let serve_res = bound.serve_with_shutdown(wait_for_shutdown_signal()).await;
+    let serve_res = bound.serve_with_shutdown(shutdown.wait()).await;
 
     if let Some((tx, task)) = http_handle {
         let _ = tx.send(());
@@ -151,39 +154,4 @@ async fn run_daemon(config: DaemonConfig) -> anyhow::Result<()> {
     }
 
     serve_res
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
-
-        tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                info!("received SIGTERM");
-            }
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                info!("received SIGINT");
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

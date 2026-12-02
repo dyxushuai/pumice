@@ -29,6 +29,9 @@ use pumice_proto::wire::{
     PROTOCOL_VERSION, Ping, Pong, PtyResize,
 };
 
+// Shared CI runners can stall >20s under parallel disk I/O contention.
+const IO_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 struct TestHarness {
     _dir: TempDir,
     child: Child,
@@ -106,7 +109,7 @@ impl TestHarness {
         };
 
         // Expect initial AgentReady on Port 0 with epoch_id = 0, req_id = 0.
-        let ready_frame = harness.recv_ctrl(Duration::from_secs(2));
+        let ready_frame = harness.recv_ctrl(IO_WAIT_TIMEOUT);
         assert_eq!(ready_frame.header.msg_type, MsgType::AgentReady);
         assert_eq!(ready_frame.header.epoch_id, 0);
         assert_eq!(ready_frame.header.req_id, 0);
@@ -172,7 +175,7 @@ impl TestHarness {
             data_rx: Vec::new(),
         };
 
-        let ready_frame = harness.recv_ctrl(Duration::from_secs(2));
+        let ready_frame = harness.recv_ctrl(IO_WAIT_TIMEOUT);
         assert_eq!(ready_frame.header.msg_type, MsgType::AgentReady);
         (harness, proxy_port)
     }
@@ -205,7 +208,7 @@ impl Drop for TestHarness {
     fn drop(&mut self) {
         let _ = self.ctrl.shutdown(std::net::Shutdown::Both);
         let _ = self.data.shutdown(std::net::Shutdown::Both);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             if let Ok(Some(_)) = self.child.try_wait() {
                 break;
@@ -588,7 +591,7 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         )
         .unwrap(),
     );
-    let ack_frame = h.recv_ctrl(Duration::from_secs(2));
+    let ack_frame = h.recv_ctrl(IO_WAIT_TIMEOUT);
     assert_eq!(ack_frame.header.msg_type, MsgType::CopyAck);
     let mut credit = u64::from(CopyAck::decode(&ack_frame.payload).unwrap().initial_credit);
     assert!(credit > 0);
@@ -598,7 +601,7 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
     while offset < payload.len() {
         while credit == 0 {
             let fc_frame = h
-                .try_recv_data(Duration::from_secs(2))
+                .try_recv_data(IO_WAIT_TIMEOUT)
                 .expect("expected FlowCredit replenishment");
             assert_eq!(fc_frame.header.msg_type, MsgType::FlowCredit);
             let fc = FlowCredit::decode(&fc_frame.payload).unwrap();
@@ -623,7 +626,7 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         credit -= chunk_len as u64;
     }
 
-    let done_frame = h.recv_ctrl(Duration::from_secs(2));
+    let done_frame = h.recv_ctrl(IO_WAIT_TIMEOUT);
     assert_eq!(done_frame.header.msg_type, MsgType::CopyDone);
     let done = CopyDone::decode(&done_frame.payload).unwrap();
     assert_eq!(done.bytes_transferred, payload.len() as u64);
@@ -657,14 +660,14 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         )
         .unwrap(),
     );
-    let ack_dl = h.recv_ctrl(Duration::from_secs(2));
+    let ack_dl = h.recv_ctrl(IO_WAIT_TIMEOUT);
     assert_eq!(ack_dl.header.msg_type, MsgType::CopyAck);
 
     let mut downloaded = Vec::new();
     let mut dl_eof = false;
     while !dl_eof {
         let cf = h
-            .try_recv_data(Duration::from_secs(2))
+            .try_recv_data(IO_WAIT_TIMEOUT)
             .expect("expected CopyChunk");
         assert_eq!(cf.header.msg_type, MsgType::CopyChunk);
         assert_eq!(cf.header.req_id, 501);
@@ -688,7 +691,7 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
             );
         }
     }
-    let dl_done = CopyDone::decode(&h.recv_ctrl(Duration::from_secs(2)).payload).unwrap();
+    let dl_done = CopyDone::decode(&h.recv_ctrl(IO_WAIT_TIMEOUT).payload).unwrap();
     assert_eq!(dl_done.bytes_transferred, payload.len() as u64);
     assert_eq!(downloaded, payload);
 
@@ -741,11 +744,11 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         .unwrap(),
     );
     assert_eq!(
-        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        h.recv_ctrl(IO_WAIT_TIMEOUT).header.msg_type,
         MsgType::CopyAck
     );
     h.send_data(&Frame::new(MsgType::CopyChunk, FLAG_EOF, 2, 502, tar_gz_bytes).unwrap());
-    let tar_done = h.recv_ctrl(Duration::from_secs(2));
+    let tar_done = h.recv_ctrl(IO_WAIT_TIMEOUT);
     assert_eq!(tar_done.header.msg_type, MsgType::CopyDone);
     assert_eq!(
         fs::read(extract_dir.join("sub/a.txt")).unwrap(),
@@ -777,20 +780,20 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         .unwrap(),
     );
     assert_eq!(
-        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        h.recv_ctrl(IO_WAIT_TIMEOUT).header.msg_type,
         MsgType::CopyAck
     );
 
     let mut dl_archive = Vec::new();
     loop {
-        let cf = h.try_recv_data(Duration::from_secs(2)).unwrap();
+        let cf = h.try_recv_data(IO_WAIT_TIMEOUT).unwrap();
         dl_archive.extend_from_slice(&cf.payload);
         if (cf.header.flags & FLAG_EOF) != 0 {
             break;
         }
     }
     assert_eq!(
-        h.recv_ctrl(Duration::from_secs(2)).header.msg_type,
+        h.recv_ctrl(IO_WAIT_TIMEOUT).header.msg_type,
         MsgType::CopyDone
     );
 
@@ -834,7 +837,7 @@ fn copy_single_file_and_tar_gz_roundtrip_and_safety() {
         )
         .unwrap(),
     );
-    let err_frame = h.recv_ctrl(Duration::from_secs(2));
+    let err_frame = h.recv_ctrl(IO_WAIT_TIMEOUT);
     assert_eq!(err_frame.header.msg_type, MsgType::Error);
     let err = ErrorPayload::decode(&err_frame.payload).unwrap();
     assert_eq!(err.code, ErrorCode::PathTraversal);
