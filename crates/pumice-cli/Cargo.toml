@@ -70,6 +70,7 @@ tonic = { workspace = true, features = [
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 pumice-daemon.workspace = true
+pumice-hub.workspace = true
 
 [lints]
 workspace = true

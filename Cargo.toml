@@ -27,6 +27,7 @@ repository = "https://github.com/pumice-sh/pumice"
 pumice-cas = { version = "0.5.0", path = "crates/pumice-cas" }
 pumice-daemon = { version = "0.5.0", path = "crates/pumice-daemon" }
 pumice-disk = { version = "0.5.0", path = "crates/pumice-disk" }
+pumice-hub = { version = "0.5.0", path = "crates/pumice-hub" }
 pumice-proto = { version = "0.5.0", path = "crates/pumice-proto", default-features = false }
 pumice-proxy = { version = "0.5.0", path = "crates/pumice-proxy" }
 

@@ -6,6 +6,7 @@ pub mod config;
 pub mod daemon;
 pub mod disk;
 pub mod doctor;
+pub mod fleet;
 pub mod image;
 pub mod remote;
 pub mod sandbox;
@@ -60,6 +61,8 @@ pub enum Command {
     Cache(cache::CacheArgs),
     /// Manage saved remote `pumiced` gateway profiles.
     Remote(remote::RemoteArgs),
+    /// Manage a multi-host microVM fleet via `pumice-hub`.
+    Fleet(fleet::FleetArgs),
     /// Mint, list, and revoke scoped agent tokens on a remote `pumiced` gateway.
     Token(token::TokenArgs),
     /// Run the stdio JSON-RPC 2.0 MCP server.
@@ -141,6 +144,7 @@ pub async fn dispatch(cli: Cli) -> Result<ExitCode> {
         Command::Disk(args) => disk::execute(&ctx, args).await,
         Command::Cache(args) => cache::execute(&ctx, args).await,
         Command::Remote(args) => remote::execute(&ctx, args).await,
+        Command::Fleet(args) => fleet::execute(&ctx, args).await,
         Command::Token(args) => token::execute(&ctx, args).await,
         Command::Mcp(args) => mcp::execute(&ctx, args).await,
         Command::Init(args) => config::execute_init(&ctx, args),
