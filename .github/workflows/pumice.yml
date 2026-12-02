@@ -119,6 +119,7 @@ jobs:
             -p pumice-proxy \
             -p pumice-cas \
             -p pumice-daemon \
+            -p pumice-hub \
             -p pumice-cli \
             -p pumice-bench \
             -- --check
@@ -132,6 +133,7 @@ jobs:
             -p pumice-proxy \
             -p pumice-cas \
             -p pumice-daemon \
+            -p pumice-hub \
             -p pumice-cli \
             -p pumice-bench \
             --all-targets -- -D warnings
@@ -147,6 +149,7 @@ jobs:
             -p pumice-proxy \
             -p pumice-cas \
             -p pumice-daemon \
+            -p pumice-hub \
             -p pumice-cli \
             -p pumice-bench \
             --no-deps \
@@ -175,6 +178,7 @@ jobs:
             -p pumice-proxy \
             -p pumice-cas \
             -p pumice-daemon \
+            -p pumice-hub \
             -p pumice-cli \
             -p pumice-bench
 
@@ -325,6 +329,7 @@ jobs:
             -p pumice-proxy \
             -p pumice-cas \
             -p pumice-daemon \
+            -p pumice-hub \
             -p pumice-cli \
             -p pumice-bench \
             -p pumice-vmm
