@@ -14,6 +14,9 @@ use tracing::warn;
 
 use crate::config::ensure_private_dir;
 
+/// Label key automatically promoted into [`CheckpointRecord::warm_spec_hash`] on insert.
+pub const LABEL_WARM_SPEC_HASH: &str = "pumice.warm_spec_hash";
+
 /// Key uniquely identifying a cached default warm baseline (`C0`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BaselineKey {
@@ -62,6 +65,9 @@ pub struct CheckpointRecord {
     pub has_data_drive: bool,
     #[serde(default)]
     pub data_drive_read_only: bool,
+    /// Optional deterministic `WarmSpec` hash used for fleet affinity placement.
+    #[serde(default)]
+    pub warm_spec_hash: Option<String>,
     pub snapshot_path: PathBuf,
     pub mem_file_path: PathBuf,
     /// Direct live sandboxes currently forked from this checkpoint.
@@ -389,6 +395,12 @@ impl CheckpointStore {
         record.ref_count = 0;
         record.child_count = 0;
         record.descendant_ref_count = 0;
+        if record.warm_spec_hash.is_none()
+            && let Some(hash) = record.labels.get(LABEL_WARM_SPEC_HASH)
+            && !hash.trim().is_empty()
+        {
+            record.warm_spec_hash = Some(hash.trim().to_owned());
+        }
 
         let dir = self.root_dir.join(&record.id);
         ensure_private_dir(&dir)?;
@@ -723,6 +735,7 @@ mod tests {
             is_default_baseline: is_baseline,
             has_data_drive: false,
             data_drive_read_only: false,
+            warm_spec_hash: None,
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
@@ -953,6 +966,7 @@ mod tests {
             is_default_baseline: false,
             has_data_drive: false,
             data_drive_read_only: false,
+            warm_spec_hash: None,
             snapshot_path: snap,
             mem_file_path: mem,
             ref_count: 0,
@@ -987,6 +1001,7 @@ mod tests {
             is_default_baseline: false,
             has_data_drive: false,
             data_drive_read_only: false,
+            warm_spec_hash: None,
             snapshot_path: root.join(id).join("state.snap"),
             mem_file_path: root.join(id).join("mem.bin"),
             ref_count: 0,
@@ -1045,6 +1060,7 @@ mod tests {
                 is_default_baseline: false,
                 has_data_drive: false,
                 data_drive_read_only: false,
+                warm_spec_hash: None,
                 snapshot_path: snap,
                 mem_file_path: mem,
                 ref_count: 0,
@@ -1188,6 +1204,7 @@ mod tests {
                 is_default_baseline: true,
                 has_data_drive: false,
                 data_drive_read_only: false,
+                warm_spec_hash: None,
                 snapshot_path: ext4_snap,
                 mem_file_path: ext4_mem,
                 ref_count: 0,
@@ -1219,6 +1236,7 @@ mod tests {
                 is_default_baseline: true,
                 has_data_drive: false,
                 data_drive_read_only: false,
+                warm_spec_hash: None,
                 snapshot_path: erofs_snap,
                 mem_file_path: erofs_mem,
                 ref_count: 0,
@@ -1244,5 +1262,64 @@ mod tests {
             .expect("erofs C0 baseline hit");
         assert_eq!(ext4_hit.id, "ckpt-ext4-c0");
         assert_eq!(erofs_hit.id, "ckpt-erofs-c0");
+    }
+
+    #[test]
+    fn warm_spec_hash_promotes_from_label_and_defaults_none_on_legacy_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = CheckpointStore::open(tmp.path().join("checkpoints")).unwrap();
+        let (snap, mem) = store.prepare_checkpoint_paths("cp-warm").unwrap();
+        fs::write(&snap, b"s").unwrap();
+        fs::write(&mem, b"m").unwrap();
+        let inserted = store
+            .insert(CheckpointRecord {
+                id: "cp-warm".to_string(),
+                name: "warm".to_string(),
+                source_sandbox_id: "sb-1".to_string(),
+                parent_checkpoint_id: String::new(),
+                depth: 0,
+                vcpu_count: 2,
+                mem_size_mib: 512,
+                memory_file_bytes: 1,
+                created_at_unix_ms: now_unix_ms(),
+                labels: HashMap::from([(
+                    LABEL_WARM_SPEC_HASH.to_string(),
+                    "sha256:warmabc".to_string(),
+                )]),
+                asset_version: "v1".to_string(),
+                manifest_digest: "d".to_string(),
+                epoch_id: 0,
+                default_env: HashMap::new(),
+                default_cwd: String::new(),
+                is_default_baseline: true,
+                has_data_drive: false,
+                data_drive_read_only: false,
+                warm_spec_hash: None,
+                snapshot_path: snap,
+                mem_file_path: mem,
+                ref_count: 0,
+                child_count: 0,
+                descendant_ref_count: 0,
+            })
+            .unwrap();
+        assert_eq!(inserted.warm_spec_hash.as_deref(), Some("sha256:warmabc"));
+
+        let legacy_json = r#"{
+            "id": "cp-legacy",
+            "name": "legacy",
+            "source_sandbox_id": "sb-0",
+            "vcpu_count": 2,
+            "mem_size_mib": 512,
+            "memory_file_bytes": 1,
+            "created_at_unix_ms": 1,
+            "labels": {},
+            "asset_version": "v1",
+            "manifest_digest": "d",
+            "is_default_baseline": false,
+            "snapshot_path": "/tmp/s",
+            "mem_file_path": "/tmp/m"
+        }"#;
+        let parsed: CheckpointRecord = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(parsed.warm_spec_hash, None);
     }
 }

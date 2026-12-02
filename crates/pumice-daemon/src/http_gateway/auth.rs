@@ -14,6 +14,7 @@ use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::GatewayState;
+use super::lease_auth::LeaseTokenScope;
 use super::types::{DeletedResponseJson, HttpGatewayError, JsonResponse, OptionalJsonBody};
 
 /// Authenticated principal resolved by the HTTP gateway auth middleware.
@@ -23,6 +24,8 @@ pub enum AuthPrincipal {
     Operator,
     /// Scoped agent access restricted exclusively to `POST /mcp`.
     Agent(AgentTokenScope),
+    /// Scoped lease access restricted to one sandbox and optional workspace branch across REST & MCP.
+    Lease(LeaseTokenScope),
 }
 
 /// Optional confinement scope bound to an issued agent bearer token.
@@ -292,7 +295,7 @@ pub(crate) fn constant_time_digest_eq(
     )
 }
 
-fn system_time_to_unix_ms(time: SystemTime) -> u64 {
+pub(crate) fn system_time_to_unix_ms(time: SystemTime) -> u64 {
     let millis = time
         .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::ZERO)

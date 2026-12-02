@@ -891,4 +891,139 @@ pub(super) fn insert_endpoint_schemas(s: &mut Map<String, Value>) {
             &["jsonrpc"],
         ),
     );
+    s.insert(
+        "WarmCheckpointSummary".into(),
+        obj_schema(
+            vec![("checkpoint_id", str_s()), ("warm_spec_hash", str_s())],
+            &["checkpoint_id", "warm_spec_hash"],
+        ),
+    );
+    s.insert(
+        "NodeStatusResponse".into(),
+        obj_schema(
+            vec![
+                ("node_id", str_s()),
+                ("daemon_version", str_s()),
+                ("arch", str_s()),
+                ("labels", str_map_s()),
+                ("kvm_available", bool_s()),
+                ("assets_valid", bool_s()),
+                ("rootfs_fs_mode", str_s()),
+                ("ficlone_supported", bool_s()),
+                ("mem_total_mib", int_s()),
+                ("mem_available_mib", int_s()),
+                ("mem_reserve_mib", int_s()),
+                ("active_sandboxes", int_s()),
+                ("max_sandboxes", int_s()),
+                ("spare_pool_warm", int_s()),
+                (
+                    "warm_checkpoints",
+                    json!({ "type": "array", "items": ref_s("WarmCheckpointSummary") }),
+                ),
+                ("cache_keys", str_arr_s()),
+            ],
+            &[
+                "node_id",
+                "daemon_version",
+                "arch",
+                "labels",
+                "kvm_available",
+                "assets_valid",
+                "rootfs_fs_mode",
+                "ficlone_supported",
+                "mem_total_mib",
+                "mem_available_mib",
+                "mem_reserve_mib",
+                "active_sandboxes",
+                "max_sandboxes",
+                "spare_pool_warm",
+                "warm_checkpoints",
+                "cache_keys",
+            ],
+        ),
+    );
+    s.insert(
+        "MintLeaseTokenRequest".into(),
+        obj_schema(
+            vec![
+                ("lease_id", str_s()),
+                ("sandbox_id", str_s()),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("allow_exec", bool_s()),
+                ("allow_rollback", bool_s()),
+                ("allow_cas_sync", bool_s()),
+                ("allow_mcp", bool_s()),
+                ("ttl_secs", int_s()),
+            ],
+            &["lease_id", "sandbox_id"],
+        ),
+    );
+    s.insert(
+        "MintLeaseTokenResponse".into(),
+        obj_schema(
+            vec![
+                ("token_id", str_s()),
+                ("lease_id", str_s()),
+                ("token", str_s()),
+                ("sandbox_id", str_s()),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("allow_exec", bool_s()),
+                ("allow_rollback", bool_s()),
+                ("allow_cas_sync", bool_s()),
+                ("allow_mcp", bool_s()),
+                ("created_at_unix_ms", int_s()),
+                ("expires_at_unix_ms", int_s()),
+            ],
+            &[
+                "token_id",
+                "lease_id",
+                "token",
+                "sandbox_id",
+                "allow_exec",
+                "allow_rollback",
+                "allow_cas_sync",
+                "allow_mcp",
+                "created_at_unix_ms",
+                "expires_at_unix_ms",
+            ],
+        ),
+    );
+    s.insert(
+        "LeaseTokenInfo".into(),
+        obj_schema(
+            vec![
+                ("token_id", str_s()),
+                ("lease_id", str_s()),
+                ("sandbox_id", str_s()),
+                ("workspace_branch", json!({"type": ["string", "null"]})),
+                ("allow_exec", bool_s()),
+                ("allow_rollback", bool_s()),
+                ("allow_cas_sync", bool_s()),
+                ("allow_mcp", bool_s()),
+                ("created_at_unix_ms", int_s()),
+                ("expires_at_unix_ms", int_s()),
+            ],
+            &[
+                "token_id",
+                "lease_id",
+                "sandbox_id",
+                "allow_exec",
+                "allow_rollback",
+                "allow_cas_sync",
+                "allow_mcp",
+                "created_at_unix_ms",
+                "expires_at_unix_ms",
+            ],
+        ),
+    );
+    s.insert(
+        "ListLeaseTokensResponse".into(),
+        obj_schema(
+            vec![(
+                "tokens",
+                json!({ "type": "array", "items": ref_s("LeaseTokenInfo") }),
+            )],
+            &["tokens"],
+        ),
+    );
 }
