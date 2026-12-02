@@ -200,8 +200,9 @@ impl DaemonServer {
 
     /// Bind and run `pumiced` until `SIGTERM` or `SIGINT` is received.
     pub async fn run_until_signal(config: DaemonConfig) -> Result<()> {
+        let shutdown = ShutdownSignal::install();
         let bound = Self::bind(config)?;
-        bound.serve_with_shutdown(wait_for_shutdown_signal()).await
+        bound.serve_with_shutdown(shutdown.wait()).await
     }
 
     /// Spawn a daemon onto a background task with an explicit shutdown trigger (ideal for tests).
@@ -224,37 +225,77 @@ impl DaemonServer {
     }
 }
 
-async fn wait_for_shutdown_signal() {
+/// Pre-installed `SIGTERM`/`SIGINT` watcher so signal handlers exist before sockets bind.
+pub struct ShutdownSignal {
     #[cfg(unix)]
-    {
-        let mut sigterm =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-        let mut sigint =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+    sigterm: Option<tokio::signal::unix::Signal>,
+    #[cfg(unix)]
+    sigint: Option<tokio::signal::unix::Signal>,
+}
 
-        tokio::select! {
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                info!("received SIGTERM");
-            }
-            _ = async {
-                if let Some(ref mut s) = sigint {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                info!("received SIGINT");
-            }
+impl std::fmt::Debug for ShutdownSignal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        #[cfg(unix)]
+        {
+            f.debug_struct("ShutdownSignal")
+                .field("sigterm_installed", &self.sigterm.is_some())
+                .field("sigint_installed", &self.sigint.is_some())
+                .finish()
+        }
+        #[cfg(not(unix))]
+        {
+            f.debug_struct("ShutdownSignal").finish()
         }
     }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
+}
+
+impl ShutdownSignal {
+    /// Install OS shutdown signal handlers synchronously before binding listeners.
+    #[must_use]
+    pub fn install() -> Self {
+        #[cfg(unix)]
+        {
+            Self {
+                sigterm: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    .ok(),
+                sigint: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                    .ok(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {}
+        }
+    }
+
+    /// Wait until `SIGTERM` or `SIGINT` (Ctrl-C on non-Unix) fires.
+    pub async fn wait(mut self) {
+        #[cfg(unix)]
+        {
+            tokio::select! {
+                _ = async {
+                    if let Some(ref mut s) = self.sigterm {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("received SIGTERM");
+                }
+                _ = async {
+                    if let Some(ref mut s) = self.sigint {
+                        s.recv().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!("received SIGINT");
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
     }
 }

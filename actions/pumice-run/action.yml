@@ -1,0 +1,172 @@
+name: Pumice Run
+description: Offload CI builds, tests, and agent tasks into isolated KVM microVMs via keyless GitHub OIDC and pumice-hub.
+
+inputs:
+  hub-url:
+    description: Base URL of the pumice-hub HTTPS/HTTP control plane.
+    required: true
+  command:
+    description: Shell command to execute inside the isolated microVM via /bin/sh -euc.
+    required: true
+  hub-token:
+    description: Optional static pm_hub_ bearer token (omit for keyless GitHub OIDC auth).
+    required: false
+    default: ""
+  oidc-audience:
+    description: GitHub OIDC token audience registered in pumice-hub OIDC policy.
+    required: false
+    default: pumice-hub
+  arch:
+    description: Target host CPU architecture (x86_64 or aarch64).
+    required: false
+    default: x86_64
+  tier:
+    description: Host scheduling tier label (for example untrusted-pr).
+    required: false
+    default: untrusted-pr
+  vcpu:
+    description: Requested guest vCPU count.
+    required: false
+    default: "2"
+  mem-mib:
+    description: Requested guest memory in MiB.
+    required: false
+    default: "1024"
+  ttl-secs:
+    description: Hard lease TTL in seconds.
+    required: false
+    default: "900"
+  warm-spec-hash:
+    description: Optional precomputed sha256:... WarmSpec hash for C0 fork affinity.
+    required: false
+    default: ""
+  oci-image-digest:
+    description: Optional OCI image digest to hash declaratively via warm_spec on lease placement.
+    required: false
+    default: ""
+  setup-script:
+    description: Optional C0 setup script paired with oci-image-digest for warm_spec hashing.
+    required: false
+    default: ""
+  cache-key:
+    description: Optional read-only FICLONE CacheKey identifier.
+    required: false
+    default: ""
+  cache-mount-path:
+    description: Guest mount path when a matching CacheKey is attached.
+    required: false
+    default: /cache
+  working-directory:
+    description: Host directory synced into the microVM.
+    required: false
+    default: "."
+  guest-workdir:
+    description: Guest directory inside the microVM where workspace files are synced and command runs.
+    required: false
+    default: /workspace
+  sync-mode:
+    description: Workspace sync transport (auto, cas, tar, none).
+    required: false
+    default: auto
+  pumice-bin:
+    description: Path or binary name for pumice CLI when sync-mode resolves to cas.
+    required: false
+    default: pumice
+  max-retries:
+    description: Number of <1 ms rollback retries on non-zero exit code before failing.
+    required: false
+    default: "0"
+  command-timeout-secs:
+    description: Command execution timeout in seconds.
+    required: false
+    default: "600"
+  export-patch:
+    description: Export git/CAS diff from guest after successful run (checked against merge_guard rules).
+    required: false
+    default: "false"
+  patch-file:
+    description: Destination file path for exported unified diff when export-patch is true.
+    required: false
+    default: pumice-patch.diff
+  allow-high-risk-patch:
+    description: Permit exporting patches that touch .git, workflows, or auto-exec config files.
+    required: false
+    default: "false"
+  idempotency-key:
+    description: Optional explicit lease idempotency key (defaults to GitHub run/job/attempt key).
+    required: false
+    default: ""
+  workspace-branch:
+    description: Workspace branch identifier bound to the lease token.
+    required: false
+    default: ""
+  fail-on-nonzero:
+    description: Fail the action step if the sandbox command exits non-zero after retries.
+    required: false
+    default: "true"
+
+outputs:
+  lease-id:
+    description: Allocated pumice-hub lease ID.
+    value: ${{ steps.run.outputs.lease-id }}
+  host-id:
+    description: Selected KVM host ID.
+    value: ${{ steps.run.outputs.host-id }}
+  sandbox-id:
+    description: MicroVM sandbox ID on the selected host.
+    value: ${{ steps.run.outputs.sandbox-id }}
+  exit-code:
+    description: Final command exit code inside the sandbox.
+    value: ${{ steps.run.outputs.exit-code }}
+  attempts:
+    description: Total command execution attempts (1 + retries).
+    value: ${{ steps.run.outputs.attempts }}
+  rollbacks:
+    description: Number of microVM dirty-page rollbacks performed.
+    value: ${{ steps.run.outputs.rollbacks }}
+  duration-ms:
+    description: Total wall-clock duration in milliseconds.
+    value: ${{ steps.run.outputs.duration-ms }}
+  patch-file:
+    description: Written patch path when export-patch produced a non-empty diff.
+    value: ${{ steps.run.outputs.patch-file }}
+  high-risk-warnings:
+    description: JSON array of merge_guard high-risk path warnings detected in exported diff.
+    value: ${{ steps.run.outputs.high-risk-warnings }}
+  summary-json:
+    description: JSON summary of lease placement, attempts, rollbacks, and timing.
+    value: ${{ steps.run.outputs.summary-json }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        INPUT_HUB_URL: ${{ inputs.hub-url }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_HUB_TOKEN: ${{ inputs.hub-token }}
+        INPUT_OIDC_AUDIENCE: ${{ inputs.oidc-audience }}
+        INPUT_ARCH: ${{ inputs.arch }}
+        INPUT_TIER: ${{ inputs.tier }}
+        INPUT_VCPU: ${{ inputs.vcpu }}
+        INPUT_MEM_MIB: ${{ inputs.mem-mib }}
+        INPUT_TTL_SECS: ${{ inputs.ttl-secs }}
+        INPUT_WARM_SPEC_HASH: ${{ inputs.warm-spec-hash }}
+        INPUT_OCI_IMAGE_DIGEST: ${{ inputs.oci-image-digest }}
+        INPUT_SETUP_SCRIPT: ${{ inputs.setup-script }}
+        INPUT_CACHE_KEY: ${{ inputs.cache-key }}
+        INPUT_CACHE_MOUNT_PATH: ${{ inputs.cache-mount-path }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_GUEST_WORKDIR: ${{ inputs.guest-workdir }}
+        INPUT_SYNC_MODE: ${{ inputs.sync-mode }}
+        INPUT_PUMICE_BIN: ${{ inputs.pumice-bin }}
+        INPUT_MAX_RETRIES: ${{ inputs.max-retries }}
+        INPUT_COMMAND_TIMEOUT_SECS: ${{ inputs.command-timeout-secs }}
+        INPUT_EXPORT_PATCH: ${{ inputs.export-patch }}
+        INPUT_PATCH_FILE: ${{ inputs.patch-file }}
+        INPUT_ALLOW_HIGH_RISK_PATCH: ${{ inputs.allow-high-risk-patch }}
+        INPUT_IDEMPOTENCY_KEY: ${{ inputs.idempotency-key }}
+        INPUT_WORKSPACE_BRANCH: ${{ inputs.workspace-branch }}
+        INPUT_FAIL_ON_NONZERO: ${{ inputs.fail-on-nonzero }}
+      run: node "${{ github.action_path }}/src/index.mjs"

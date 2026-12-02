@@ -141,16 +141,16 @@ async fn mock_fork_sandbox(
     State(st): State<MockWarmHost>,
     headers: HeaderMap,
     Path(cp): Path<String>,
+    body: Bytes,
 ) -> impl IntoResponse {
     if !check_op(&headers) {
         return json_resp(StatusCode::UNAUTHORIZED, json!({})).into_response();
     }
     st.fork_calls.fetch_add(1, Ordering::Relaxed);
     let id = st.next_id("sb");
-    st.sandboxes
-        .lock()
-        .unwrap()
-        .insert(id.clone(), json!({ "forked_from": cp }));
+    let mut req: Value = serde_json::from_slice(&body).unwrap_or_else(|_| json!({}));
+    req["forked_from"] = json!(cp);
+    st.sandboxes.lock().unwrap().insert(id.clone(), req);
     json_resp(StatusCode::CREATED, json!({ "sandbox": { "id": id } })).into_response()
 }
 
@@ -574,6 +574,8 @@ async fn warm_fanout_cache_refresh_failure_safety_and_oidc_rbac() {
                 "vcpu": 2,
             },
             "cache_key": "cargo-main",
+            "cache_mount_path": "/cargo-cache",
+            "cache_mode": "RO",
             "vcpu": 2,
             "mem_mib": 512,
         })),
@@ -585,6 +587,28 @@ async fn warm_fanout_cache_refresh_failure_safety_and_oidc_rbac() {
         host_a.fork_calls.load(Ordering::Relaxed) + host_b.fork_calls.load(Ordering::Relaxed),
         1
     );
+    let host_chosen = ls_resp["lease"]["host_id"].as_str().unwrap();
+    let sb_id = ls_resp["lease"]["sandbox_id"].as_str().unwrap();
+    let recorded_sb = if host_chosen == "warm-a" {
+        host_a
+            .sandboxes
+            .lock()
+            .unwrap()
+            .get(sb_id)
+            .cloned()
+            .unwrap()
+    } else {
+        host_b
+            .sandboxes
+            .lock()
+            .unwrap()
+            .get(sb_id)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(recorded_sb["disk"]["cache_key"], "cargo-main");
+    assert_eq!(recorded_sb["disk"]["mount_path"], "/cargo-cache");
+    assert_eq!(recorded_sb["disk"]["read_only"], true);
     let lease_id = ls_resp["lease"]["lease_id"].as_str().unwrap();
     let (rel_st, _) = http_json(
         hub_addr,

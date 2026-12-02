@@ -32,6 +32,7 @@ pub struct PlacementDecision {
     pub host_id: String,
     pub endpoint_url: String,
     pub matched_checkpoint_id: Option<String>,
+    pub matched_cache_key: bool,
     pub score: i64,
 }
 
@@ -61,8 +62,17 @@ pub fn select_host(
         ));
     }
 
+    struct RankedHost<'a> {
+        score: i64,
+        effective_active: u64,
+        host_id: &'a str,
+        endpoint_url: &'a str,
+        matched_checkpoint_id: Option<String>,
+        matched_cache_key: bool,
+    }
+
     let mut rejections = Vec::new();
-    let mut ranked: Vec<(i64, u64, &str, &str, Option<String>)> = Vec::new();
+    let mut ranked: Vec<RankedHost<'_>> = Vec::new();
 
     for cand in candidates {
         if let Err(reason) = passes_hard_filters(req, cand) {
@@ -70,34 +80,35 @@ pub fn select_host(
             continue;
         }
 
-        let (score, matched_checkpoint_id) = score_candidate(req, cand);
+        let (score, matched_checkpoint_id, matched_cache_key) = score_candidate(req, cand);
         let effective_active = cand
             .host
             .active_sandboxes
             .saturating_add(u64::from(cand.placed_leases));
-        ranked.push((
+        ranked.push(RankedHost {
             score,
             effective_active,
-            cand.host.host_id.as_str(),
-            cand.host.endpoint_url.as_str(),
+            host_id: cand.host.host_id.as_str(),
+            endpoint_url: cand.host.endpoint_url.as_str(),
             matched_checkpoint_id,
-        ));
+            matched_cache_key,
+        });
     }
 
     ranked.sort_by(|a, b| {
-        b.0.cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(b.2))
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.effective_active.cmp(&b.effective_active))
+            .then_with(|| a.host_id.cmp(b.host_id))
     });
 
-    if let Some((score, _, host_id, endpoint_url, matched_checkpoint_id)) =
-        ranked.into_iter().next()
-    {
+    if let Some(best) = ranked.into_iter().next() {
         Ok(PlacementDecision {
-            host_id: host_id.to_owned(),
-            endpoint_url: endpoint_url.to_owned(),
-            matched_checkpoint_id,
-            score,
+            host_id: best.host_id.to_owned(),
+            endpoint_url: best.endpoint_url.to_owned(),
+            matched_checkpoint_id: best.matched_checkpoint_id,
+            matched_cache_key: best.matched_cache_key,
+            score: best.score,
         })
     } else {
         Err(ScheduleError::NoEligibleHost(rejections.join("; ")))
@@ -137,9 +148,10 @@ fn passes_hard_filters(req: &PlacementRequest, cand: &HostCandidate) -> Result<(
     Ok(())
 }
 
-fn score_candidate(req: &PlacementRequest, cand: &HostCandidate) -> (i64, Option<String>) {
+fn score_candidate(req: &PlacementRequest, cand: &HostCandidate) -> (i64, Option<String>, bool) {
     let mut score: i64 = 0;
     let mut matched_checkpoint_id = None;
+    let mut matched_cache_key = false;
 
     if let Some(ref warm_hash) = req.warm_spec_hash
         && let Some(hit) = cand
@@ -158,6 +170,7 @@ fn score_candidate(req: &PlacementRequest, cand: &HostCandidate) -> (i64, Option
             .any(|a| a.kind == ArtifactKind::CacheKey && a.artifact_key == *cache_key)
     {
         score += SCORE_CACHE_KEY;
+        matched_cache_key = true;
     }
 
     let effective_avail = cand
@@ -180,7 +193,7 @@ fn score_candidate(req: &PlacementRequest, cand: &HostCandidate) -> (i64, Option
         score += SCORE_LOW_MEM_PENALTY;
     }
 
-    (score, matched_checkpoint_id)
+    (score, matched_checkpoint_id, matched_cache_key)
 }
 
 #[cfg(test)]
@@ -250,6 +263,7 @@ mod tests {
         let decision = select_host(&req, &[cold_rich.clone(), warm_host]).unwrap();
         assert_eq!(decision.host_id, "host-warm");
         assert_eq!(decision.matched_checkpoint_id.as_deref(), Some("cp-c0"));
+        assert!(!decision.matched_cache_key);
 
         // Under low-memory backpressure (<20% free), warm C0 still beats cold?
         // 10_000 + ~150 - 5_000 = 5_150 > 2_000 + 937 = 2_937. Warm C0 only spills if
@@ -274,6 +288,10 @@ mod tests {
         cache_req.warm_spec_hash = None;
         let spilled = select_host(&cache_req, &[cache_starved, empty_rich]).unwrap();
         assert_eq!(spilled.host_id, "host-empty-rich");
+        assert!(!spilled.matched_cache_key);
+
+        let matched_cache = select_host(&cache_req, &[cold_rich]).unwrap();
+        assert!(matched_cache.matched_cache_key);
     }
 
     #[test]
