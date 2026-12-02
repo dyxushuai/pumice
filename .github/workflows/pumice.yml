@@ -80,7 +80,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
-      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '' || 'sccache' }}
+      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER != 'true' || github.actor != 'dyxushuai' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'sccache' || '' }}
       SCCACHE_GHA_ENABLED: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'false' || 'true' }}
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
@@ -288,7 +288,7 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
-      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && '' || 'sccache' }}
+      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER != 'true' || github.actor != 'dyxushuai' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'sccache' || '' }}
       SCCACHE_GHA_ENABLED: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'false' || 'true' }}
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
