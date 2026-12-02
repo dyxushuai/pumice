@@ -24,7 +24,7 @@ concurrency:
 jobs:
   changes:
     name: Detect changed paths
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       site: ${{ steps.filter.outputs.site }}
@@ -75,19 +75,20 @@ jobs:
     name: Rust (fmt, clippy, doc, deny, nextest)
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER != 'true' || github.actor != 'dyxushuai' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'sccache' || '' }}
+      SCCACHE_GHA_ENABLED: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'false' || 'true' }}
       RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install protoc and libseccomp
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev
@@ -98,12 +99,15 @@ jobs:
           components: rustfmt, clippy
 
       - name: Setup mold linker
+        if: runner.environment != 'self-hosted'
         uses: rui314/setup-mold@v1
 
       - name: Setup sccache
+        if: runner.environment != 'self-hosted'
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Setup Rust cache
+        if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
@@ -152,12 +156,14 @@ jobs:
         run: cargo check -p pumice-vmm
 
       - name: Install cargo-deny
+        if: runner.environment != 'self-hosted'
         uses: taiki-e/install-action@cargo-deny
 
       - name: Check advisories, bans, and licenses
         run: cargo deny check advisories bans licenses
 
       - name: Install cargo-nextest
+        if: runner.environment != 'self-hosted'
         uses: taiki-e/install-action@nextest
 
       - name: Run tests with cargo-nextest
@@ -197,6 +203,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Setup mold linker
+        if: runner.environment != 'self-hosted'
         uses: rui314/setup-mold@v1
 
       - name: Setup sccache
@@ -276,13 +283,13 @@ jobs:
     name: ARM64 Cross-Check & Static Agent
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
       RUSTUP_TOOLCHAIN: stable
-      RUSTC_WRAPPER: sccache
-      SCCACHE_GHA_ENABLED: "true"
+      RUSTC_WRAPPER: ${{ (vars.USE_LOCAL_RUNNER != 'true' || github.actor != 'dyxushuai' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'sccache' || '' }}
+      SCCACHE_GHA_ENABLED: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && 'false' || 'true' }}
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: aarch64-linux-gnu-gcc
       CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -291,6 +298,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install protoc and ARM64 cross toolchain
+        if: runner.environment != 'self-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends protobuf-compiler libseccomp-dev gcc-aarch64-linux-gnu libc6-dev-arm64-cross cmake
@@ -301,9 +309,11 @@ jobs:
           targets: aarch64-unknown-linux-gnu, aarch64-unknown-linux-musl
 
       - name: Setup sccache
+        if: runner.environment != 'self-hosted'
         uses: mozilla-actions/sccache-action@v0.0.11
 
       - name: Setup Rust cache
+        if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@v2
 
       - name: Cross-check all Pumice crates for aarch64-unknown-linux-gnu
@@ -344,7 +354,7 @@ jobs:
     name: Python SDK (ruff, mypy, pytest, proto drift)
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.python == 'true' || needs.changes.outputs.proto == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     timeout-minutes: 20
     defaults:
       run:
@@ -354,6 +364,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup uv
+        if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v3
         with:
           enable-cache: true
@@ -385,7 +396,7 @@ jobs:
     name: TypeScript SDK (biome, tsc, node --test)
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.typescript == 'true' || needs.changes.outputs.proto == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     timeout-minutes: 15
     defaults:
       run:
@@ -395,6 +406,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Setup Node.js
+        if: runner.environment != 'self-hosted'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -582,7 +594,7 @@ jobs:
     name: Site & Installer (shellcheck, node)
     needs: changes
     if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.site == 'true' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -601,7 +613,7 @@ jobs:
     name: CI Status
     needs: [changes, rust, host-matrix, aarch64-cross, macos-cli, site, python, typescript]
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     steps:
       - name: Check all required jobs succeeded
         uses: re-actors/alls-green@release/v1
