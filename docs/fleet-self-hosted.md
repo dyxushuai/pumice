@@ -143,6 +143,10 @@ pumice fleet warm --from-config --force-refresh-cache
 
 For automated refreshes on `main` pushes with a `RW` OIDC policy (so PR jobs remain `RO` only), see [docs/examples/fleet-warm-main.yml](examples/fleet-warm-main.yml).
 
+For keyless CI offloading and execution-verified AI PR review, see:
+- [actions/pumice-run/README.md](../actions/pumice-run/README.md) — GitHub Action (`id-token: write`, CAS/tar sync, read-only `CacheKey`, rollback retries)
+- [examples/verified_pr_reviewer/README.md](../examples/verified_pr_reviewer/README.md) and [docs/examples/verified-ai-review.yml](examples/verified-ai-review.yml) — PoC-verified PR reviewer that rolls back and suppresses unreproduced guesses
+
 ## 6. Host maintenance (`drain` / `undrain`)
 
 Before upgrading `pumiced` or rebooting a KVM node:

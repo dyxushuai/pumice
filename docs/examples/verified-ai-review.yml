@@ -1,0 +1,48 @@
+# Reference workflow: Execution-verified AI PR review using keyless GitHub OIDC and pumice-hub.
+# Notice fork-PR safety: pull_request runs use zero repository secrets for Pumice fleet compute
+# (authenticated strictly via GitHub OIDC mapped to `tier=untrusted-pr` + read-only `CacheKey`).
+name: Verified AI Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  verified-ai-review:
+    # Fork PRs cannot read repository secrets (`secrets.LLM_API_KEY`) directly; guard LLM step
+    # to same-repo PRs or trigger from `pull_request_target` with explicit maintainer approval.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    env:
+      PUMICE_HUB_URL: https://hub.example.internal
+      PUMICE_OCI_IMAGE_DIGEST: sha256:replace-with-your-warm-image-digest
+      PUMICE_CACHE_KEY: cargo-main
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run execution-verified AI PR reviewer
+        env:
+          LLM_BASE_URL: https://api.openai.com/v1
+          LLM_MODEL: gpt-4.1-mini
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node examples/verified_pr_reviewer/src/index.mjs \
+            --tier untrusted-pr \
+            --sync-mode tar \
+            --report-json build/verified-review.json \
+            --report-md build/verified-review.md \
+            --post-pr-comment
