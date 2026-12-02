@@ -1756,6 +1756,7 @@ dependencies = [
  "libc",
  "pumice-cas",
  "pumice-daemon",
+ "pumice-hub",
  "pumice-proto",
  "rcgen",
  "rustls",

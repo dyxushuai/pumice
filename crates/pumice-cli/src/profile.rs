@@ -22,11 +22,15 @@ pub const PROFILE_CONFIG_VERSION: u32 = 1;
 pub const REMOTE_SETUP_HINT: &str =
     "Run: pumice remote add home --url https://... --token ... --use";
 
+/// Actionable setup hint emitted when a `pumice fleet` command lacks a hub URL or active hub profile.
+pub const HUB_SETUP_HINT: &str =
+    "Run: pumice fleet profile add prod --url https://... --token ... --use";
+
 fn default_config_version() -> u32 {
     PROFILE_CONFIG_VERSION
 }
 
-/// On-disk JSON store for named remote `pumiced` gateway profiles.
+/// On-disk JSON store for named remote `pumiced` gateway profiles and `pumice-hub` profiles.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProfileConfig {
     #[serde(default = "default_config_version")]
@@ -35,6 +39,10 @@ pub struct ProfileConfig {
     pub active_profile: Option<String>,
     #[serde(default)]
     pub profiles: BTreeMap<String, RemoteProfile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hub_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hub_profiles: BTreeMap<String, RemoteProfile>,
 }
 
 impl Default for ProfileConfig {
@@ -43,6 +51,8 @@ impl Default for ProfileConfig {
             version: PROFILE_CONFIG_VERSION,
             active_profile: None,
             profiles: BTreeMap::new(),
+            active_hub_profile: None,
+            hub_profiles: BTreeMap::new(),
         }
     }
 }
@@ -282,32 +292,15 @@ impl ProfileConfig {
         ca_cert: Option<PathBuf>,
         set_active: bool,
     ) -> Result<()> {
-        validate_profile_name(name)?;
-        let trimmed_url = url.trim().to_owned();
-        validate_remote_url(&trimmed_url)?;
-        let normalized_token = normalize_bearer_token(token)?;
-        let validated_ca = validate_ca_cert_path(ca_cert)?;
-        let resolved_ca = match validated_ca {
-            Some(path) if path.is_relative() => {
-                let cwd = env::current_dir()
-                    .context("failed to determine current working directory for --ca-cert")?;
-                Some(cwd.join(path))
-            }
-            other => other,
-        };
-
-        self.profiles.insert(
-            name.to_owned(),
-            RemoteProfile {
-                url: trimmed_url,
-                token: normalized_token,
-                ca_cert: resolved_ca,
-            },
-        );
-        if set_active {
-            self.active_profile = Some(name.to_owned());
-        }
-        Ok(())
+        upsert_named_profile(
+            &mut self.profiles,
+            &mut self.active_profile,
+            name,
+            url,
+            token,
+            ca_cert,
+            set_active,
+        )
     }
 
     /// Set the active remote profile to an existing profile `name`.
@@ -315,14 +308,13 @@ impl ProfileConfig {
     /// # Errors
     /// Returns an error if `name` is invalid or does not exist in `self.profiles`.
     pub fn set_active(&mut self, name: &str) -> Result<()> {
-        validate_profile_name(name)?;
-        if !self.profiles.contains_key(name) {
-            bail!(
-                "remote profile `{name}` not found (run `pumice remote ls` to inspect configured profiles)"
-            );
-        }
-        self.active_profile = Some(name.to_owned());
-        Ok(())
+        set_active_named(
+            &self.profiles,
+            &mut self.active_profile,
+            "remote",
+            "pumice remote ls",
+            name,
+        )
     }
 
     /// Remove a remote profile `name`, clearing `active_profile` if it pointed to `name`.
@@ -330,16 +322,128 @@ impl ProfileConfig {
     /// # Errors
     /// Returns an error if `name` is invalid or does not exist in `self.profiles`.
     pub fn remove_profile(&mut self, name: &str) -> Result<bool> {
-        validate_profile_name(name)?;
-        if self.profiles.remove(name).is_none() {
-            bail!("remote profile `{name}` not found");
-        }
-        let was_active = self.active_profile.as_deref() == Some(name);
-        if was_active {
-            self.active_profile = None;
-        }
-        Ok(was_active)
+        remove_named_profile(&mut self.profiles, &mut self.active_profile, "remote", name)
     }
+
+    /// Insert or update a validated `pumice-hub` profile and optionally mark it active.
+    ///
+    /// # Errors
+    /// Returns an error if `name`, `url`, or `token` are invalid, or if resolving a relative
+    /// `ca_cert` path fails.
+    pub fn upsert_hub_profile(
+        &mut self,
+        name: &str,
+        url: &str,
+        token: Option<String>,
+        ca_cert: Option<PathBuf>,
+        set_active: bool,
+    ) -> Result<()> {
+        upsert_named_profile(
+            &mut self.hub_profiles,
+            &mut self.active_hub_profile,
+            name,
+            url,
+            token,
+            ca_cert,
+            set_active,
+        )
+    }
+
+    /// Set the active `pumice-hub` profile to an existing profile `name`.
+    ///
+    /// # Errors
+    /// Returns an error if `name` is invalid or does not exist in `self.hub_profiles`.
+    pub fn set_active_hub(&mut self, name: &str) -> Result<()> {
+        set_active_named(
+            &self.hub_profiles,
+            &mut self.active_hub_profile,
+            "hub",
+            "pumice fleet profile ls",
+            name,
+        )
+    }
+
+    /// Remove a `pumice-hub` profile `name`, clearing `active_hub_profile` if it pointed to `name`.
+    ///
+    /// # Errors
+    /// Returns an error if `name` is invalid or does not exist in `self.hub_profiles`.
+    pub fn remove_hub_profile(&mut self, name: &str) -> Result<bool> {
+        remove_named_profile(
+            &mut self.hub_profiles,
+            &mut self.active_hub_profile,
+            "hub",
+            name,
+        )
+    }
+}
+
+fn upsert_named_profile(
+    profiles: &mut BTreeMap<String, RemoteProfile>,
+    active: &mut Option<String>,
+    name: &str,
+    url: &str,
+    token: Option<String>,
+    ca_cert: Option<PathBuf>,
+    set_active: bool,
+) -> Result<()> {
+    validate_profile_name(name)?;
+    let trimmed_url = url.trim().to_owned();
+    validate_remote_url(&trimmed_url)?;
+    let normalized_token = normalize_bearer_token(token)?;
+    let validated_ca = validate_ca_cert_path(ca_cert)?;
+    let resolved_ca = match validated_ca {
+        Some(path) if path.is_relative() => {
+            let cwd = env::current_dir()
+                .context("failed to determine current working directory for --ca-cert")?;
+            Some(cwd.join(path))
+        }
+        other => other,
+    };
+
+    profiles.insert(
+        name.to_owned(),
+        RemoteProfile {
+            url: trimmed_url,
+            token: normalized_token,
+            ca_cert: resolved_ca,
+        },
+    );
+    if set_active {
+        *active = Some(name.to_owned());
+    }
+    Ok(())
+}
+
+fn set_active_named(
+    profiles: &BTreeMap<String, RemoteProfile>,
+    active: &mut Option<String>,
+    kind: &str,
+    ls_cmd: &str,
+    name: &str,
+) -> Result<()> {
+    validate_profile_name(name)?;
+    if !profiles.contains_key(name) {
+        bail!("{kind} profile `{name}` not found (run `{ls_cmd}` to inspect configured profiles)");
+    }
+    *active = Some(name.to_owned());
+    Ok(())
+}
+
+fn remove_named_profile(
+    profiles: &mut BTreeMap<String, RemoteProfile>,
+    active: &mut Option<String>,
+    kind: &str,
+    name: &str,
+) -> Result<bool> {
+    validate_profile_name(name)?;
+    if profiles.remove(name).is_none() {
+        bail!("{kind} profile `{name}` not found");
+    }
+    let was_active = active.as_deref() == Some(name);
+    if was_active {
+        *active = None;
+    }
+    Ok(was_active)
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
@@ -359,6 +463,42 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ProfileKind {
+    Remote,
+    Hub,
+}
+
+impl ProfileKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Remote => "remote",
+            Self::Hub => "hub",
+        }
+    }
+
+    const fn setup_hint(self) -> &'static str {
+        match self {
+            Self::Remote => REMOTE_SETUP_HINT,
+            Self::Hub => HUB_SETUP_HINT,
+        }
+    }
+
+    const fn env_var(self) -> &'static str {
+        match self {
+            Self::Remote => "PUMICE_PROFILE",
+            Self::Hub => "PUMICE_HUB_PROFILE",
+        }
+    }
+
+    fn select(self, cfg: &ProfileConfig) -> (Option<&str>, &BTreeMap<String, RemoteProfile>) {
+        match self {
+            Self::Remote => (cfg.active_profile.as_deref(), &cfg.profiles),
+            Self::Hub => (cfg.active_hub_profile.as_deref(), &cfg.hub_profiles),
+        }
+    }
 }
 
 /// Resolve remote HTTP/HTTPS gateway connection details from explicit CLI/env flags and the
@@ -384,12 +524,54 @@ pub fn resolve_remote_connection(
     explicit_profile: Option<String>,
     allow_active_default: bool,
 ) -> Result<Option<ResolvedRemoteConnection>> {
+    resolve_connection_for_kind(
+        ProfileKind::Remote,
+        explicit_url,
+        explicit_token,
+        explicit_ca_cert,
+        explicit_profile,
+        allow_active_default,
+    )
+}
+
+/// Resolve `pumice-hub` HTTP/HTTPS connection details from explicit CLI/env flags and stored hub
+/// profiles (`active_hub_profile` / `hub_profiles`).
+///
+/// # Errors
+/// Returns an error if a named hub profile is invalid or missing, if `active_hub_profile`
+/// references a nonexistent entry, or if reading/parsing the config file fails.
+pub fn resolve_hub_connection(
+    explicit_url: Option<String>,
+    explicit_token: Option<String>,
+    explicit_ca_cert: Option<PathBuf>,
+    explicit_profile: Option<String>,
+    allow_active_default: bool,
+) -> Result<Option<ResolvedRemoteConnection>> {
+    resolve_connection_for_kind(
+        ProfileKind::Hub,
+        explicit_url,
+        explicit_token,
+        explicit_ca_cert,
+        explicit_profile,
+        allow_active_default,
+    )
+}
+
+fn resolve_connection_for_kind(
+    kind: ProfileKind,
+    explicit_url: Option<String>,
+    explicit_token: Option<String>,
+    explicit_ca_cert: Option<PathBuf>,
+    explicit_profile: Option<String>,
+    allow_active_default: bool,
+) -> Result<Option<ResolvedRemoteConnection>> {
     let config_path = resolve_config_path();
     let explicit_ca_cert = validate_ca_cert_path(explicit_ca_cert)?;
     let profile_arg =
-        explicit_profile.or_else(|| env::var("PUMICE_PROFILE").ok().filter(|s| !s.is_empty()));
+        explicit_profile.or_else(|| env::var(kind.env_var()).ok().filter(|s| !s.is_empty()));
     match config_path {
-        Ok(ref path) => resolve_remote_connection_with_path(
+        Ok(ref path) => resolve_named_connection_with_path(
+            kind,
             Some(path.as_path()),
             explicit_url,
             explicit_token,
@@ -398,7 +580,8 @@ pub fn resolve_remote_connection(
             allow_active_default,
             None,
         ),
-        Err(err) => resolve_remote_connection_with_path(
+        Err(err) => resolve_named_connection_with_path(
+            kind,
             None,
             explicit_url,
             explicit_token,
@@ -410,7 +593,12 @@ pub fn resolve_remote_connection(
     }
 }
 
-fn resolve_remote_connection_with_path(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal test seam mirrors public connection resolver args"
+)]
+fn resolve_named_connection_with_path(
+    kind: ProfileKind,
     config_path: Option<&Path>,
     explicit_url: Option<String>,
     explicit_token: Option<String>,
@@ -419,6 +607,9 @@ fn resolve_remote_connection_with_path(
     allow_active_default: bool,
     path_err: Option<anyhow::Error>,
 ) -> Result<Option<ResolvedRemoteConnection>> {
+    let label = kind.label();
+    let hint = kind.setup_hint();
+
     if let Some(profile_name) = profile_arg {
         validate_profile_name(&profile_name)?;
         let path = match config_path {
@@ -426,9 +617,10 @@ fn resolve_remote_connection_with_path(
             None => return Err(path_err.unwrap_or_else(|| anyhow::anyhow!("missing config path"))),
         };
         let cfg = ProfileConfig::load_or_default_from_path(path)?;
-        let Some(profile) = cfg.profiles.get(&profile_name) else {
+        let (_, profiles) = kind.select(&cfg);
+        let Some(profile) = profiles.get(&profile_name) else {
             bail!(
-                "remote profile `{profile_name}` not found in `{}` ({REMOTE_SETUP_HINT})",
+                "{label} profile `{profile_name}` not found in `{}` ({hint})",
                 path.display()
             );
         };
@@ -457,12 +649,13 @@ fn resolve_remote_connection_with_path(
         return Ok(None);
     };
     let cfg = ProfileConfig::load_or_default_from_path(path)?;
-    let Some(active_name) = cfg.active_profile else {
+    let (active_opt, profiles) = kind.select(&cfg);
+    let Some(active_name) = active_opt.map(str::to_owned) else {
         return Ok(None);
     };
-    let Some(profile) = cfg.profiles.get(&active_name) else {
+    let Some(profile) = profiles.get(&active_name) else {
         bail!(
-            "active remote profile `{active_name}` not found in `{}` ({REMOTE_SETUP_HINT})",
+            "active {label} profile `{active_name}` not found in `{}` ({hint})",
             path.display()
         );
     };
@@ -495,6 +688,29 @@ pub fn require_remote_connection(
     )? {
         Some(conn) => Ok(conn),
         None => bail!("no remote URL or active profile configured. {REMOTE_SETUP_HINT}"),
+    }
+}
+
+/// Resolve a required `pumice-hub` connection (falling back to `active_hub_profile`), failing with
+/// an actionable setup hint if neither a hub URL nor an active hub profile is configured.
+///
+/// # Errors
+/// Returns an error if resolution fails or if no hub URL or active hub profile is configured.
+pub fn require_hub_connection(
+    explicit_url: Option<String>,
+    explicit_token: Option<String>,
+    explicit_ca_cert: Option<PathBuf>,
+    explicit_profile: Option<String>,
+) -> Result<ResolvedRemoteConnection> {
+    match resolve_hub_connection(
+        explicit_url,
+        explicit_token,
+        explicit_ca_cert,
+        explicit_profile,
+        true,
+    )? {
+        Some(conn) => Ok(conn),
+        None => bail!("no hub URL or active hub profile configured. {HUB_SETUP_HINT}"),
     }
 }
 
@@ -598,7 +814,8 @@ mod tests {
         cfg.save_to_path(&cfg_path).unwrap();
 
         // 1. No URL, no profile, allow_active_default = false -> None (keeps UDS mode).
-        let uds = resolve_remote_connection_with_path(
+        let uds = resolve_named_connection_with_path(
+            ProfileKind::Remote,
             Some(&cfg_path),
             None,
             None,
@@ -611,7 +828,8 @@ mod tests {
         assert!(uds.is_none());
 
         // 2. No URL, no profile, allow_active_default = true -> active_profile (`home`).
-        let active = resolve_remote_connection_with_path(
+        let active = resolve_named_connection_with_path(
+            ProfileKind::Remote,
             Some(&cfg_path),
             None,
             None,
@@ -628,7 +846,8 @@ mod tests {
         assert_eq!(active.profile_name.as_deref(), Some("home"));
 
         // 3. Explicit URL without profile does NOT inherit token/ca_cert from active profile.
-        let explicit_only = resolve_remote_connection_with_path(
+        let explicit_only = resolve_named_connection_with_path(
+            ProfileKind::Remote,
             Some(&cfg_path),
             Some("https://other.example:8443".to_owned()),
             None,
@@ -645,7 +864,8 @@ mod tests {
         assert_eq!(explicit_only.profile_name, None);
 
         // 4. Named profile + individual field overrides.
-        let overridden = resolve_remote_connection_with_path(
+        let overridden = resolve_named_connection_with_path(
+            ProfileKind::Remote,
             Some(&cfg_path),
             Some("https://override.example:9443".to_owned()),
             Some("override-tok".to_owned()),
@@ -660,5 +880,96 @@ mod tests {
         assert_eq!(overridden.token.as_deref(), Some("override-tok"));
         assert_eq!(overridden.ca_cert, Some(PathBuf::from("/tmp/override.pem")));
         assert_eq!(overridden.profile_name.as_deref(), Some("lab"));
+    }
+
+    #[test]
+    fn legacy_config_and_hub_profile_isolation_and_precedence() {
+        let tmp = TempDir::new().unwrap();
+        let cfg_path = tmp.path().join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{"version":1,"active_profile":"home","profiles":{"home":{"url":"https://home.example:8443"}}}"#,
+        )
+        .unwrap();
+
+        let mut cfg = ProfileConfig::load_or_default_from_path(&cfg_path).unwrap();
+        assert_eq!(cfg.active_profile.as_deref(), Some("home"));
+        assert!(cfg.active_hub_profile.is_none());
+        assert!(cfg.hub_profiles.is_empty());
+
+        cfg.upsert_hub_profile(
+            "prod",
+            "https://hub.example:8444",
+            Some("pm_hub_secret".to_owned()),
+            Some(PathBuf::from("/etc/pumice/hub-ca.pem")),
+            true,
+        )
+        .unwrap();
+        cfg.upsert_hub_profile("staging", "http://127.0.0.1:8444", None, None, false)
+            .unwrap();
+        cfg.save_to_path(&cfg_path).unwrap();
+
+        // Remote active profile remains untouched while active hub profile is `prod`.
+        let reloaded = ProfileConfig::load_or_default_from_path(&cfg_path).unwrap();
+        assert_eq!(reloaded.active_profile.as_deref(), Some("home"));
+        assert_eq!(reloaded.active_hub_profile.as_deref(), Some("prod"));
+
+        // Precedence: --hub-profile + explicit overrides > --hub > active_hub_profile.
+        let from_active = resolve_named_connection_with_path(
+            ProfileKind::Hub,
+            Some(&cfg_path),
+            None,
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_active.url, "https://hub.example:8444");
+        assert_eq!(from_active.token.as_deref(), Some("pm_hub_secret"));
+        assert_eq!(from_active.profile_name.as_deref(), Some("prod"));
+
+        let from_url = resolve_named_connection_with_path(
+            ProfileKind::Hub,
+            Some(&cfg_path),
+            Some("http://127.0.0.1:9999".to_owned()),
+            None,
+            None,
+            None,
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_url.url, "http://127.0.0.1:9999");
+        assert!(from_url.token.is_none());
+
+        let from_named_override = resolve_named_connection_with_path(
+            ProfileKind::Hub,
+            Some(&cfg_path),
+            Some("https://override-hub:8444".to_owned()),
+            Some("override-hub-tok".to_owned()),
+            None,
+            Some("staging".to_owned()),
+            true,
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(from_named_override.url, "https://override-hub:8444");
+        assert_eq!(
+            from_named_override.token.as_deref(),
+            Some("override-hub-tok")
+        );
+        assert_eq!(from_named_override.profile_name.as_deref(), Some("staging"));
+
+        let mut mutable = reloaded;
+        mutable.set_active_hub("staging").unwrap();
+        assert_eq!(mutable.active_profile.as_deref(), Some("home"));
+        assert!(mutable.remove_hub_profile("staging").unwrap());
+        assert!(mutable.active_hub_profile.is_none());
+        let _ = mutable.remove_hub_profile("missing").unwrap_err();
     }
 }

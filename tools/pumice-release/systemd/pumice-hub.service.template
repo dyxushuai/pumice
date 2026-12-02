@@ -1,0 +1,30 @@
+[Unit]
+Description=Pumice Multi-Host MicroVM Fleet Control Plane (pumice-hub)
+Documentation=https://pumice.sh
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart="__BIN_DIR__/pumice-hub"
+Restart=on-failure
+RestartSec=2s
+
+# Environment defaults; place secrets (PUMICE_HUB_ADMIN_TOKEN and env: host tokens) in
+# %h/.config/pumice/pumice-hub.env with 0600 permissions rather than ExecStart arguments.
+Environment="RUST_LOG=info"
+Environment="PUMICE_HUB_BIND=127.0.0.1:8444"
+Environment="PUMICE_HUB_DB_PATH=%h/.local/share/pumice/hub.db"
+EnvironmentFile=-%h/.config/pumice/pumice-hub.env
+
+# Hardening compatible with unprivileged systemd --user units
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+SystemCallArchitectures=native
+UMask=0077
+LimitNOFILE=65536
+
+[Install]
+WantedBy=default.target
