@@ -27,9 +27,11 @@ jobs:
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
+      cli: ${{ steps.filter.outputs.cli }}
       site: ${{ steps.filter.outputs.site }}
       python: ${{ steps.filter.outputs.python }}
       typescript: ${{ steps.filter.outputs.typescript }}
+      actions: ${{ steps.filter.outputs.actions }}
       proto: ${{ steps.filter.outputs.proto }}
     steps:
       - name: Checkout repository
@@ -70,6 +72,18 @@ jobs:
               - '.github/workflows/pumice.yml'
             proto:
               - 'crates/pumice-proto/proto/**'
+            cli:
+              - 'crates/pumice-cli/**'
+              - 'crates/pumice-cas/**'
+              - 'crates/pumice-proto/**'
+              - '.cargo/config.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/pumice.yml'
+            actions:
+              - 'actions/**'
+              - '.github/workflows/pumice.yml'
 
   rust:
     name: Rust (fmt, clippy, doc, deny, nextest)
@@ -562,10 +576,10 @@ jobs:
             uv run --no-sync pytest tests/test_live_kvm.py -v
 
   macos-cli:
-    name: macOS CLI (arm64 test & x64 check)
+    name: macOS CLI (native test & cross check)
     needs: changes
-    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.rust == 'true' || needs.changes.outputs.proto == 'true' }}
-    runs-on: macos-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.cli == 'true' || needs.changes.outputs.proto == 'true' }}
+    runs-on: ${{ (vars.USE_LOCAL_MACOS_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","macOS","local"]') || 'macos-latest' }}
     timeout-minutes: 30
     env:
       CARGO_TERM_COLOR: always
@@ -575,25 +589,52 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install protobuf
-        run: brew install protobuf
+        run: |
+          if ! command -v protoc >/dev/null 2>&1; then
+            brew install protobuf
+          fi
 
-      - name: Setup Rust toolchain (with x86_64-apple-darwin cross target)
+      - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-apple-darwin
 
       - name: Setup Rust cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Check pumice-cli binary & lib on macOS x86_64
-        run: cargo check -p pumice-cli --lib --bins --target x86_64-apple-darwin
+      - name: Cross-check opposite macOS target
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then
+            CROSS="x86_64-apple-darwin"
+          else
+            CROSS="aarch64-apple-darwin"
+          fi
+          rustup target add "${CROSS}"
+          cargo check -p pumice-cli --lib --bins --target "${CROSS}"
 
-      - name: Test pumice-cas and pumice-cli libs and build pumice binary on macOS arm64
+      - name: Test pumice-cas and pumice-cli libs and build pumice binary
         run: |
           cargo test -p pumice-cas --lib
           cargo test -p pumice-cli --lib
           cargo build -p pumice-cli --bin pumice
           ./build/cargo_target/debug/pumice --help >/dev/null
+
+  actions-run:
+    name: GitHub Action (pumice-run tests)
+    needs: changes
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changes.outputs.actions == 'true' }}
+    runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: runner.environment != 'self-hosted'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Run actions/pumice-run tests
+        run: node --test actions/pumice-run/test/*.test.mjs
 
   site:
     name: Site & Installer (shellcheck, node)
@@ -616,12 +657,12 @@ jobs:
 
   alls-green:
     name: CI Status
-    needs: [changes, rust, host-matrix, aarch64-cross, macos-cli, site, python, typescript]
+    needs: [changes, rust, host-matrix, aarch64-cross, macos-cli, site, python, typescript, actions-run]
     if: always()
     runs-on: ${{ (vars.USE_LOCAL_RUNNER == 'true' && github.actor == 'dyxushuai' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) && fromJSON('["self-hosted","linux","x64","local"]') || 'ubuntu-latest' }}
     steps:
       - name: Check all required jobs succeeded
         uses: re-actors/alls-green@release/v1
         with:
-          allowed-skips: rust,host-matrix,aarch64-cross,macos-cli,site,python,typescript
+          allowed-skips: rust,host-matrix,aarch64-cross,macos-cli,site,python,typescript,actions-run
           jobs: ${{ toJSON(needs) }}

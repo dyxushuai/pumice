@@ -11,7 +11,7 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::auth::HubPrincipal;
-use crate::host_client::{CreateHostSandboxReq, MintHostLeaseTokenReq};
+use crate::host_client::{CreateHostSandboxReq, HostSandboxDiskReq, MintHostLeaseTokenReq};
 use crate::scheduler::{HostCandidate, PlacementRequest, select_host};
 use crate::state::{AccessMode, CacheMode, LeaseState};
 use crate::store::{LeaseRecord, NewLeaseRecord, now_unix_ms};
@@ -34,6 +34,8 @@ pub(super) struct CreateLeaseReq {
     pub warm_spec: Option<WarmSpec>,
     #[serde(default)]
     pub cache_key: Option<String>,
+    #[serde(default)]
+    pub cache_mount_path: Option<String>,
     #[serde(default)]
     pub repo: Option<String>,
     #[serde(default)]
@@ -160,6 +162,17 @@ fn resolve_policy(
     }
     if req.ttl_secs == 0 {
         return Err(ApiError::bad_request("`ttl_secs` must be >= 1"));
+    }
+    if let Some(ref mount) = req.cache_mount_path {
+        let trimmed = mount.trim();
+        if !trimmed.starts_with('/')
+            || trimmed.contains("..")
+            || trimmed.chars().any(char::is_control)
+        {
+            return Err(ApiError::bad_request(
+                "invalid `cache_mount_path` (must start with '/' without '..')",
+            ));
+        }
     }
     if req.allow_cas_sync
         && req
@@ -378,12 +391,28 @@ pub(super) async fn handle_create_lease(
         .await
         .map_err(ApiError::from_store)?;
 
+    let disk = match (&body.cache_key, decision.matched_cache_key) {
+        (Some(ck), true) => Some(HostSandboxDiskReq {
+            disk_id: String::new(),
+            mount_path: body
+                .cache_mount_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("/cache")
+                .to_owned(),
+            read_only: policy.cache_mode == CacheMode::Ro,
+            cache_key: Some(ck.clone()),
+        }),
+        _ => None,
+    };
+
     let sb_req = CreateHostSandboxReq {
         name: Some(placed.lease_id.clone()),
         vcpu_count: Some(policy.vcpu),
         mem_size_mib: Some(policy.mem_mib),
         labels: BTreeMap::from([("pumice.lease_id".to_owned(), placed.lease_id.clone())]),
-        disk: None,
+        disk,
     };
     let sandbox_res = match decision.matched_checkpoint_id {
         Some(ref cp_id) => state.http.fork_sandbox(&host, cp_id, &sb_req).await,
