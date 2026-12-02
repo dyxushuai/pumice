@@ -256,11 +256,13 @@ fi
 # Validate required repository templates/files up front.
 INSTALLER_SRC="${SCRIPT_DIR}/install.sh"
 SYSTEMD_TEMPLATE_SRC="${SCRIPT_DIR}/systemd/pumiced.service.template"
+HUB_SYSTEMD_TEMPLATE_SRC="${SCRIPT_DIR}/systemd/pumice-hub.service.template"
 LICENSE_SRC="${REPO_ROOT}/LICENSE"
 PUMICE_DOC_SRC="${REPO_ROOT}/README.md"
 
 [[ -f "${INSTALLER_SRC}" ]] || die "Missing installer script: ${INSTALLER_SRC}"
 [[ -f "${SYSTEMD_TEMPLATE_SRC}" ]] || die "Missing systemd template: ${SYSTEMD_TEMPLATE_SRC}"
+[[ -f "${HUB_SYSTEMD_TEMPLATE_SRC}" ]] || die "Missing hub systemd template: ${HUB_SYSTEMD_TEMPLATE_SRC}"
 [[ -f "${LICENSE_SRC}" ]] || die "Missing LICENSE: ${LICENSE_SRC}"
 [[ -f "${PUMICE_DOC_SRC}" ]] || die "Missing README.md: ${PUMICE_DOC_SRC}"
 
@@ -283,16 +285,16 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
         cargo build --release --target "${MUSL_TARGET}" -p pumice-vmm -p pumice-agent
     )
 
-    log "Building release pumiced, pumice, and pumice-bench (${TARGET_ARCH})..."
+    log "Building release pumiced, pumice, pumice-hub, and pumice-bench (${TARGET_ARCH})..."
     if [[ "${TARGET_ARCH}" == "${HOST_ARCH}" ]]; then
         (
             cd "${REPO_ROOT}"
-            cargo build --release -p pumice-daemon -p pumice-cli -p pumice-bench
+            cargo build --release -p pumice-daemon -p pumice-cli -p pumice-hub -p pumice-bench
         )
     else
         (
             cd "${REPO_ROOT}"
-            cargo build --release --target "${TARGET_ARCH}-unknown-linux-gnu" -p pumice-daemon -p pumice-cli -p pumice-bench
+            cargo build --release --target "${TARGET_ARCH}-unknown-linux-gnu" -p pumice-daemon -p pumice-cli -p pumice-hub -p pumice-bench
         )
     fi
 else
@@ -304,11 +306,13 @@ VMM_BIN="$(find_musl_bin pumice-vmm 1)" || die "Could not locate static musl rel
 AGENT_BIN="$(find_musl_bin pumice-agent 1)" || die "Could not locate static musl release pumice-agent binary for ${TARGET_ARCH} (run without --skip-build)"
 PUMICED_BIN="$(find_release_bin pumiced)" || die "Could not locate release pumiced binary for ${TARGET_ARCH}"
 PUMICE_BIN="$(find_release_bin pumice)" || die "Could not locate release pumice binary for ${TARGET_ARCH}"
+HUB_BIN="$(find_release_bin pumice-hub)" || die "Could not locate release pumice-hub binary for ${TARGET_ARCH}"
 BENCH_BIN="$(find_release_bin pumice-bench)" || die "Could not locate release pumice-bench binary for ${TARGET_ARCH}"
 
 log "Using pumice-vmm  : ${VMM_BIN}"
 log "Using pumiced     : ${PUMICED_BIN}"
 log "Using pumice      : ${PUMICE_BIN}"
+log "Using pumice-hub  : ${HUB_BIN}"
 log "Using pumice-bench: ${BENCH_BIN}"
 log "Using pumice-agent: ${AGENT_BIN} (static ELF verified)"
 
@@ -321,10 +325,12 @@ install -d -m 0755 "${BUNDLE_DIR}/bin" "${BUNDLE_DIR}/systemd"
 install -m 0755 "${VMM_BIN}" "${BUNDLE_DIR}/bin/pumice-vmm"
 install -m 0755 "${PUMICED_BIN}" "${BUNDLE_DIR}/bin/pumiced"
 install -m 0755 "${PUMICE_BIN}" "${BUNDLE_DIR}/bin/pumice"
+install -m 0755 "${HUB_BIN}" "${BUNDLE_DIR}/bin/pumice-hub"
 install -m 0755 "${BENCH_BIN}" "${BUNDLE_DIR}/bin/pumice-bench"
 install -m 0755 "${AGENT_BIN}" "${BUNDLE_DIR}/bin/pumice-agent"
 
 install -m 0644 "${SYSTEMD_TEMPLATE_SRC}" "${BUNDLE_DIR}/systemd/pumiced.service.template"
+install -m 0644 "${HUB_SYSTEMD_TEMPLATE_SRC}" "${BUNDLE_DIR}/systemd/pumice-hub.service.template"
 install -m 0755 "${INSTALLER_SRC}" "${BUNDLE_DIR}/install.sh"
 install -m 0644 "${LICENSE_SRC}" "${BUNDLE_DIR}/LICENSE"
 install -m 0644 "${PUMICE_DOC_SRC}" "${BUNDLE_DIR}/README.md"
@@ -423,6 +429,8 @@ if [[ "${VERIFY}" -eq 1 ]]; then
         || die "systemd template missing Delegate=yes"
     grep -q 'PUMICE_STRICT_DISK_CHECKPOINT' "${EXTRACTED_BUNDLE}/systemd/pumiced.service.template" \
         || die "systemd template missing PUMICE_STRICT_DISK_CHECKPOINT"
+    grep -q 'ExecStart="__BIN_DIR__/pumice-hub"' "${EXTRACTED_BUNDLE}/systemd/pumice-hub.service.template" \
+        || die "hub systemd template missing ExecStart=__BIN_DIR__/pumice-hub"
 
     if [[ "${SKIP_PYTHON}" -eq 0 ]]; then
         compgen -G "${EXTRACTED_BUNDLE}/python/*.whl" >/dev/null || die "Missing Python wheel in extracted bundle"
@@ -447,6 +455,8 @@ if [[ "${VERIFY}" -eq 1 ]]; then
         "${EXTRACTED_BUNDLE}/bin/pumiced" --help >/dev/null
         "${EXTRACTED_BUNDLE}/bin/pumice" --version >/dev/null
         "${EXTRACTED_BUNDLE}/bin/pumice" --help >/dev/null
+        "${EXTRACTED_BUNDLE}/bin/pumice-hub" --version >/dev/null
+        "${EXTRACTED_BUNDLE}/bin/pumice-hub" --help >/dev/null
         "${EXTRACTED_BUNDLE}/bin/pumice-bench" --help >/dev/null
 
         set +e
@@ -457,7 +467,7 @@ if [[ "${VERIFY}" -eq 1 ]]; then
             die "Unexpected pumice-agent --help check result (rc=${agent_rc}, out=${agent_out})"
         fi
     else
-        for b in pumice-vmm pumiced pumice pumice-bench; do
+        for b in pumice-vmm pumiced pumice pumice-hub pumice-bench; do
             verify_elf_arch "${EXTRACTED_BUNDLE}/bin/${b}" "${TARGET_ARCH}" \
                 || die "ELF arch check failed for ${b}"
         done
@@ -470,12 +480,13 @@ if [[ "${VERIFY}" -eq 1 ]]; then
 
     "${EXTRACTED_BUNDLE}/install.sh" --prefix "${INSTALL_PREFIX}" --no-systemd
 
-    for b in pumice-vmm pumiced pumice pumice-bench pumice-agent; do
+    for b in pumice-vmm pumiced pumice pumice-hub pumice-bench pumice-agent; do
         [[ -x "${INSTALL_PREFIX}/bin/${b}" ]] || die "Installed binary missing or not executable: ${INSTALL_PREFIX}/bin/${b}"
     done
     if [[ "${TARGET_ARCH}" == "${HOST_ARCH}" ]]; then
         "${INSTALL_PREFIX}/bin/pumice" --version >/dev/null
         "${INSTALL_PREFIX}/bin/pumiced" --version >/dev/null
+        "${INSTALL_PREFIX}/bin/pumice-hub" --version >/dev/null
     fi
     if [[ -n "${ASSETS_DIR}" ]]; then
         [[ -f "${INSTALL_PREFIX}/share/pumice/assets/default/manifest.json" ]] \
