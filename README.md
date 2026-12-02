@@ -68,6 +68,17 @@ pumice sandbox run <sandbox-id> -- /bin/sh -c "touch /tmp/dirty" && pumice sandb
 
 See the [local Linux quickstart](docs/quickstart-linux.md) for `erofs`, `--allow-host` egress rules, `--secret` placeholders, named PTY sessions, and `systemd --user` setup.
 
+## Multi-host fleet & keyless CI (`pumice-hub`)
+
+Scale beyond a single box with `pumice-hub`, an embedded SQLite control plane that federates autonomous `pumiced` `/dev/kvm` nodes over Tailscale, WireGuard, or LAN HTTPS:
+
+- **Control plane & CLI (`pumice fleet`)**: Enroll/drain hosts, prewarm deterministic `WarmSpec` `C0` snapshots and `0o444` `FICLONE` `CacheKey` volumes (`pumice fleet warm`), and lease sandboxes across the fleet.
+- **Zero-secret GitHub Actions CI (`actions/pumice-run`)**: Exchange a GitHub OIDC JWT directly with `pumice-hub` (`oidc-policies`), routing untrusted fork PRs onto `tier=untrusted-pr` hosts with read-only `CacheKey` mounts and reverse-proxied access.
+- **Execution-verified AI PR review (`examples/verified_pr_reviewer`)**: Propose structured hypotheses and run commands/tests inside an ephemeral `pumice-hub` microVM lease before reporting results.
+- **Fleet SDKs (`FleetClient`)**: Control hosts, `WarmSpec` baselines, OIDC policies, and hybrid direct/proxied leases from [Python](sdk/python/README.md) (`FleetClient` / `AsyncFleetClient`) and [TypeScript](sdk/typescript/README.md) (`FleetClient` / `LeaseHandle`).
+
+See [self-hosted multi-host fleet](docs/fleet-self-hosted.md) and [ADR 0005](docs/adr/0005-multi-host-microvm-fleet-and-ci-compute.md) for topology, OIDC claims mapping, and production hardening.
+
 ## Measured numbers
 
 | Metric | Measured value | Notes |

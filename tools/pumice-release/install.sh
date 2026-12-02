@@ -13,12 +13,14 @@ PREFIX="${DEFAULT_PREFIX}"
 ASSETS_DIR_ARG=""
 ASSETS_SRC_ARG=""
 INSTALL_SYSTEMD=0
+INSTALL_HUB_SYSTEMD=0
 DRY_RUN=0
 
 BINARIES=(
     "pumice-vmm"
     "pumiced"
     "pumice"
+    "pumice-hub"
     "pumice-bench"
     "pumice-agent"
 )
@@ -31,16 +33,17 @@ Install Pumice binaries, optional guest assets, and optional systemd user servic
 without root privileges.
 
 Options:
-  --prefix <dir>       Install prefix (default: ${DEFAULT_PREFIX})
-                       Binaries install to <prefix>/bin
-  --assets-dir <dir>   Assets install directory (default: <prefix>/share/pumice/assets/default),
-                       or source directory of prebuilt assets when the bundle omits assets/
-  --assets-src <dir>   Explicit source directory containing prebuilt offline assets
-                       (vmlinux, manifest.json, rootfs.ext4 / rootfs.erofs)
-  --install-systemd    Install and enable systemd --user unit (pumiced.service)
-  --no-systemd         Do not install or touch systemd user units (default)
-  --dry-run            Verify SHA256SUMS and print planned actions without making changes
-  -h, --help           Show this help and exit
+  --prefix <dir>        Install prefix (default: ${DEFAULT_PREFIX})
+                        Binaries install to <prefix>/bin
+  --assets-dir <dir>    Assets install directory (default: <prefix>/share/pumice/assets/default),
+                        or source directory of prebuilt assets when the bundle omits assets/
+  --assets-src <dir>    Explicit source directory containing prebuilt offline assets
+                        (vmlinux, manifest.json, rootfs.ext4 / rootfs.erofs)
+  --install-systemd     Install and enable systemd --user unit (pumiced.service)
+  --install-hub-systemd Install and enable systemd --user unit (pumice-hub.service)
+  --no-systemd          Do not install or touch systemd user units (default)
+  --dry-run             Verify SHA256SUMS and print planned actions without making changes
+  -h, --help            Show this help and exit
 EOF
 }
 
@@ -168,8 +171,13 @@ while [[ $# -gt 0 ]]; do
             INSTALL_SYSTEMD=1
             shift
             ;;
+        --install-hub-systemd)
+            INSTALL_HUB_SYSTEMD=1
+            shift
+            ;;
         --no-systemd)
             INSTALL_SYSTEMD=0
+            INSTALL_HUB_SYSTEMD=0
             shift
             ;;
         --dry-run)
@@ -296,45 +304,62 @@ if [[ -f "${BUNDLE_DIR}/LICENSE" || -f "${BUNDLE_DIR}/README.md" ]]; then
     done
 fi
 
-# 8. Optional systemd --user unit installation.
-SYSTEMD_INSTALLED=0
-SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
-SYSTEMD_UNIT_PATH="${SYSTEMD_USER_DIR}/pumiced.service"
-if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
-    TEMPLATE_PATH="${BUNDLE_DIR}/systemd/pumiced.service.template"
-    [[ -f "${TEMPLATE_PATH}" ]] || die "Missing systemd template: ${TEMPLATE_PATH}"
+# 8. Install systemd template copies and optional systemd --user units.
+if [[ -f "${BUNDLE_DIR}/systemd/pumice-hub.service.template" ]]; then
+    run_or_dry install -d -m 0755 "${PREFIX}/share/pumice/systemd"
+    run_or_dry install -m 0644 "${BUNDLE_DIR}/systemd/pumice-hub.service.template" \
+        "${PREFIX}/share/pumice/systemd/pumice-hub.service.template"
+fi
 
-    log "Installing systemd user service to ${SYSTEMD_UNIT_PATH}..."
+install_systemd_user_unit() {
+    local unit_name="$1"
+    local template_rel="$2"
+    local template_path="${BUNDLE_DIR}/${template_rel}"
+    local unit_path="${SYSTEMD_USER_DIR}/${unit_name}"
+    [[ -f "${template_path}" ]] || die "Missing systemd template: ${template_path}"
+
+    log "Installing systemd user service to ${unit_path}..."
     if [[ "${DRY_RUN}" -eq 1 ]]; then
         printf '[dry-run] install -d -m 0755 %q\n' "${SYSTEMD_USER_DIR}"
-        printf '[dry-run] write rendered unit %q (ExecStart=%q/pumiced, PUMICE_ASSETS_DIR=%q)\n' \
-            "${SYSTEMD_UNIT_PATH}" "${BIN_DIR}" "${ASSETS_DEST}"
+        printf '[dry-run] write rendered unit %q (ExecStart=%q/%s)\n' \
+            "${unit_path}" "${BIN_DIR}" "${unit_name%.service}"
         printf '[dry-run] systemctl --user daemon-reload\n'
-        printf '[dry-run] systemctl --user enable --now pumiced.service\n'
-    else
-        install -d -m 0755 "${SYSTEMD_USER_DIR}"
-        TMP_UNIT="$(mktemp "${SYSTEMD_USER_DIR}/.pumiced.service.XXXXXX")"
-        render_systemd_unit "${TEMPLATE_PATH}" "${BIN_DIR}" "${ASSETS_DEST}" > "${TMP_UNIT}"
-        chmod 0644 "${TMP_UNIT}"
-        mv "${TMP_UNIT}" "${SYSTEMD_UNIT_PATH}"
+        printf '[dry-run] systemctl --user enable --now %s\n' "${unit_name}"
+        return 0
+    fi
 
-        if command -v systemctl >/dev/null 2>&1; then
-            if systemctl --user daemon-reload >/dev/null 2>&1; then
-                if enable_out="$(systemctl --user enable --now pumiced.service 2>&1)"; then
-                    log "Enabled and started systemd --user unit: pumiced.service"
-                else
-                    warn "systemctl --user enable --now pumiced.service failed: ${enable_out}"
-                    warn "Run manually once user session is active: systemctl --user enable --now pumiced.service"
-                fi
+    install -d -m 0755 "${SYSTEMD_USER_DIR}"
+    local tmp_unit enable_out
+    tmp_unit="$(mktemp "${SYSTEMD_USER_DIR}/.${unit_name}.XXXXXX")"
+    render_systemd_unit "${template_path}" "${BIN_DIR}" "${ASSETS_DEST}" > "${tmp_unit}"
+    chmod 0644 "${tmp_unit}"
+    mv "${tmp_unit}" "${unit_path}"
+
+    if command -v systemctl >/dev/null 2>&1; then
+        if systemctl --user daemon-reload >/dev/null 2>&1; then
+            if enable_out="$(systemctl --user enable --now "${unit_name}" 2>&1)"; then
+                log "Enabled and started systemd --user unit: ${unit_name}"
             else
-                warn "systemd --user bus unavailable; unit written to ${SYSTEMD_UNIT_PATH}. Run:"
-                warn "  systemctl --user daemon-reload && systemctl --user enable --now pumiced.service"
+                warn "systemctl --user enable --now ${unit_name} failed: ${enable_out}"
+                warn "Run manually once user session is active: systemctl --user enable --now ${unit_name}"
             fi
         else
-            warn "systemctl not found; unit written to ${SYSTEMD_UNIT_PATH}"
+            warn "systemd --user bus unavailable; unit written to ${unit_path}. Run:"
+            warn "  systemctl --user daemon-reload && systemctl --user enable --now ${unit_name}"
         fi
+    else
+        warn "systemctl not found; unit written to ${unit_path}"
     fi
+}
+
+SYSTEMD_INSTALLED=0
+SYSTEMD_USER_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
+if [[ "${INSTALL_SYSTEMD}" -eq 1 ]]; then
+    install_systemd_user_unit "pumiced.service" "systemd/pumiced.service.template"
     SYSTEMD_INSTALLED=1
+fi
+if [[ "${INSTALL_HUB_SYSTEMD}" -eq 1 ]]; then
+    install_systemd_user_unit "pumice-hub.service" "systemd/pumice-hub.service.template"
 fi
 
 log "Installation $( [[ "${DRY_RUN}" -eq 1 ]] && printf 'dry-run ' )complete."

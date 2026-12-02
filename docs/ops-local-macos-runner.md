@@ -4,16 +4,12 @@ Pumice CI's `macos-cli` job checks `pumice-cli` and `pumice-cas` across both `x8
 
 If you want PRs to use a fast self-hosted runner without waiting in GitHub's hosted macOS queue, you can set repository variable `USE_LOCAL_MACOS_RUNNER=true`.
 
-## Host constraint on `dev-gtr7`
+## Host requirements (`dockur/macos`)
 
-`dev-gtr7` is currently an unprivileged Proxmox LXC container (`CT 104`) running rootless Docker with **no `/dev/kvm`** exposed. Neither `dockur/macos` (needs `x86_64` `/dev/kvm`) nor `kido.sh` (needs `arm64` Linux `/dev/kvm` or Apple Silicon) can run inside `CT 104` directly.
+`dockur/macos` requires `x86_64` `/dev/kvm` and `/dev/net/tun` inside Docker.
 
-To host `dockur/macos`, provision a **Proxmox KVM VM** (not an LXC container) on the PVE host with:
-
-- **CPU type**: `host` (with nested KVM enabled on PVE if needed)
-- **RAM**: `8 GiB+` (`RAM_SIZE: "6G"`)
-- **Disk**: `80 GiB+` free (`DISK_SIZE: "64G"`)
-- `/dev/kvm` and `/dev/net/tun` passed into Docker
+- On **Proxmox LXC**, you can pass KVM through from the PVE host without rebuilding as a full VM (`pct set <ctid> -dev0 /dev/kvm,mode=0666` plus `mknod -m 666 /dev/kvm c 10 232` inside the running CT if not rebooting) and use rootful Docker (`dockerd`).
+- On a **Proxmox KVM VM**, configure CPU type `host` (with nested KVM enabled if needed), `8 GiB+` RAM (`RAM_SIZE: "8G"`), and `80 GiB+` disk (`DISK_SIZE: "80G"`).
 
 > Note: Apple's macOS EULA restricts running macOS to Apple-branded hardware. Use `dockur/macos` only for personal/homelab PR testing, and keep official release builds (`.github/workflows/release.yml`) on GitHub-hosted `macos-latest`.
 
@@ -44,31 +40,43 @@ services:
 
 Start with `docker compose up -d` and complete initial macOS setup via `http://127.0.0.1:8006` (via SSH port-forward).
 
-## 2. Install Rust, `protoc`, and GitHub Actions runner (`osx-x64`)
+## 2. Install Xcode CLT, `protoc`, Rust, and GitHub Actions runner (`osx-x64`)
 
-Inside the macOS guest terminal:
+Inside the macOS guest (via Terminal or SSH once Remote Login is enabled). Because Homebrew dropped Intel (`x86_64`) macOS support, install official prebuilt `protoc` directly into `/usr/local/bin`:
 
 ```bash
 xcode-select --install
-brew install protobuf
-curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-source "$HOME/.cargo/env"
-rustup target add aarch64-apple-darwin
+# Or headlessly via SSH:
+# touch /tmp/.com.apple.dt.CommandLineTools.installondemand.in-progress
+# sudo softwareupdate -i "Command Line Tools for Xcode-16.4" --verbose
 
-# Download official GitHub Actions macOS x64 runner from Repo -> Settings -> Actions -> Runners
+mkdir -p /tmp/protoc && cd /tmp/protoc
+curl -fsSL -o protoc.zip https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-osx-x86_64.zip
+unzip -qo protoc.zip
+sudo cp bin/protoc /usr/local/bin/protoc
+sudo cp -R include/* /usr/local/include/
+cd ~ && rm -rf /tmp/protoc
+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+source "$HOME/.cargo/env"
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+# Download official GitHub Actions macOS x64 runner into ~/actions-runner
 mkdir -p ~/actions-runner && cd ~/actions-runner
 ./config.sh \
   --url https://github.com/pumice-sh/pumice \
   --token "<REGISTRATION_TOKEN>" \
-  --name "proxmox-macos-x64-1" \
-  --labels "self-hosted,macOS,local"
+  --name "dev-gtr7-macos-1" \
+  --labels "macOS,X64,local" \
+  --unattended
+printf '%s\n' "$HOME/.cargo/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" > .path
 ./svc.sh install
 ./svc.sh start
 ```
 
 ## 3. Enable the opt-in repository variable
 
-Once `proxmox-macos-x64-1` shows `Online` under GitHub Runners with labels `self-hosted`, `macOS`, `local`:
+Once `dev-gtr7-macos-1` shows `Online` under GitHub Runners with labels `self-hosted`, `macOS`, `X64`, `local`:
 
 ```bash
 gh variable set USE_LOCAL_MACOS_RUNNER --repo pumice-sh/pumice --body "true"

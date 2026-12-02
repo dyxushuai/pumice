@@ -40,6 +40,10 @@ class PumiceTimeoutError(PumiceError):
     """Raised when an RPC or boot/exec operation exceeds its deadline (`DEADLINE_EXCEEDED`)."""
 
 
+class UnauthorizedError(PumiceError):
+    """Raised when hub or gateway bearer authentication fails (`401`/`403`)."""
+
+
 class UnavailableError(PumiceError):
     """Raised when `pumiced` cannot be reached over its Unix domain socket (`UNAVAILABLE`)."""
 

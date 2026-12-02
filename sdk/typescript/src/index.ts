@@ -18,9 +18,46 @@ export {
   defaultCodeForHttpStatus,
   parseHttpError,
 } from "./errors.js";
+export {
+  DEFAULT_HUB_BASE_URL,
+  FleetClient,
+  type FleetClientOptions,
+  type LeaseConnectOptions,
+  LeaseHandle,
+} from "./fleet.js";
 export type { FetchLike, RequestOptions } from "./http.js";
 export { RolloutPool } from "./pool.js";
 export { SandboxHandle } from "./sandbox.js";
+export type {
+  AccessMode,
+  CacheMode,
+  CreateLeaseRequest,
+  CreateOidcPolicyRequest,
+  DeleteHostResult,
+  DeleteOidcPolicyResult,
+  DirectLeaseAccess,
+  EnrollHostRequest,
+  FleetStatus,
+  HostState,
+  HostStateChangeResult,
+  HostSummary,
+  HubApiRole,
+  HubApiTokenSummary,
+  HubHealthzResponse,
+  LeaseRecord,
+  LeaseResponse,
+  LeaseState,
+  MintedHubApiToken,
+  MintHubApiTokenRequest,
+  OidcPolicy,
+  ReleaseLeaseResult,
+  RevokeHubApiTokenResult,
+  WarmCacheSpec,
+  WarmFleetRequest,
+  WarmFleetResponse,
+  WarmHostResult,
+  WarmSpec,
+} from "./types_fleet.js";
 export {
   buildCheckpointTree,
   type CacheBaseInfo,

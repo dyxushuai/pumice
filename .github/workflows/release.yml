@@ -9,7 +9,7 @@ on:
       version:
         description: "Release version label without leading v (dry-run builds without creating a GitHub Release)"
         required: false
-        default: "0.5.0-dryrun"
+        default: "0.6.0-dryrun"
 
 permissions:
   contents: read

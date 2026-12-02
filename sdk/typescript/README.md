@@ -83,6 +83,28 @@ await sb.updateNetwork({
 await sb.reloadSecrets();
 ```
 
+## Multi-Host Fleet (`FleetClient`)
+
+Connect to a [`pumice-hub`](../../docs/fleet-self-hosted.md) control plane (defaults to `PUMICE_HUB_URL` or `http://127.0.0.1:8444` and `PUMICE_HUB_TOKEN`) to schedule leases across hosts and operate them via direct or reverse-proxied data paths:
+
+```ts
+import { FleetClient } from "@pumice-sh/sdk";
+
+await using fleet = new FleetClient();
+const status = await fleet.status();
+console.log(`${status.ready_hosts}/${status.total_hosts} hosts ready`);
+
+await using lease = await fleet.createLease({
+  arch: "x86_64",
+  repo: "org/repo",
+  access_mode: "HYBRID",
+});
+
+// Uses direct lease token when reachable, or hub reverse proxy automatically
+const res = await lease.run({ argv: ["/bin/sh", "-c", "cargo test --locked"] });
+await lease.rollback();
+```
+
 ## Development & Tests
 
 ```bash

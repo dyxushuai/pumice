@@ -10,9 +10,11 @@ Reproducible release packaging, checksum verification, and zero-root user-local 
   - `pumice-vmm` (static musl release VMM with default production seccomp)
   - `pumiced` (release control-plane daemon)
   - `pumice` (release CLI and `pumice mcp` stdio server)
-  - `pumice-bench` (release 6-gate KVM & `--soak` benchmark suite)
+  - `pumice-hub` (multi-host microVM fleet control plane & OIDC gateway)
+  - `pumice-bench` (release 6-gate KVM, `--soak`, and `--fleet-soak` benchmark suite)
   - `pumice-agent` (static musl PID 1 guest agent, verified free of `PT_INTERP`)
 - `systemd/pumiced.service.template`: hardened `systemd --user` service template with `Delegate=yes` (for per-sandbox cgroup v2 governance) and `PUMICE_STRICT_DISK_CHECKPOINT=1`.
+- `systemd/pumice-hub.service.template`: `systemd --user` control-plane service template (opt-in via `--install-hub-systemd`).
 - `python/`: `pumice` Python SDK wheel (`.whl`) and source distribution (`.tar.gz`) built via `uv build` (unless `--skip-python`).
 - `assets/` (optional, when `--assets-dir` is supplied): `vmlinux`, available `rootfs.ext4` / `rootfs.erofs`, `manifest.json`, and optional `vmlinux.config`.
 - `install.sh`, `LICENSE`, `README.md`, and deterministic `SHA256SUMS`.
@@ -60,6 +62,7 @@ Supported flags for `install.sh`:
 - `--assets-dir <dir>`: Target directory for bundled assets (default: `<prefix>/share/pumice/assets/default`), or source directory of prebuilt assets when installing from a binary-only bundle.
 - `--assets-src <dir>`: Explicit source directory of prebuilt offline assets to copy into `--assets-dir`.
 - `--install-systemd`: Render `systemd/pumiced.service.template` to `~/.config/systemd/user/pumiced.service` and run `systemctl --user daemon-reload` + `systemctl --user enable --now pumiced.service`.
+- `--install-hub-systemd`: Opt-in installation of `systemd/pumice-hub.service.template` to `~/.config/systemd/user/pumice-hub.service` for fleet control-plane nodes.
 - `--no-systemd`: Skip systemd user unit setup (default).
 - `--dry-run`: Verify `SHA256SUMS` and print planned commands without modifying the filesystem.
 

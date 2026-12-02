@@ -230,12 +230,34 @@
         </div>
       </div>
     </section>
+
+    <section class="section" id="fleet">
+      <div class="container">
+        <h2>Self-hosted Fleet &amp; Keyless CI</h2>
+        <p class="section-prose">Federate multiple Linux <code>/dev/kvm</code> hosts behind <code>pumice-hub</code> with locality-first scheduling, read-only CoW dependency caches, GitHub OIDC zero-secret trust policies, and Python / TypeScript <code>FleetClient</code> SDKs.</p>
+
+        <div class="stage" aria-label="Fleet and keyless CI example">
+          <div class="stage-bar">
+            <span class="tab-item">pumice-hub &amp; actions/pumice-run</span>
+          </div>
+          <div class="stage-body">
+            <pre class="terminal-pre"><span class="t-muted"># Prewarm WarmSpec C0 snapshots and 0o444 FICLONE CacheKey volumes across fleet hosts</span>
+<span class="t-cmd">$ pumice fleet warm --image ghcr.io/org/ci@sha256:... --cache-key rust-cargo --labels tier=trusted</span>
+
+<span class="t-muted"># Run untrusted fork PR steps via GitHub OIDC (no static CI secrets)</span>
+<span class="t-cmd">- uses: pumice-sh/pumice/actions/pumice-run@main</span>
+<span class="t-ok">  with: { hub-url: https://hub.example.internal, command: "cargo test --locked", cache-key: rust-cargo }</span></pre>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
       <p class="footer-note">Pumice microVM sandbox engine. Built on an embedded Firecracker VMM.</p>
       <div class="footer-links">
+        <a href="https://github.com/pumice-sh/pumice/blob/main/docs/fleet-self-hosted.md" target="_blank" rel="noopener noreferrer">Fleet Docs</a>
         <a href="https://github.com/pumice-sh/pumice/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0</a>
         <a href="https://github.com/pumice-sh/pumice" target="_blank" rel="noopener noreferrer">GitHub</a>
         <a href="https://crates.io/crates/pumice-cli" target="_blank" rel="noopener noreferrer">crates.io</a>

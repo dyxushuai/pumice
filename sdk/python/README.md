@@ -122,3 +122,18 @@ with PumiceClient() as client:
 ```bash
 sdk/python/scripts/gen_proto.sh
 ```
+
+## Multi-Host Fleet (`FleetClient` / `AsyncFleetClient`)
+
+Connect to a [`pumice-hub`](../../docs/fleet-self-hosted.md) control plane (`PUMICE_HUB_URL` / `PUMICE_HUB_TOKEN`) to lease sandboxes across multiple KVM hosts using direct lease tokens or hub reverse proxy fallback:
+
+```python
+from pumice import FleetClient
+
+with FleetClient() as fleet:
+    with fleet.create_lease(repo="org/repo", arch="x86_64") as lease:
+        lease.upload_file("/tmp/check.txt", "hello")
+        res = lease.run(["/bin/cat", "/tmp/check.txt"])
+        assert res.ok
+        lease.rollback()
+```
