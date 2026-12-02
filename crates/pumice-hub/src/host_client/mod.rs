@@ -1,5 +1,9 @@
 //! Outbound HTTP/1.1 + rustls client for `pumiced` host calls, proxy forwarding, and JWKS fetch.
 
+mod warm;
+
+pub use warm::{HostRunCommandReq, HostRunCommandResp};
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -30,7 +34,7 @@ use crate::store::HostRecord;
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
-const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_PROXY_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 
 trait AsyncStream: AsyncRead + AsyncWrite + Send + Unpin {}
@@ -72,6 +76,16 @@ pub struct DaemonWarmCheckpoint {
     pub warm_spec_hash: String,
 }
 
+/// Persistent or cache disk attachment included in [`CreateHostSandboxReq`].
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct HostSandboxDiskReq {
+    pub disk_id: String,
+    pub mount_path: String,
+    pub read_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_key: Option<String>,
+}
+
 /// Request sent to `pumiced` `POST /v1/sandboxes` or `POST /v1/checkpoints/{id}/fork`.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct CreateHostSandboxReq {
@@ -83,6 +97,8 @@ pub struct CreateHostSandboxReq {
     pub mem_size_mib: Option<u64>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disk: Option<HostSandboxDiskReq>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -322,7 +338,7 @@ impl HostHttpClient {
         Ok(())
     }
 
-    /// Mint a sandbox-confined lease token on `host` (`POST /v1/lease-tokens`).
+    /// Mint a lease-scoped bearer token (`POST /v1/lease-tokens`) on `host`.
     ///
     /// # Errors
     /// Returns an error on HTTP or decoding failure.
@@ -415,7 +431,7 @@ impl HostHttpClient {
     }
 }
 
-fn join_endpoint(base: &str, suffix: &str) -> Result<String> {
+pub(super) fn join_endpoint(base: &str, suffix: &str) -> Result<String> {
     let trimmed = base.trim_end_matches('/');
     let path = if suffix.starts_with('/') {
         suffix.to_owned()
@@ -432,7 +448,7 @@ fn join_endpoint(base: &str, suffix: &str) -> Result<String> {
     clippy::too_many_arguments,
     reason = "internal single-hop transport helper shared across control and proxy paths"
 )]
-async fn send_http_request(
+pub(super) async fn send_http_request(
     url: &str,
     method: Method,
     bearer_token: Option<&str>,

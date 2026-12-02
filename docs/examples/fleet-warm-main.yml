@@ -1,0 +1,41 @@
+# Reference workflow: refresh fleet WarmSpec C0 checkpoints and immutable 0o444 CacheKey
+# bases on pushes to `main` using keyless GitHub Actions OIDC.
+name: Refresh Pumice Warm Baselines
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  warm-fleet:
+    runs-on: ubuntu-latest
+    env:
+      PUMICE_HUB_URL: https://hub.example.internal
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pumice CLI
+        run: curl -fsSL https://pumice.sh/install.sh | sh
+
+      - name: Fetch GitHub OIDC token
+        id: oidc
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const tok = await core.getIDToken('pumice-hub');
+            core.setSecret(tok);
+            core.setOutput('token', tok);
+
+      - name: Prewarm C0 checkpoints and refresh read-only main cache
+        env:
+          PUMICE_HUB_TOKEN: ${{ steps.oidc.outputs.token }}
+        run: |
+          pumice fleet warm \
+            --from-config pumice.toml \
+            --force-refresh-cache

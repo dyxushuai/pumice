@@ -9,6 +9,7 @@ pub mod proxy;
 pub mod scheduler;
 pub mod state;
 pub mod store;
+pub mod warm;
 
 use std::future::Future;
 use std::net::SocketAddr;

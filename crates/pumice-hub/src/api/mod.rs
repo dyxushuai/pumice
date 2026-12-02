@@ -3,6 +3,7 @@
 mod hosts;
 mod leases;
 mod policies;
+mod warm;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -237,6 +238,7 @@ pub fn build_router(state: HubState) -> Router {
     Router::new()
         .route("/v1/healthz", get(handle_healthz))
         .route("/v1/fleet/status", get(handle_fleet_status))
+        .route("/v1/fleet/warm", post(warm::handle_warm_fleet))
         .route(
             "/v1/fleet/hosts",
             get(hosts::handle_list_hosts).post(hosts::handle_enroll_host),
