@@ -1,0 +1,60 @@
+[package]
+name = "pumice-hub"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Multi-host microVM fleet control plane (`pumice-hub`) for Pumice."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["kvm", "microvm", "fleet", "sandbox", "pumice"]
+categories = ["virtualization", "network-programming"]
+
+[lib]
+name = "pumice_hub"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pumice-hub"
+path = "src/main.rs"
+bench = false
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+base64.workspace = true
+bytes.workspace = true
+clap.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+jsonwebtoken.workspace = true
+rusqlite.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tokio-rustls.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true
