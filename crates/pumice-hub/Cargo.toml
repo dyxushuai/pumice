@@ -54,6 +54,7 @@ uuid.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+pumice-cas.workspace = true
 tempfile.workspace = true
 
 [lints]

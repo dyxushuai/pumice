@@ -22,12 +22,12 @@ use pumice_proto::v1::{
 };
 use tokio::task::JoinSet;
 
-pub(crate) use proc_stats::find_zombie_descendants;
+pub(crate) use proc_stats::{find_zombie_descendants, signed_delta_usize, snapshot_fd_targets};
 pub(crate) use report::{SoakLatencies, SoakReport, print_soak_report};
 
 use proc_stats::{
     FD_SETTLE_TIMEOUT, diff_fd_targets, sample_proc_resources, signed_delta_u64,
-    signed_delta_usize, snapshot_fd_targets, wait_for_proc_settle,
+    wait_for_proc_settle,
 };
 use worker::run_single_soak_iteration;
 

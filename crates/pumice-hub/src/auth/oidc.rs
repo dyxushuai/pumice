@@ -229,9 +229,9 @@ impl OidcVerifier {
 
         let _refresh_guard = self.refresh_lock.lock().await;
         {
-            let guard = self
+            let mut guard = self
                 .state
-                .read()
+                .write()
                 .map_err(|_| anyhow!("jwks lock poisoned"))?;
             if let Some(key) = guard.keys.get(kid) {
                 return Ok(key.clone());
@@ -241,6 +241,9 @@ impl OidcVerifier {
             {
                 bail!("unknown OIDC `kid` `{kid}` and JWKS refresh cooldown active");
             }
+            // Stamp attempt timestamp before fetching so upstream outages/errors still honor
+            // cooldown instead of amplifying unknown-kid floods into outbound JWKS requests.
+            guard.last_refresh = Some(Instant::now());
         }
 
         let resp = self
