@@ -15,6 +15,7 @@ use crate::host_client::{CreateHostSandboxReq, MintHostLeaseTokenReq};
 use crate::scheduler::{HostCandidate, PlacementRequest, select_host};
 use crate::state::{AccessMode, CacheMode, LeaseState};
 use crate::store::{LeaseRecord, NewLeaseRecord, now_unix_ms};
+use crate::warm::WarmSpec;
 
 use super::{ApiError, HubState, JsonBody, JsonResp};
 
@@ -29,6 +30,8 @@ pub(super) struct CreateLeaseReq {
     pub labels: BTreeMap<String, String>,
     #[serde(default)]
     pub warm_spec_hash: Option<String>,
+    #[serde(default)]
+    pub warm_spec: Option<WarmSpec>,
     #[serde(default)]
     pub cache_key: Option<String>,
     #[serde(default)]
@@ -324,13 +327,22 @@ pub(super) async fn handle_create_lease(
         })
         .collect();
 
+    let computed_warm_hash = match (&body.warm_spec_hash, &body.warm_spec) {
+        (Some(explicit), _) => Some(explicit.clone()),
+        (None, Some(spec)) => Some(
+            spec.compute_hash()
+                .map_err(|e| ApiError::bad_request(format!("invalid `warm_spec`: {e}")))?,
+        ),
+        (None, None) => None,
+    };
+
     let decision = match select_host(
         &PlacementRequest {
             org_id: policy.org_id.clone(),
             arch: body.arch.clone(),
             required_labels: policy.labels.clone(),
             mem_mib: policy.mem_mib,
-            warm_spec_hash: body.warm_spec_hash.clone(),
+            warm_spec_hash: computed_warm_hash,
             cache_key: body.cache_key.clone(),
         },
         &candidates,
@@ -371,6 +383,7 @@ pub(super) async fn handle_create_lease(
         vcpu_count: Some(policy.vcpu),
         mem_size_mib: Some(policy.mem_mib),
         labels: BTreeMap::from([("pumice.lease_id".to_owned(), placed.lease_id.clone())]),
+        disk: None,
     };
     let sandbox_res = match decision.matched_checkpoint_id {
         Some(ref cp_id) => state.http.fork_sandbox(&host, cp_id, &sb_req).await,

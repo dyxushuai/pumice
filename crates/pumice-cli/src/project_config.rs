@@ -43,9 +43,31 @@ pub struct ProjectConfig {
     /// Default-deny outbound egress proxy policy.
     #[serde(default)]
     pub network: NetworkProjectConfig,
+    /// Optional fleet warmup baseline specification inside `[warm]`.
+    #[serde(default)]
+    pub warm: Option<WarmProjectConfig>,
     /// Zero-trust host-side secret placeholder bindings (never inline secret literals).
     #[serde(default)]
     pub secrets: Vec<SecretProjectConfig>,
+}
+
+/// Declarative fleet `WarmSpec` and `CacheKey` refresh settings inside `[warm]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WarmProjectConfig {
+    pub oci_image_digest: String,
+    pub setup_script: Option<String>,
+    pub setup_script_file: Option<PathBuf>,
+    pub arch: Option<String>,
+    pub vcpus: Option<u32>,
+    pub mem_mib: Option<u64>,
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    pub cache_key: Option<String>,
+    pub cache_mount_path: Option<String>,
+    pub cache_size_mib: Option<u64>,
+    pub cache_refresh_script: Option<String>,
+    pub cache_refresh_script_file: Option<PathBuf>,
 }
 
 /// Runtime settings inside `[runtime]`.
@@ -187,6 +209,9 @@ impl ProjectConfig {
             validate_cache(cache)?;
         }
         validate_network(&self.network)?;
+        if let Some(ref warm) = self.warm {
+            validate_warm(warm)?;
+        }
         validate_secrets(&self.secrets)?;
         Ok(())
     }
@@ -252,6 +277,62 @@ impl LoadedProjectConfig {
                 cache_key: cache.key.clone(),
             })
     }
+
+    /// Resolve a script path inside `[warm]` relative to the directory containing `pumice.toml`.
+    #[must_use]
+    pub fn resolve_project_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.root_dir.join(path)
+        }
+    }
+}
+
+fn validate_warm(warm: &WarmProjectConfig) -> Result<()> {
+    if warm.oci_image_digest.trim().is_empty() {
+        bail!("[warm].oci_image_digest must not be empty");
+    }
+    if warm.setup_script.is_some() && warm.setup_script_file.is_some() {
+        bail!("[warm].setup_script and [warm].setup_script_file cannot both be set");
+    }
+    if let Some(ref p) = warm.setup_script_file
+        && p.as_os_str().is_empty()
+    {
+        bail!("[warm].setup_script_file must not be empty");
+    }
+    if warm.vcpus == Some(0) {
+        bail!("[warm].vcpus must be greater than 0");
+    }
+    if let Some(mem) = warm.mem_mib
+        && mem < 64
+    {
+        bail!("[warm].mem_mib must be at least 64");
+    }
+    if warm.cache_refresh_script.is_some() && warm.cache_refresh_script_file.is_some() {
+        bail!(
+            "[warm].cache_refresh_script and [warm].cache_refresh_script_file cannot both be set"
+        );
+    }
+    let has_cache_script =
+        warm.cache_refresh_script.is_some() || warm.cache_refresh_script_file.is_some();
+    if has_cache_script && warm.cache_key.as_deref().is_none_or(str::is_empty) {
+        bail!("[warm].cache_key is required when cache_refresh_script(_file) is set");
+    }
+    if let Some(ref key) = warm.cache_key {
+        validate_storage_attachment(
+            key,
+            warm.cache_mount_path.as_deref(),
+            "[warm].cache_key",
+            "[warm].cache_mount_path",
+        )?;
+    }
+    if let Some(size) = warm.cache_size_mib
+        && size < 64
+    {
+        bail!("[warm].cache_size_mib must be at least 64");
+    }
+    Ok(())
 }
 
 fn validate_runtime(rt: &RuntimeProjectConfig) -> Result<()> {
@@ -715,6 +796,59 @@ id = "d1"
 
 [cache]
 key = "c1"
+"#,
+        )
+        .unwrap_err();
+    }
+
+    #[test]
+    fn parses_and_validates_warm_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("pumice.toml");
+        std::fs::write(
+            &path,
+            r#"
+version = 1
+
+[warm]
+oci_image_digest = "sha256:rust-1.85"
+setup_script_file = "./scripts/setup.sh"
+arch = "x86_64"
+vcpus = 2
+mem_mib = 1024
+labels = { tier = "untrusted-pr" }
+cache_key = "cargo-main"
+cache_mount_path = "/cache"
+cache_size_mib = 2048
+cache_refresh_script = "cargo fetch --locked"
+"#,
+        )
+        .unwrap();
+        let loaded = load_project_config_from_path(&path).unwrap();
+        let warm = loaded.config.warm.as_ref().unwrap();
+        assert_eq!(warm.oci_image_digest, "sha256:rust-1.85");
+        assert_eq!(
+            loaded.resolve_project_path(warm.setup_script_file.as_ref().unwrap()),
+            tmp.path().join("./scripts/setup.sh")
+        );
+
+        let _ = ProjectConfig::parse_str(
+            r#"
+version = 1
+[warm]
+oci_image_digest = "sha256:img"
+cache_refresh_script = "cargo fetch"
+"#,
+        )
+        .unwrap_err();
+
+        let _ = ProjectConfig::parse_str(
+            r#"
+version = 1
+[warm]
+oci_image_digest = "sha256:img"
+setup_script = "echo hi"
+setup_script_file = "./a.sh"
 "#,
         )
         .unwrap_err();

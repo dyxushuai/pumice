@@ -113,7 +113,37 @@ pumice fleet lease ls
 pumice fleet lease release <lease-id>
 ```
 
-## 5. Host maintenance (`drain` / `undrain`)
+## 5. Declarative `WarmSpec` prewarming & `main`-branch cache refresh
+
+Declare your repository baseline in `pumice.toml` under `[warm]`:
+
+```toml
+version = 1
+
+[warm]
+oci_image_digest = "sha256:..."
+setup_script_file = "./scripts/warm-setup.sh"
+arch = "x86_64"
+vcpus = 2
+mem_mib = 1024
+labels = { tier = "untrusted-pr" }
+cache_key = "cargo-main"
+cache_mount_path = "/cache"
+cache_size_mib = 4096
+cache_refresh_script = "cargo fetch --locked"
+```
+
+Prewarm matching `Ready` hosts across the fleet:
+
+```bash
+pumice fleet warm --from-config --dry-run
+pumice fleet warm --from-config
+pumice fleet warm --from-config --force-refresh-cache
+```
+
+For automated refreshes on `main` pushes with a `RW` OIDC policy (so PR jobs remain `RO` only), see [docs/examples/fleet-warm-main.yml](examples/fleet-warm-main.yml).
+
+## 6. Host maintenance (`drain` / `undrain`)
 
 Before upgrading `pumiced` or rebooting a KVM node:
 

@@ -32,6 +32,9 @@ struct MockDaemonState {
     next_seq: u64,
     sandboxes: BTreeSet<String>,
     lease_tokens: BTreeSet<String>,
+    warm_checkpoints: Vec<(String, String)>,
+    cache_keys: BTreeSet<String>,
+    disks: BTreeSet<String>,
 }
 
 async fn spawn_mock_pumiced() -> (String, Arc<Mutex<MockDaemonState>>, oneshot::Sender<()>) {
@@ -49,20 +52,56 @@ async fn spawn_mock_pumiced() -> (String, Arc<Mutex<MockDaemonState>>, oneshot::
                     let Ok((mut stream, _)) = accepted else { break };
                     let st = Arc::clone(&state_bg);
                     tokio::spawn(async move {
-                        let mut buf = vec![0_u8; 8192];
-                        let Ok(n) = stream.read(&mut buf).await else { return };
-                        if n == 0 {
-                            return;
+                        let mut raw = Vec::new();
+                        let mut tmp_buf = [0_u8; 4096];
+                        let header_end;
+                        loop {
+                            let Ok(n) = stream.read(&mut tmp_buf).await else { return };
+                            if n == 0 {
+                                return;
+                            }
+                            raw.extend_from_slice(&tmp_buf[..n]);
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = pos + 4;
+                                break;
+                            }
                         }
-                        let req_text = String::from_utf8_lossy(&buf[..n]);
-                        let first_line = req_text.lines().next().unwrap_or("");
+                        let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+                        let content_len = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        while raw.len() < header_end + content_len {
+                            let Ok(n) = stream.read(&mut tmp_buf).await else { return };
+                            if n == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&tmp_buf[..n]);
+                        }
+                        let body_slice = &raw[header_end..raw.len().min(header_end + content_len)];
+                        let first_line = head.lines().next().unwrap_or("");
                         let mut parts = first_line.split_whitespace();
                         let method = parts.next().unwrap_or("");
                         let path = parts.next().unwrap_or("");
 
                         let (status, body) = match (method, path) {
                             ("GET", "/v1/node/status") => {
-                                let active = st.lock().unwrap().sandboxes.len();
+                                let guard = st.lock().unwrap();
+                                let active = guard.sandboxes.len();
+                                let warm: Vec<Value> = guard
+                                    .warm_checkpoints
+                                    .iter()
+                                    .map(|(cp, hash)| {
+                                        json!({ "checkpoint_id": cp, "warm_spec_hash": hash })
+                                    })
+                                    .collect();
+                                let caches: Vec<String> =
+                                    guard.cache_keys.iter().cloned().collect();
                                 (
                                     "200 OK",
                                     json!({
@@ -80,12 +119,59 @@ async fn spawn_mock_pumiced() -> (String, Arc<Mutex<MockDaemonState>>, oneshot::
                                         "active_sandboxes": active,
                                         "max_sandboxes": 32,
                                         "spare_pool_warm": 2,
-                                        "warm_checkpoints": [],
-                                        "cache_keys": [],
+                                        "warm_checkpoints": warm,
+                                        "cache_keys": caches,
                                     }),
                                 )
                             }
                             ("POST", "/v1/sandboxes") => {
+                                let mut guard = st.lock().unwrap();
+                                guard.next_seq += 1;
+                                let id = format!("sb-cli-{}", guard.next_seq);
+                                guard.sandboxes.insert(id.clone());
+                                ("201 Created", json!({ "sandbox": { "id": id } }))
+                            }
+                            ("POST", p) if p.starts_with("/v1/sandboxes/") && p.ends_with("/run") => {
+                                (
+                                    "200 OK",
+                                    json!({ "exit_code": 0, "timed_out": false, "stdout": "ok", "stderr": "" }),
+                                )
+                            }
+                            ("POST", p) if p.starts_with("/v1/sandboxes/") && p.ends_with("/checkpoints") => {
+                                let req: Value = serde_json::from_slice(body_slice).unwrap();
+                                let mut guard = st.lock().unwrap();
+                                guard.next_seq += 1;
+                                let cp_id = format!("cp-cli-{}", guard.next_seq);
+                                let hash = req["labels"]["pumice.warm_spec_hash"]
+                                    .as_str()
+                                    .unwrap()
+                                    .to_owned();
+                                guard.warm_checkpoints.push((cp_id.clone(), hash));
+                                ("201 Created", json!({ "checkpoint": { "id": cp_id } }))
+                            }
+                            ("POST", "/v1/disks") => {
+                                let req: Value = serde_json::from_slice(body_slice).unwrap();
+                                let id = req["id"].as_str().unwrap().to_owned();
+                                st.lock().unwrap().disks.insert(id.clone());
+                                ("201 Created", json!({ "disk": { "id": id } }))
+                            }
+                            ("DELETE", p) if p.starts_with("/v1/disks/") => {
+                                let did = p.trim_start_matches("/v1/disks/");
+                                st.lock().unwrap().disks.remove(did);
+                                ("200 OK", json!({ "deleted": true }))
+                            }
+                            ("POST", "/v1/caches") => {
+                                let req: Value = serde_json::from_slice(body_slice).unwrap();
+                                let key = req["cache_key"].as_str().unwrap().to_owned();
+                                st.lock().unwrap().cache_keys.insert(key.clone());
+                                ("201 Created", json!({ "cache": { "cache_key": key, "read_only": true } }))
+                            }
+                            ("DELETE", p) if p.starts_with("/v1/caches/") => {
+                                let key = p.trim_start_matches("/v1/caches/");
+                                st.lock().unwrap().cache_keys.remove(key);
+                                ("200 OK", json!({ "cache_key": key, "deleted": true }))
+                            }
+                            ("POST", p) if p.starts_with("/v1/checkpoints/") && p.ends_with("/fork") => {
                                 let mut guard = st.lock().unwrap();
                                 guard.next_seq += 1;
                                 let id = format!("sb-cli-{}", guard.next_seq);
@@ -375,6 +461,75 @@ async fn fleet_cli_round_trip_against_real_pumice_hub() {
         ADMIN_TOKEN.to_owned(),
     ])
     .await;
+
+    // 4b. Warm dry-run and live prewarm + CacheKey refresh via CLI.
+    let dry_warm = run_pumice_json(vec![
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "warm".to_owned(),
+        "--hub".to_owned(),
+        hub_url.clone(),
+        "--token".to_owned(),
+        ADMIN_TOKEN.to_owned(),
+        "--oci-image-digest".to_owned(),
+        "sha256:rust-1.85".to_owned(),
+        "--setup-script".to_owned(),
+        "cargo fetch".to_owned(),
+        "--arch".to_owned(),
+        std::env::consts::ARCH.to_owned(),
+        "--vcpu".to_owned(),
+        "2".to_owned(),
+        "--mem-mib".to_owned(),
+        "512".to_owned(),
+        "--label".to_owned(),
+        "tier=untrusted-pr".to_owned(),
+        "--dry-run".to_owned(),
+    ])
+    .await;
+    assert_eq!(dry_warm["matched_hosts"], 1);
+    assert_eq!(dry_warm["results"][0]["c0_status"], "DRY_RUN");
+
+    let live_warm = run_pumice_json(vec![
+        "--json".to_owned(),
+        "fleet".to_owned(),
+        "warm".to_owned(),
+        "--hub".to_owned(),
+        hub_url.clone(),
+        "--token".to_owned(),
+        ADMIN_TOKEN.to_owned(),
+        "--oci-image-digest".to_owned(),
+        "sha256:rust-1.85".to_owned(),
+        "--setup-script".to_owned(),
+        "cargo fetch".to_owned(),
+        "--arch".to_owned(),
+        std::env::consts::ARCH.to_owned(),
+        "--vcpu".to_owned(),
+        "2".to_owned(),
+        "--mem-mib".to_owned(),
+        "512".to_owned(),
+        "--label".to_owned(),
+        "tier=untrusted-pr".to_owned(),
+        "--cache-key".to_owned(),
+        "cargo-main".to_owned(),
+        "--cache-size-mib".to_owned(),
+        "256".to_owned(),
+        "--cache-refresh-script".to_owned(),
+        "cargo fetch --locked".to_owned(),
+    ])
+    .await;
+    assert_eq!(live_warm["warmed_hosts"], 1);
+    assert_eq!(live_warm["failed_hosts"], 0);
+    assert_eq!(live_warm["results"][0]["c0_status"], "WARMED");
+    assert_eq!(live_warm["results"][0]["cache_status"], "WARMED");
+    assert!(daemon_state.lock().unwrap().disks.is_empty());
+    assert!(daemon_state.lock().unwrap().sandboxes.is_empty());
+    assert!(
+        daemon_state
+            .lock()
+            .unwrap()
+            .cache_keys
+            .contains("cargo-main")
+    );
 
     // 5. Lease create -> ls -> inspect -> release.
     let created_lease = run_pumice_json(vec![

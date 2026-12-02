@@ -4,6 +4,7 @@ mod hosts;
 mod leases;
 mod policies;
 mod profile;
+mod warm;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -37,8 +38,10 @@ pub enum FleetAction {
     Lease(leases::LeaseArgs),
     /// Manage GitHub Actions OIDC trust policies on `pumice-hub`.
     Oidc(policies::OidcArgs),
-    /// Mint, list, and revoke static `pm_hub_` API tokens.
+    /// Manage static `pm_hub_` API tokens.
     Token(policies::FleetTokenArgs),
+    /// Prewarm host `C0` checkpoints and `CacheKey` bases from a declarative `WarmSpec`.
+    Warm(Box<warm::WarmArgs>),
 }
 
 #[derive(Debug, Args)]
@@ -104,6 +107,7 @@ pub async fn execute(ctx: &CommandContext, args: FleetArgs) -> Result<ExitCode> 
         FleetAction::Lease(a) => leases::execute(ctx, a).await,
         FleetAction::Oidc(a) => policies::execute_oidc(ctx, a).await,
         FleetAction::Token(a) => policies::execute_token(ctx, a).await,
+        FleetAction::Warm(a) => warm::execute(ctx, *a).await,
     }
 }
 
@@ -286,6 +290,36 @@ mod tests {
             ],
             vec!["pumice", "fleet", "token", "ls"],
             vec!["pumice", "fleet", "token", "revoke", "hubtok-123"],
+            vec![
+                "pumice",
+                "fleet",
+                "warm",
+                "--from-config",
+                "--force-refresh-cache",
+                "--dry-run",
+            ],
+            vec![
+                "pumice",
+                "fleet",
+                "warm",
+                "--oci-image-digest",
+                "sha256:abc",
+                "--setup-script",
+                "cargo fetch",
+                "--arch",
+                "x86_64",
+                "--vcpu",
+                "2",
+                "--mem-mib",
+                "1024",
+                "--label",
+                "tier=untrusted-pr",
+                "--cache-key",
+                "cargo-main",
+                "--cache-refresh-script",
+                "cargo fetch --locked",
+                "--force",
+            ],
         ];
 
         for args in cases {
