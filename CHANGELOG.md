@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-03
+
+"Multi-Host MicroVM Fleet & Keyless CI" release — federates autonomous Linux `/dev/kvm` nodes behind `pumice-hub` with `WarmSpec` / `CacheKey` prewarming, zero-secret GitHub Actions OIDC, execution-verified AI PR review, and Python / TypeScript Fleet SDKs.
+
 ### Added
 
 - **Multi-Host MicroVM Fleet Control Plane (`crates/pumice-hub`, `pumice-cli`)**:
@@ -13,23 +17,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Declarative `WarmSpec` hashing and `POST /v1/fleet/warm` fan-out prewarming for per-host `C0` baselines and `FICLONE` `CacheKey` volume refreshes (`pumice fleet warm`).
   - Zero-secret GitHub Actions composite action (`actions/pumice-run`) with OIDC JWT exchange, CAS delta/single-file upload, and automatic lease cleanup, plus execution-verified AI PR reviewer example (`examples/verified_pr_reviewer`).
   - Fleet stress benchmark harness `pumice-bench --fleet-soak` validating multi-host concurrent create/run/rollback/release cycles, orphan zero-leak invariants, and TTL reaping.
+- **Anti-Poisoning Cache & Project Config (`pumice-proto`, `pumiced`, `pumice-cli`)**:
+  - Wire anti-poisoning read-only (`0o444`) CoW cache volumes end-to-end (`PromoteCacheBase`/`ListCacheBases`/`DeleteCacheBase`, RAII ephemeral CoW clones, `/v1/caches` HTTP/OpenAPI endpoints, `pumice cache promote|ls|rm`, `pumice sandbox create|fork --cache`, `[cache]` in `pumice.toml`).
+  - Add declarative project configuration (`pumice.toml`), `pumice init` preset templates (`minimal`, `rust`, `python`, `node`), `pumice config show|validate`, and automatic defaults in `pumice sandbox create|fork` and `pumice mcp`.
 - **Python & TypeScript Fleet SDKs (`sdk/python`, `sdk/typescript`)**:
   - Zero-dependency sync/async `FleetClient` / `AsyncFleetClient` and `FleetLease` in Python plus `FleetClient` / `LeaseHandle` in TypeScript (`@pumice-sh/sdk`), supporting direct host lease tokens and hub reverse proxy fallback.
 - **Release Packaging (`tools/pumice-release`)**:
   - Bundle `bin/pumice-hub` and `systemd/pumice-hub.service.template` in Linux release tarballs with `--verify` checks and opt-in `install.sh --install-hub-systemd`.
+  - Add `tools/pumice-release` `bash -n` and `shellcheck` checks to CI (`Pumice CI`), plus root `SECURITY.md` and `CHANGELOG.md`.
 
 ### Security
 
 - Enforce undecoded raw-URI validation (`validate_raw_proxy_path`) in `pumice-hub` lease proxy before Axum percent-decoding to block `%2f` / `%2e` path traversal and enforce strict 64-hex CAS blob digests.
 - Stamp OIDC JWKS refresh timestamps before HTTP fetches so upstream 5xx floods honor cooldown windows.
 
-### Previously in Unreleased
+### Changed
 
-- Wire anti-poisoning read-only (`0o444`) CoW cache volumes end-to-end across `pumice-proto`, `pumiced` (`PromoteCacheBase`/`ListCacheBases`/`DeleteCacheBase`, RAII ephemeral CoW clones, `/v1/caches` HTTP/OpenAPI endpoints), `pumice cache promote|ls|rm`, `pumice sandbox create|fork --cache`, and `[cache]` in `pumice.toml`.
-- Add declarative project configuration (`pumice.toml`), `pumice init` preset templates (`minimal`, `rust`, `python`, `node`), `pumice config show|validate`, and automatic defaults in `pumice sandbox create|fork` and `pumice mcp`.
 - Centralize shared Rust crate metadata (`[workspace.package]`) and shared dependency versions (`[workspace.dependencies]`) in root `Cargo.toml`.
-- Add `tools/pumice-release` `bash -n` and `shellcheck` checks to CI (`Pumice CI`).
-- Add root `SECURITY.md` and `CHANGELOG.md`.
 
 ## [0.5.0] - 2026-12-01
 
