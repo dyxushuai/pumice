@@ -29,6 +29,7 @@ http-body-util.workspace = true
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util.workspace = true
 jsonwebtoken.workspace = true
+pumice-tunnel.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true

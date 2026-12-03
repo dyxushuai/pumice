@@ -155,3 +155,32 @@ Before upgrading `pumiced` or rebooting a KVM node:
 pumice fleet host drain kvm-eu-1   # Stops new placements while active leases finish
 pumice fleet host undrain kvm-eu-1 # Returns host to READY/OFFLINE scheduling
 ```
+
+## 7. NAT Reverse Tunnel (`tunnel://<host_id>`)
+
+KVM hosts behind home routers, carrier NAT, or restrictive firewalls can serve leases with **zero open inbound TCP ports** by initiating an outbound TLS WebSocket tunnel back to `pumice-hub`.
+
+1. Enroll the host in `pumice-hub` with the virtual `tunnel://<host_id>` endpoint scheme (the suffix after `tunnel://` must match `host_id`) and a file or env operator token reference:
+
+```bash
+pumice fleet host add kvm-nat-1 \
+  --endpoint tunnel://kvm-nat-1 \
+  --auth-token-ref env:PUMICE_HOST_TOKEN \
+  --label tier=untrusted-pr
+```
+
+2. Start `pumiced` on the KVM host pointing at `pumice-hub` (you may omit `--http-addr` for tunnel-only mode, or run both together):
+
+```bash
+pumiced \
+  --node-id kvm-nat-1 \
+  --operator-token "$PUMICE_HOST_TOKEN" \
+  --hub-tunnel-url https://hub.example.com \
+  --hub-host-id kvm-nat-1 \
+  --hub-tunnel-token "$PUMICE_HOST_TOKEN" \
+  --hub-ca-cert /etc/pumice/hub-ca.pem
+```
+
+- `pumiced` maintains an authenticated RFC 6455 connection (`GET /v1/fleet/hosts/{id}/tunnel`), responds to WebSocket `Ping` keepalives, and reconnects with exponential backoff.
+- While disconnected, `pumice fleet host ls` reports `tunnel_connected: false` and the scheduler excludes the host.
+- `DIRECT` leases skip `tunnel://` hosts; `HYBRID` leases automatically clamp to `PROXY` (`direct = null`) and route runner traffic through `/v1/fleet/leases/{id}/proxy` over the tunnel.

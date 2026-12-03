@@ -11,6 +11,7 @@ default-members = [
     "crates/pumice-disk",
     "crates/pumice-proto",
     "crates/pumice-hub",
+    "crates/pumice-tunnel",
     "crates/pumice-bench",
 ]
 resolver = "2"
@@ -30,8 +31,10 @@ pumice-disk = { version = "0.6.0", path = "crates/pumice-disk" }
 pumice-hub = { version = "0.6.0", path = "crates/pumice-hub" }
 pumice-proto = { version = "0.6.0", path = "crates/pumice-proto", default-features = false }
 pumice-proxy = { version = "0.6.0", path = "crates/pumice-proxy" }
+pumice-tunnel = { version = "0.6.0", path = "crates/pumice-tunnel" }
 
 anyhow = "1.0.105"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22.1"
 bytes = "1.12.2"
 clap = { version = "4.6.7", features = ["derive", "env"] }

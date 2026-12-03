@@ -64,13 +64,18 @@ pub(super) struct HostSummaryJson {
     pub max_sandboxes: u32,
     pub spare_pool_warm: u64,
     pub ficlone_supported: bool,
+    pub tunnel_connected: bool,
     pub last_heartbeat_ms: Option<u64>,
     pub created_at_ms: u64,
     pub warm_c0_hashes: Vec<String>,
     pub cache_keys: Vec<String>,
 }
 
-fn host_to_json(host: HostRecord, artifacts: Vec<crate::store::HostArtifact>) -> HostSummaryJson {
+fn host_to_json(
+    host: HostRecord,
+    artifacts: Vec<crate::store::HostArtifact>,
+    tunnel_connected: bool,
+) -> HostSummaryJson {
     let mut warm_c0_hashes = Vec::new();
     let mut cache_keys = Vec::new();
     for art in artifacts {
@@ -93,6 +98,7 @@ fn host_to_json(host: HostRecord, artifacts: Vec<crate::store::HostArtifact>) ->
         max_sandboxes: host.max_sandboxes,
         spare_pool_warm: host.spare_pool_warm,
         ficlone_supported: host.ficlone_supported,
+        tunnel_connected,
         last_heartbeat_ms: host.last_heartbeat_ms,
         created_at_ms: host.created_at_ms,
         warm_c0_hashes,
@@ -106,17 +112,23 @@ pub(super) async fn handle_enroll_host(
     JsonBody(body): JsonBody<EnrollHostReq>,
 ) -> Result<impl IntoResponse, ApiError> {
     ensure_admin(&principal)?;
-    if body.host_id.trim().is_empty()
-        || body.endpoint_url.trim().is_empty()
-        || body.auth_token_ref.trim().is_empty()
-    {
+    let host_id = body.host_id.trim().to_owned();
+    let endpoint_url = body.endpoint_url.trim().trim_end_matches('/').to_owned();
+    let auth_token_ref = body.auth_token_ref.trim().to_owned();
+    if host_id.is_empty() || endpoint_url.is_empty() || auth_token_ref.is_empty() {
         return Err(ApiError::bad_request(
             "`host_id`, `endpoint_url`, and `auth_token_ref` must not be empty",
         ));
     }
-    if !body.endpoint_url.starts_with("http://") && !body.endpoint_url.starts_with("https://") {
+    if let Some(tun_id) = endpoint_url.strip_prefix("tunnel://") {
+        if tun_id != host_id {
+            return Err(ApiError::bad_request(format!(
+                "tunnel endpoint `{endpoint_url}` must match host_id `{host_id}`"
+            )));
+        }
+    } else if !endpoint_url.starts_with("http://") && !endpoint_url.starts_with("https://") {
         return Err(ApiError::bad_request(
-            "`endpoint_url` must start with http:// or https://",
+            "`endpoint_url` must start with http://, https://, or tunnel://<host_id>",
         ));
     }
 
@@ -124,10 +136,10 @@ pub(super) async fn handle_enroll_host(
     let host = state
         .store_call(move |s| {
             s.enroll_host(NewHostRecord {
-                host_id: body.host_id.trim().to_owned(),
+                host_id,
                 org_id,
-                endpoint_url: body.endpoint_url.trim().trim_end_matches('/').to_owned(),
-                auth_token_ref: body.auth_token_ref.trim().to_owned(),
+                endpoint_url,
+                auth_token_ref,
                 ca_cert_pem: body.ca_cert_pem,
                 arch: body.arch,
                 labels: body.labels,
@@ -138,9 +150,10 @@ pub(super) async fn handle_enroll_host(
         .await
         .map_err(ApiError::from_store)?;
 
+    let connected = state.tunnels().is_connected(&host.host_id);
     Ok((
         StatusCode::CREATED,
-        JsonResp(host_to_json(host, Vec::new())),
+        JsonResp(host_to_json(host, Vec::new(), connected)),
     ))
 }
 
@@ -162,7 +175,8 @@ pub(super) async fn handle_list_hosts(
         .into_iter()
         .map(|h| {
             let arts = artifacts_map.remove(&h.host_id).unwrap_or_default();
-            host_to_json(h, arts)
+            let connected = state.tunnels().is_connected(&h.host_id);
+            host_to_json(h, arts, connected)
         })
         .collect();
     Ok(JsonResp(serde_json::json!({ "hosts": out })))
@@ -185,7 +199,8 @@ pub(super) async fn handle_get_host(
     if host.org_id != org {
         return Err(ApiError::not_found("host not found"));
     }
-    Ok(JsonResp(host_to_json(host, arts)))
+    let connected = state.tunnels().is_connected(&host.host_id);
+    Ok(JsonResp(host_to_json(host, arts, connected)))
 }
 
 pub(super) async fn handle_drain_host(
