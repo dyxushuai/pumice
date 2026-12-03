@@ -1563,9 +1563,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -1791,12 +1791,18 @@ dependencies = [
  "bytes",
  "clap",
  "flate2",
+ "http",
+ "http-body-util",
+ "hyper",
  "hyper-util",
  "libc",
  "pumice-cas",
  "pumice-disk",
  "pumice-proto",
  "pumice-proxy",
+ "pumice-tunnel",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2",
@@ -1804,6 +1810,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tonic",
  "tonic-reflection",
@@ -1811,6 +1818,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -1837,6 +1845,7 @@ dependencies = [
  "hyper-util",
  "jsonwebtoken",
  "pumice-cas",
+ "pumice-tunnel",
  "rusqlite",
  "rustls",
  "rustls-pki-types",
@@ -1891,6 +1900,19 @@ dependencies = [
  "uuid",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "pumice-tunnel"
+version = "0.6.0"
+dependencies = [
+ "anyhow",
+ "aws-lc-rs",
+ "base64 0.22.1",
+ "bytes",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]

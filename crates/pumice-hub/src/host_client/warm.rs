@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::store::HostRecord;
 
-use super::{
-    HostHttpClient, MAX_CONTROL_RESPONSE_BYTES, join_endpoint, resolve_host_auth_token,
-    send_http_request,
-};
+use super::{HostHttpClient, MAX_CONTROL_RESPONSE_BYTES};
 
 /// Request sent to `pumiced` `POST /v1/sandboxes/{id}/run`.
 #[derive(Debug, Clone, Serialize)]
@@ -77,25 +74,20 @@ impl HostHttpClient {
         argv: Vec<String>,
         timeout_ms: u64,
     ) -> Result<HostRunCommandResp> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(
-            &host.endpoint_url,
-            &format!("/v1/sandboxes/{sandbox_id}/run"),
-        )?;
         let body = serde_json::to_vec(&HostRunCommandReq { argv, timeout_ms })?;
         let http_timeout = Duration::from_millis(timeout_ms.saturating_add(30_000));
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            http_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                &format!("/v1/sandboxes/{sandbox_id}/run"),
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                http_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "POST /v1/sandboxes/{sandbox_id}/run on `{}` failed with HTTP {}: {}",
@@ -119,24 +111,19 @@ impl HostHttpClient {
         name: String,
         labels: BTreeMap<String, String>,
     ) -> Result<String> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(
-            &host.endpoint_url,
-            &format!("/v1/sandboxes/{sandbox_id}/checkpoints"),
-        )?;
         let body = serde_json::to_vec(&CreateCheckpointReq { name, labels })?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                &format!("/v1/sandboxes/{sandbox_id}/checkpoints"),
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "POST /v1/sandboxes/{sandbox_id}/checkpoints on `{}` failed with HTTP {}: {}",
@@ -161,25 +148,23 @@ impl HostHttpClient {
         size_bytes: u64,
         label: &str,
     ) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, "/v1/disks")?;
         let body = serde_json::to_vec(&CreateDiskReq {
             id: disk_id,
             size_bytes,
             label,
         })?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                "/v1/disks",
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "POST /v1/disks `{disk_id}` on `{}` failed with HTTP {}: {}",
@@ -196,20 +181,18 @@ impl HostHttpClient {
     /// # Errors
     /// Returns an error if deletion fails with a non-404 status.
     pub async fn delete_disk(&self, host: &HostRecord, disk_id: &str) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, &format!("/v1/disks/{disk_id}"))?;
-        let resp = send_http_request(
-            &url,
-            Method::DELETE,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            None,
-            None,
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::DELETE,
+                &format!("/v1/disks/{disk_id}"),
+                None,
+                None,
+                None,
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() && resp.status != StatusCode::NOT_FOUND {
             bail!(
                 "DELETE /v1/disks/{disk_id} on `{}` failed with HTTP {}: {}",
@@ -231,24 +214,22 @@ impl HostHttpClient {
         source_disk_id: &str,
         cache_key: &str,
     ) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, "/v1/caches")?;
         let body = serde_json::to_vec(&PromoteCacheReq {
             source_disk_id,
             cache_key,
         })?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                "/v1/caches",
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "POST /v1/caches `{cache_key}` on `{}` failed with HTTP {}: {}",
@@ -265,20 +246,18 @@ impl HostHttpClient {
     /// # Errors
     /// Returns an error if deletion fails with a non-404 status.
     pub async fn delete_cache_base(&self, host: &HostRecord, cache_key: &str) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, &format!("/v1/caches/{cache_key}"))?;
-        let resp = send_http_request(
-            &url,
-            Method::DELETE,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            None,
-            None,
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::DELETE,
+                &format!("/v1/caches/{cache_key}"),
+                None,
+                None,
+                None,
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() && resp.status != StatusCode::NOT_FOUND {
             bail!(
                 "DELETE /v1/caches/{cache_key} on `{}` failed with HTTP {}: {}",

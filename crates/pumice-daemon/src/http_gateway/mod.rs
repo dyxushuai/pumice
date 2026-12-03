@@ -150,6 +150,19 @@ impl HttpGatewayServer {
         let local_addr = listener
             .local_addr()
             .context("failed to query bound HTTP gateway listener address")?;
+        let state = Self::build_state(manager, auth_token, agent_token)?;
+        Ok(Self {
+            listener,
+            local_addr,
+            state,
+        })
+    }
+
+    fn build_state(
+        manager: Arc<SandboxManager>,
+        auth_token: Option<String>,
+        agent_token: Option<String>,
+    ) -> Result<GatewayState> {
         let agent_tokens = Arc::new(AgentTokenStore::new());
         let has_static_agent_token = agent_token.is_some();
         if let Some(ref raw_agent) = agent_token {
@@ -165,7 +178,7 @@ impl HttpGatewayServer {
         }
         let node_id = resolve_or_persist_node_id(manager.config())?;
         let ficlone_supported = probe_ficlone_supported(manager.disks().store().root());
-        let state = GatewayState {
+        Ok(GatewayState {
             service: SandboxServiceImpl::new(Arc::clone(&manager)),
             manager,
             auth_token_digest: auth_token.as_deref().map(token_digest),
@@ -174,12 +187,26 @@ impl HttpGatewayServer {
             lease_tokens: Arc::new(LeaseTokenStore::new()),
             node_id,
             ficlone_supported,
-        };
-        Ok(Self {
-            listener,
-            local_addr,
-            state,
         })
+    }
+
+    /// Build a standalone Axum [`Router`] for tunnel-only `pumiced` hosts with no open TCP port.
+    ///
+    /// # Errors
+    /// Returns an error if agent token validation or node ID resolution fails.
+    pub fn tunnel_router(
+        manager: Arc<SandboxManager>,
+        auth_token: Option<String>,
+        agent_token: Option<String>,
+    ) -> Result<Router> {
+        validate_http_agent_token(agent_token.as_deref())?;
+        if let (Some(op), Some(ag)) = (auth_token.as_deref(), agent_token.as_deref())
+            && op == ag
+        {
+            bail!("--http-agent-token must differ from --http-auth-token");
+        }
+        let state = Self::build_state(manager, auth_token, agent_token)?;
+        Ok(build_router(state))
     }
 
     /// Return the actual bound socket address (useful when binding `:0`).
@@ -198,6 +225,12 @@ impl HttpGatewayServer {
     #[must_use]
     pub fn lease_tokens(&self) -> &Arc<LeaseTokenStore> {
         &self.state.lease_tokens
+    }
+
+    /// Clone the live Axum [`Router`] sharing this gateway's [`AgentTokenStore`] and
+    /// [`LeaseTokenStore`] (so `--http-addr` and `--hub-tunnel-url` share live lease tokens).
+    pub fn axum_router(&self) -> Router {
+        build_router(self.state.clone())
     }
 
     /// Build the configured Axum [`Router`] (useful for in-process `tower::ServiceExt` tests).

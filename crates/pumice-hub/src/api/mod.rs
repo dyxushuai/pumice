@@ -102,6 +102,12 @@ impl HubState {
             guard.remove(lease_id);
         }
     }
+
+    /// Access the shared reverse [`crate::tunnel::TunnelRegistry`].
+    #[must_use]
+    pub fn tunnels(&self) -> &Arc<crate::tunnel::TunnelRegistry> {
+        self.http.tunnels()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -247,6 +253,10 @@ pub fn build_router(state: HubState) -> Router {
             "/v1/fleet/hosts/{id}",
             get(hosts::handle_get_host).delete(hosts::handle_delete_host),
         )
+        .route(
+            "/v1/fleet/hosts/{id}/tunnel",
+            get(crate::tunnel::handle_host_tunnel),
+        )
         .route("/v1/fleet/hosts/{id}/drain", post(hosts::handle_drain_host))
         .route(
             "/v1/fleet/hosts/{id}/undrain",
@@ -293,6 +303,11 @@ async fn hub_auth_middleware(
     next: Next,
 ) -> Response {
     if req.uri().path() == "/v1/healthz" {
+        return next.run(req).await;
+    }
+    if req.method() == axum::http::Method::GET
+        && crate::tunnel::is_host_tunnel_path(req.uri().path())
+    {
         return next.run(req).await;
     }
 

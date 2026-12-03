@@ -185,6 +185,22 @@ pub struct CliArgs {
     /// Host RAM headroom (MiB) reserved from fleet scheduling capacity.
     #[arg(long, env = "PUMICE_MEM_RESERVE_MIB", default_value_t = DEFAULT_MEM_RESERVE_MIB)]
     pub mem_reserve_mib: u64,
+
+    /// Optional `pumice-hub` URL for outbound NAT reverse-tunnel registration (`http://` or `https://`).
+    #[arg(long, env = "PUMICE_HUB_TUNNEL_URL")]
+    pub hub_tunnel_url: Option<String>,
+
+    /// Registered fleet `host_id` used when dialing `--hub-tunnel-url` (falls back to `--node-id`).
+    #[arg(long, env = "PUMICE_HUB_HOST_ID", value_parser = parse_non_empty_node_id)]
+    pub hub_host_id: Option<String>,
+
+    /// Bearer token authenticating the reverse tunnel to `pumice-hub` (falls back to `--http-auth-token`).
+    #[arg(long, env = "PUMICE_HUB_TUNNEL_TOKEN")]
+    pub hub_tunnel_token: Option<String>,
+
+    /// Optional PEM CA certificate path for verifying TLS when dialing `--hub-tunnel-url`.
+    #[arg(long, env = "PUMICE_HUB_CA_CERT")]
+    pub hub_ca_cert: Option<PathBuf>,
 }
 
 impl fmt::Debug for CliArgs {
@@ -222,6 +238,13 @@ impl fmt::Debug for CliArgs {
             .field("node_labels", &self.node_labels)
             .field("max_sandboxes", &self.max_sandboxes)
             .field("mem_reserve_mib", &self.mem_reserve_mib)
+            .field("hub_tunnel_url", &self.hub_tunnel_url)
+            .field("hub_host_id", &self.hub_host_id)
+            .field(
+                "hub_tunnel_token",
+                &self.hub_tunnel_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hub_ca_cert", &self.hub_ca_cert)
             .finish()
     }
 }
@@ -252,6 +275,10 @@ pub struct DaemonConfig {
     pub node_labels: BTreeMap<String, String>,
     pub max_sandboxes: u32,
     pub mem_reserve_mib: u64,
+    pub hub_tunnel_url: Option<String>,
+    pub hub_host_id: Option<String>,
+    pub hub_tunnel_token: Option<String>,
+    pub hub_ca_cert: Option<PathBuf>,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -289,6 +316,13 @@ impl fmt::Debug for DaemonConfig {
             .field("node_labels", &self.node_labels)
             .field("max_sandboxes", &self.max_sandboxes)
             .field("mem_reserve_mib", &self.mem_reserve_mib)
+            .field("hub_tunnel_url", &self.hub_tunnel_url)
+            .field("hub_host_id", &self.hub_host_id)
+            .field(
+                "hub_tunnel_token",
+                &self.hub_tunnel_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hub_ca_cert", &self.hub_ca_cert)
             .finish()
     }
 }
@@ -392,6 +426,10 @@ impl DaemonConfig {
             node_labels: args.node_labels.into_iter().collect(),
             max_sandboxes: args.max_sandboxes.max(1),
             mem_reserve_mib: args.mem_reserve_mib,
+            hub_tunnel_url: args.hub_tunnel_url,
+            hub_host_id: args.hub_host_id,
+            hub_tunnel_token: args.hub_tunnel_token,
+            hub_ca_cert: args.hub_ca_cert,
         }
     }
 

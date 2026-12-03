@@ -9,6 +9,7 @@ mod console_transport;
 pub mod disk_manager;
 pub mod doctor;
 pub mod http_gateway;
+pub mod hub_tunnel;
 pub mod metrics;
 pub mod proxy_manager;
 pub mod pty_session;

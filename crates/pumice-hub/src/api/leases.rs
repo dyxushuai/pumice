@@ -326,6 +326,13 @@ pub(super) async fn handle_create_lease(
 
     let candidates: Vec<HostCandidate> = hosts
         .iter()
+        .filter(|host| {
+            let tunneled = crate::tunnel::is_tunnel_endpoint(&host.endpoint_url);
+            if tunneled && !state.tunnels().is_connected(&host.host_id) {
+                return false;
+            }
+            !(tunneled && body.access_mode == AccessMode::Direct)
+        })
         .cloned()
         .map(|host| {
             let artifacts = artifacts_map.remove(&host.host_id).unwrap_or_default();
@@ -488,13 +495,16 @@ pub(super) async fn handle_create_lease(
         }
     };
 
-    let proxy_url = (running.access_mode != AccessMode::Direct)
+    let is_tunneled = crate::tunnel::is_tunnel_endpoint(&host.endpoint_url);
+    let proxy_url = (running.access_mode != AccessMode::Direct || is_tunneled)
         .then(|| format!("/v1/fleet/leases/{}/proxy", running.lease_id));
-    let direct = (running.access_mode != AccessMode::Proxy).then_some(DirectLeaseAccessJson {
-        endpoint_url: host.endpoint_url,
-        sandbox_id,
-        lease_token: minted.token,
-    });
+    let direct = (running.access_mode != AccessMode::Proxy && !is_tunneled).then_some(
+        DirectLeaseAccessJson {
+            endpoint_url: host.endpoint_url,
+            sandbox_id,
+            lease_token: minted.token,
+        },
+    );
 
     Ok((
         StatusCode::CREATED,

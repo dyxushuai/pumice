@@ -31,6 +31,7 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::store::HostRecord;
+use crate::tunnel::{TunnelRegistry, is_tunnel_endpoint};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -167,6 +168,7 @@ pub fn resolve_host_auth_token(spec: &str) -> Result<String> {
 pub struct HostHttpClient {
     connect_timeout: Duration,
     request_timeout: Duration,
+    tunnels: Arc<TunnelRegistry>,
 }
 
 impl Default for HostHttpClient {
@@ -178,11 +180,79 @@ impl Default for HostHttpClient {
 impl HostHttpClient {
     /// Create a client with default connect (10s) and request (120s) timeouts.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
+        Self::with_tunnels(Arc::new(TunnelRegistry::new()))
+    }
+
+    /// Create a client sharing an existing [`TunnelRegistry`].
+    #[must_use]
+    pub fn with_tunnels(tunnels: Arc<TunnelRegistry>) -> Self {
         Self {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            tunnels,
         }
+    }
+
+    /// Access the shared reverse [`TunnelRegistry`].
+    #[must_use]
+    pub const fn tunnels(&self) -> &Arc<TunnelRegistry> {
+        &self.tunnels
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "single canonical transport dispatcher supporting direct HTTP(S) and reverse tunnels"
+    )]
+    pub(super) async fn send_to_host(
+        &self,
+        host: &HostRecord,
+        method: Method,
+        path_and_query: &str,
+        bearer_override: Option<&str>,
+        content_type: Option<&str>,
+        body: Option<Bytes>,
+        request_timeout: Duration,
+        max_response_bytes: usize,
+    ) -> Result<RawHttpResponse> {
+        let token_owned;
+        let bearer = match bearer_override {
+            Some(tok) => tok,
+            None => {
+                token_owned = resolve_host_auth_token(&host.auth_token_ref)?;
+                &token_owned
+            }
+        };
+
+        if is_tunnel_endpoint(&host.endpoint_url) || self.tunnels.is_connected(&host.host_id) {
+            return self
+                .tunnels
+                .send_request(
+                    &host.host_id,
+                    method,
+                    path_and_query,
+                    Some(bearer),
+                    content_type,
+                    body,
+                    request_timeout,
+                    max_response_bytes,
+                )
+                .await;
+        }
+
+        let url = join_endpoint(&host.endpoint_url, path_and_query)?;
+        send_http_request(
+            &url,
+            method,
+            Some(bearer),
+            host.ca_cert_pem.as_deref(),
+            content_type,
+            body,
+            self.connect_timeout,
+            request_timeout,
+            max_response_bytes,
+        )
+        .await
     }
 
     /// Fetch text/JSON from an HTTP(S) URL using system webpki roots.
@@ -209,20 +279,18 @@ impl HostHttpClient {
     /// # Errors
     /// Returns an error if token resolution, transport, or JSON decoding fails.
     pub async fn get_node_status(&self, host: &HostRecord) -> Result<DaemonNodeStatus> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, "/v1/node/status")?;
-        let resp = send_http_request(
-            &url,
-            Method::GET,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            None,
-            None,
-            self.connect_timeout,
-            Duration::from_secs(15),
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::GET,
+                "/v1/node/status",
+                None,
+                None,
+                None,
+                Duration::from_secs(15),
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "GET /v1/node/status on `{}` failed with HTTP {}: {}",
@@ -245,22 +313,20 @@ impl HostHttpClient {
         checkpoint_id: &str,
         req: &CreateHostSandboxReq,
     ) -> Result<String> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
         let path = format!("/v1/checkpoints/{checkpoint_id}/fork");
-        let url = join_endpoint(&host.endpoint_url, &path)?;
         let body = serde_json::to_vec(req)?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                &path,
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "fork sandbox on `{}` failed with HTTP {}: {}",
@@ -282,21 +348,19 @@ impl HostHttpClient {
         host: &HostRecord,
         req: &CreateHostSandboxReq,
     ) -> Result<String> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, "/v1/sandboxes")?;
         let body = serde_json::to_vec(req)?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                "/v1/sandboxes",
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "create sandbox on `{}` failed with HTTP {}: {}",
@@ -314,20 +378,18 @@ impl HostHttpClient {
     /// # Errors
     /// Returns an error if the request fails with a non-404 status.
     pub async fn remove_sandbox(&self, host: &HostRecord, sandbox_id: &str) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, &format!("/v1/sandboxes/{sandbox_id}"))?;
-        let resp = send_http_request(
-            &url,
-            Method::DELETE,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            None,
-            None,
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::DELETE,
+                &format!("/v1/sandboxes/{sandbox_id}"),
+                None,
+                None,
+                None,
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() && resp.status != StatusCode::NOT_FOUND {
             bail!(
                 "DELETE sandbox `{sandbox_id}` on `{}` failed with HTTP {}",
@@ -347,21 +409,19 @@ impl HostHttpClient {
         host: &HostRecord,
         req: &MintHostLeaseTokenReq,
     ) -> Result<MintHostLeaseTokenResp> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, "/v1/lease-tokens")?;
         let body = serde_json::to_vec(req)?;
-        let resp = send_http_request(
-            &url,
-            Method::POST,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            Some("application/json"),
-            Some(Bytes::from(body)),
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                "/v1/lease-tokens",
+                None,
+                Some("application/json"),
+                Some(Bytes::from(body)),
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() {
             bail!(
                 "POST /v1/lease-tokens on `{}` failed with HTTP {}: {}",
@@ -378,20 +438,18 @@ impl HostHttpClient {
     /// # Errors
     /// Returns an error on HTTP failure other than `404`.
     pub async fn revoke_lease_token(&self, host: &HostRecord, token_id: &str) -> Result<()> {
-        let op_token = resolve_host_auth_token(&host.auth_token_ref)?;
-        let url = join_endpoint(&host.endpoint_url, &format!("/v1/lease-tokens/{token_id}"))?;
-        let resp = send_http_request(
-            &url,
-            Method::DELETE,
-            Some(&op_token),
-            host.ca_cert_pem.as_deref(),
-            None,
-            None,
-            self.connect_timeout,
-            self.request_timeout,
-            MAX_CONTROL_RESPONSE_BYTES,
-        )
-        .await?;
+        let resp = self
+            .send_to_host(
+                host,
+                Method::DELETE,
+                &format!("/v1/lease-tokens/{token_id}"),
+                None,
+                None,
+                None,
+                self.request_timeout,
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
         if !resp.status.is_success() && resp.status != StatusCode::NOT_FOUND {
             bail!(
                 "DELETE lease token `{token_id}` on `{}` failed with HTTP {}",
@@ -415,15 +473,13 @@ impl HostHttpClient {
         content_type: Option<&str>,
         body: Bytes,
     ) -> Result<RawHttpResponse> {
-        let url = join_endpoint(&host.endpoint_url, path_and_query)?;
-        send_http_request(
-            &url,
+        self.send_to_host(
+            host,
             method,
+            path_and_query,
             Some(lease_bearer),
-            host.ca_cert_pem.as_deref(),
             content_type,
             Some(body),
-            self.connect_timeout,
             self.request_timeout,
             MAX_PROXY_RESPONSE_BYTES,
         )

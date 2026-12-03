@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **Host-Initiated WebSocket NAT Reverse Tunnel (`crates/pumice-tunnel`, `pumice-hub`, `pumiced`)**:
+  - Shared RFC 6455 WebSocket + versioned binary multiplexed HTTP framing crate (`crates/pumice-tunnel`) with zero external third-party crates added to `Cargo.lock`.
+  - Inbound host tunnel upgrade endpoint `GET /v1/fleet/hosts/{id}/tunnel` in `pumice-hub`, `tunnel://<host_id>` enrollment scheme, `tunnel_connected` status, scheduler exclusion when disconnected/`DIRECT`, and automatic `HYBRID` -> `PROXY` clamping.
+  - Outbound `HubTunnelAgent` in `pumiced` (`--hub-tunnel-url`, `--hub-host-id`, `--hub-tunnel-token`, `--hub-ca-cert`) with TLS WebSocket reconnect backoff, Ping/Pong keepalive, and local Axum router dispatch (including tunnel-only zero-open-ports mode).
+
 ## [0.6.0] - 2026-12-03
 
 "Multi-Host MicroVM Fleet & Keyless CI" release — federates autonomous Linux `/dev/kvm` nodes behind `pumice-hub` with `WarmSpec` / `CacheKey` prewarming, zero-secret GitHub Actions OIDC, execution-verified AI PR review, and Python / TypeScript Fleet SDKs.
