@@ -12,6 +12,7 @@ default-members = [
     "crates/pumice-proto",
     "crates/pumice-hub",
     "crates/pumice-tunnel",
+    "crates/pumice-s3",
     "crates/pumice-bench",
 ]
 resolver = "2"
@@ -31,6 +32,7 @@ pumice-disk = { version = "0.6.0", path = "crates/pumice-disk" }
 pumice-hub = { version = "0.6.0", path = "crates/pumice-hub" }
 pumice-proto = { version = "0.6.0", path = "crates/pumice-proto", default-features = false }
 pumice-proxy = { version = "0.6.0", path = "crates/pumice-proxy" }
+pumice-s3 = { version = "0.6.0", path = "crates/pumice-s3" }
 pumice-tunnel = { version = "0.6.0", path = "crates/pumice-tunnel" }
 
 anyhow = "1.0.105"

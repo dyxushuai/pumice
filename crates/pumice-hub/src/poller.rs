@@ -17,6 +17,7 @@ use crate::store::{ArtifactKind, HostArtifact, HostHeartbeatUpdate, HostRecord, 
 /// Returns an error if querying the host or updating the store fails.
 pub async fn poll_host_once(state: &HubState, host: &HostRecord) -> Result<()> {
     let status = state.http.get_node_status(host).await?;
+    let artifact_store_configured = status.artifact_store_configured;
     let mut artifacts = Vec::new();
     for cp in status.warm_checkpoints {
         artifacts.push(HostArtifact {
@@ -58,6 +59,7 @@ pub async fn poll_host_once(state: &HubState, host: &HostRecord) -> Result<()> {
     state
         .store_call(move |s| s.record_heartbeat(update))
         .await?;
+    state.set_host_artifact_store(&host.host_id, artifact_store_configured);
     Ok(())
 }
 

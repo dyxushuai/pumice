@@ -229,14 +229,18 @@ pub(super) async fn handle_missing_blobs(
         parsed.push(parse_digest_param(raw)?);
     }
     let store = state.manager.workspaces().store().clone();
-    let missing = run_cas_blocking(move || {
-        Ok(store
-            .missing_blobs(&parsed)
-            .into_iter()
-            .map(|d| d.to_hex())
-            .collect::<Vec<_>>())
+    let missing_digests = run_cas_blocking({
+        let store = store.clone();
+        move || Ok(store.missing_blobs(&parsed))
     })
     .await?;
+
+    let remaining = if let Some(hydrator) = state.manager.artifact_hydrator() {
+        hydrator.hydrate_cas_blobs(&store, &missing_digests).await
+    } else {
+        missing_digests
+    };
+    let missing = remaining.into_iter().map(|d| d.to_hex()).collect();
 
     Ok(JsonResponse(CasMissingBlobsResponseJson { missing }))
 }
@@ -290,18 +294,26 @@ pub(super) async fn handle_put_blob(
     }
 
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let raw = bytes::Bytes::from(bytes);
     let store = state.manager.workspaces().store().clone();
-    run_cas_blocking(move || {
-        store
-            .put_verified_blob(expected, &bytes)
-            .map_err(|err| match err {
-                CasError::CorruptObject { .. } => {
-                    HttpGatewayError::invalid_argument(err.to_string())
-                }
-                other => map_cas_http_error(other),
-            })
+    run_cas_blocking({
+        let raw_ref = raw.clone();
+        move || {
+            store
+                .put_verified_blob(expected, &raw_ref)
+                .map_err(|err| match err {
+                    CasError::CorruptObject { .. } => {
+                        HttpGatewayError::invalid_argument(err.to_string())
+                    }
+                    other => map_cas_http_error(other),
+                })
+        }
     })
     .await?;
+
+    if let Some(hydrator) = state.manager.artifact_hydrator() {
+        hydrator.publish_cas_blob_async(expected, raw);
+    }
 
     Ok(JsonResponse(CasPutBlobResponseJson {
         digest: expected.to_hex(),
@@ -316,38 +328,72 @@ pub(super) async fn handle_get_blob(
 ) -> Result<Response, HttpGatewayError> {
     let digest = parse_digest_param(&digest_hex)?;
     let store = state.manager.workspaces().store().clone();
-    let bytes = run_cas_blocking(move || {
-        if let AuthPrincipal::Lease(ref scope) = principal {
-            if !scope.allow_cas_sync {
-                return Err(HttpGatewayError::forbidden(
-                    "lease token lacks allow_cas_sync capability",
-                ));
+    let maybe_bytes = run_cas_blocking({
+        let store = store.clone();
+        move || {
+            if let AuthPrincipal::Lease(ref scope) = principal {
+                if !scope.allow_cas_sync {
+                    return Err(HttpGatewayError::forbidden(
+                        "lease token lacks allow_cas_sync capability",
+                    ));
+                }
+                let Some(ref raw_branch) = scope.workspace_branch else {
+                    return Err(HttpGatewayError::forbidden(
+                        "lease token is not bound to a workspace branch",
+                    ));
+                };
+                let branch = BranchName::parse(raw_branch)
+                    .map_err(|_| HttpGatewayError::forbidden("invalid lease workspace branch"))?;
+                let reachable = store
+                    .branch_head(&branch)
+                    .and_then(|head| store.get_commit(head))
+                    .and_then(|commit| store.objects().flatten_tree(commit.tree))
+                    .map(|flat| {
+                        flat.values()
+                            .any(|entry| entry.file_digest() == Some(digest))
+                    })
+                    .unwrap_or(false);
+                if !reachable {
+                    return Err(HttpGatewayError::forbidden(
+                        "blob is not reachable from the lease workspace branch",
+                    ));
+                }
             }
-            let Some(ref raw_branch) = scope.workspace_branch else {
-                return Err(HttpGatewayError::forbidden(
-                    "lease token is not bound to a workspace branch",
-                ));
-            };
-            let branch = BranchName::parse(raw_branch)
-                .map_err(|_| HttpGatewayError::forbidden("invalid lease workspace branch"))?;
-            let reachable = store
-                .branch_head(&branch)
-                .and_then(|head| store.get_commit(head))
-                .and_then(|commit| store.objects().flatten_tree(commit.tree))
-                .map(|flat| {
-                    flat.values()
-                        .any(|entry| entry.file_digest() == Some(digest))
-                })
-                .unwrap_or(false);
-            if !reachable {
-                return Err(HttpGatewayError::forbidden(
-                    "blob is not reachable from the lease workspace branch",
-                ));
+            match store.objects().get_blob(digest) {
+                Ok(b) => Ok(Some(b)),
+                Err(CasError::ObjectNotFound { .. }) => Ok(None),
+                Err(other) => Err(map_cas_http_error(other)),
             }
         }
-        store.objects().get_blob(digest).map_err(map_cas_http_error)
     })
     .await?;
+
+    let bytes = match maybe_bytes {
+        Some(b) => b,
+        None => {
+            let hydrated = match state.manager.artifact_hydrator() {
+                Some(hydrator) => {
+                    hydrator
+                        .hydrate_cas_blob(&store, digest)
+                        .await
+                        .map_err(|err| {
+                            HttpGatewayError::new(
+                                StatusCode::BAD_GATEWAY,
+                                "artifact_hydration_failed",
+                                format!("hydrating CAS blob failed: {err}"),
+                            )
+                        })?
+                }
+                None => None,
+            };
+            hydrated.ok_or_else(|| {
+                map_cas_http_error(CasError::ObjectNotFound {
+                    kind: "blob",
+                    digest: digest.to_hex(),
+                })
+            })?
+        }
+    };
 
     let content_len = bytes.len().to_string();
     let mut resp = Response::new(Body::from(bytes));

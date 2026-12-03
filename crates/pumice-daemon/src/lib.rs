@@ -1,6 +1,7 @@
 //! Local microVM sandbox daemon (`pumiced`) for Pumice MVP 1.
 
 pub mod archive;
+pub mod artifact_hydration;
 pub mod baseline;
 pub mod cgroup;
 pub mod config;

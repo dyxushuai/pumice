@@ -1,0 +1,37 @@
+[package]
+name = "pumice-s3"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Lightweight SigV4 S3/R2 object client for cold-node Pumice artifact hydration."
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+keywords = ["s3", "r2", "sigv4", "object-storage", "pumice"]
+categories = ["network-programming"]
+
+[lib]
+name = "pumice_s3"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow.workspace = true
+aws-lc-rs.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
+hyper-util.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", "time"] }
+tokio-rustls.workspace = true
+webpki-roots.workspace = true
+
+[dev-dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+
+[lints]
+workspace = true

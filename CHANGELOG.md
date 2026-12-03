@@ -12,6 +12,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Shared RFC 6455 WebSocket + versioned binary multiplexed HTTP framing crate (`crates/pumice-tunnel`) with zero external third-party crates added to `Cargo.lock`.
   - Inbound host tunnel upgrade endpoint `GET /v1/fleet/hosts/{id}/tunnel` in `pumice-hub`, `tunnel://<host_id>` enrollment scheme, `tunnel_connected` status, scheduler exclusion when disconnected/`DIRECT`, and automatic `HYBRID` -> `PROXY` clamping.
   - Outbound `HubTunnelAgent` in `pumiced` (`--hub-tunnel-url`, `--hub-host-id`, `--hub-tunnel-token`, `--hub-ca-cert`) with TLS WebSocket reconnect backoff, Ping/Pong keepalive, and local Axum router dispatch (including tunnel-only zero-open-ports mode).
+- **Cold-Node S3/R2 Lazy Artifact Hydration (`crates/pumice-s3`, `pumice-disk`, `pumiced`, `pumice-hub`)**:
+  - Shared `pumice-s3` SigV4 object client using `aws-lc-rs`, `rustls`, and `hyper` with zero new external crates in `Cargo.lock`.
+  - Atomic `DiskStore::import_cache_base` & `open_cache_base_readonly` with SHA-256 verification and `0o444` mode enforcement.
+  - Lazy CAS blob pull + background write-through publish and single-flight bounded gzip `CacheKey` hydrate/publish (`POST /v1/caches/{key}/{hydrate,publish}`) wired into `pumice-hub` warm auto-publish and cold-node lease placement.
 
 ## [0.6.0] - 2026-12-03
 

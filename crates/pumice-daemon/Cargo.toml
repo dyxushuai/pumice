@@ -34,6 +34,7 @@ pumice-cas.workspace = true
 pumice-disk.workspace = true
 pumice-proto = { workspace = true, features = ["grpc"] }
 pumice-proxy.workspace = true
+pumice-s3.workspace = true
 pumice-tunnel.workspace = true
 rustls.workspace = true
 rustls-pki-types.workspace = true
