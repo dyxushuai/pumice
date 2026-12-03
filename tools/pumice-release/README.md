@@ -72,3 +72,26 @@ After installing with `--no-systemd`, you can verify your host and manage the us
 pumice doctor
 pumice daemon install
 ```
+
+## Semantic Versioning (SemVer 2.0.0) Release Policy
+
+Pumice follows [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html) with lockstep versions across all workspace manifests:
+
+- **Synced manifests**: `Cargo.toml` (`[workspace.package].version` and internal `pumice-*` entries in `[workspace.dependencies]`), `sdk/python/pyproject.toml`, and `sdk/typescript/package.json`.
+- **Version bump rules**:
+  - Pre-`1.0.0` (`0.y.z`): increment `PATCH` (`0.6.1`) for bug, security, or dependency fixes; increment `MINOR` (`0.7.0`) for new features or pre-1.0 breaking format changes; append `-alpha.N` or `-rc.N` (`v0.7.0-rc.1`) for pre-releases.
+  - `1.0.0+`: strict `MAJOR` (breaking changes), `MINOR` (backwards-compatible features), `PATCH` (backwards-compatible fixes).
+- **Workflow discipline**:
+  - Feature PRs record user-visible changes under `CHANGELOG.md` `## [Unreleased]` **without** bumping manifest versions.
+  - Releases use a dedicated `chore(release): prepare vX.Y.Z` PR moving entries into `## [X.Y.Z] - YYYY-MM-DD`, aligning manifests, and verifying locally before tagging `main`:
+
+```bash
+# Verify manifest lockstep alignment (also runs on every PR in CI)
+./tools/pumice-release/check-semver.sh
+
+# Verify release readiness before pushing a tag
+./tools/pumice-release/check-semver.sh --tag vX.Y.Z
+```
+
+- **Automated GitHub Release gating**: `.github/workflows/release.yml` runs `check-semver.sh` first, blocks release builds if the tag does not match `vMAJOR.MINOR.PATCH[-prerelease]` / manifests / `CHANGELOG.md`, and automatically passes `--prerelease` to `gh release create` whenever a pre-release suffix is present so release candidates never overwrite `latest`.
+- **Local tag hygiene**: Before cutting `v0.7.0+` locally, prune stale inherited upstream Firecracker `v*` tags that are not on `origin` (`git tag -l 'v*' | xargs -r git tag -d && git fetch origin --tags`) so local tags match `origin` cleanly.
