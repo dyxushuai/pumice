@@ -49,6 +49,8 @@ pub struct NodeStatusResponseJson {
     pub spare_pool_warm: u64,
     pub warm_checkpoints: Vec<WarmCheckpointSummaryJson>,
     pub cache_keys: Vec<String>,
+    #[serde(default)]
+    pub artifact_store_configured: bool,
 }
 
 /// Resolve the configured node ID or load/persist a stable UUID v4 under `<state_dir>/node_id`.
@@ -250,6 +252,7 @@ pub(super) async fn handle_node_status(
         spare_pool_warm: u64::try_from(spare_pool_warm).unwrap_or(u64::MAX),
         warm_checkpoints,
         cache_keys,
+        artifact_store_configured: state.manager.artifact_hydrator().is_some(),
     }))
 }
 

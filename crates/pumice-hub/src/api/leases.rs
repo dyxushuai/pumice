@@ -398,7 +398,39 @@ pub(super) async fn handle_create_lease(
         .await
         .map_err(ApiError::from_store)?;
 
-    let disk = match (&body.cache_key, decision.matched_cache_key) {
+    let mut hydrated_from_s3 = false;
+    let use_cache = match (&body.cache_key, decision.matched_cache_key) {
+        (Some(_), true) => true,
+        (Some(ck), false) if state.host_has_artifact_store(&host.host_id) => {
+            match state.http.hydrate_cache_base(&host, ck).await {
+                Ok(resp) if resp.status == "hydrated" || resp.status == "local_hit" => {
+                    hydrated_from_s3 = true;
+                    true
+                }
+                Ok(resp) => {
+                    tracing::debug!(
+                        host_id = %host.host_id,
+                        cache_key = %ck,
+                        status = %resp.status,
+                        "remote cache key not present in S3/R2 artifact store"
+                    );
+                    false
+                }
+                Err(err) => {
+                    warn!(
+                        host_id = %host.host_id,
+                        cache_key = %ck,
+                        error = %err,
+                        "cold-node cache hydration failed; proceeding without cache attachment"
+                    );
+                    false
+                }
+            }
+        }
+        _ => false,
+    };
+
+    let disk = match (&body.cache_key, use_cache) {
         (Some(ck), true) => Some(HostSandboxDiskReq {
             disk_id: String::new(),
             mount_path: body
@@ -440,6 +472,10 @@ pub(super) async fn handle_create_lease(
             )));
         }
     };
+
+    if hydrated_from_s3 {
+        let _ = crate::poller::poll_host_once(&state, &host).await;
+    }
 
     let mint_res = state
         .http

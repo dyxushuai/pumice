@@ -2,6 +2,7 @@
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use pumice_disk::{CacheBaseInfo, CacheKey, DiskError};
 use pumice_proto::v1::sandbox_service_server::SandboxService;
 use pumice_proto::v1::{
     CloneDiskRequest, CreateDiskRequest, DeleteCacheBaseRequest, DeleteDiskRequest,
@@ -14,16 +15,17 @@ use tonic::Request as TonicRequest;
 use super::GatewayState;
 use super::convert::disk_clone_method_from_i32;
 use super::types::{
-    CacheBaseEnvelopeJson, CloneDiskRequestJson, CreateDiskRequestJson,
+    CacheBaseEnvelopeJson, CacheBaseInfoJson, CloneDiskRequestJson, CreateDiskRequestJson,
     DeleteCacheBaseResponseJson, DeletedResponseJson, DiffWorkspaceRequestJson,
     DiffWorkspaceResponseJson, DiskCloneResponseJson, DiskEnvelopeJson,
-    ForkWorkspaceBranchRequestJson, ForkWorkspaceBranchResponseJson, HttpGatewayError, JsonBody,
-    JsonResponse, ListCacheBasesResponseJson, ListDisksResponseJson,
-    ListWorkspaceBranchesResponseJson, MergeBackWorkspaceRequestJson,
+    ForkWorkspaceBranchRequestJson, ForkWorkspaceBranchResponseJson, HttpGatewayError,
+    HydrateCacheResponseJson, JsonBody, JsonResponse, ListCacheBasesResponseJson,
+    ListDisksResponseJson, ListWorkspaceBranchesResponseJson, MergeBackWorkspaceRequestJson,
     MergeBackWorkspaceResponseJson, OptionalJsonBody, PromoteCacheBaseRequestJson,
-    RollbackDiskRequestJson, SnapshotDiskRequestJson, SnapshotDiskResponseJson,
-    SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson, SyncWorkspaceFromRequestJson,
-    SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson, SyncWorkspaceToResponseJson,
+    PublishCacheResponseJson, RollbackDiskRequestJson, SnapshotDiskRequestJson,
+    SnapshotDiskResponseJson, SnapshotWorkspaceRequestJson, SnapshotWorkspaceResponseJson,
+    SyncWorkspaceFromRequestJson, SyncWorkspaceFromResponseJson, SyncWorkspaceToRequestJson,
+    SyncWorkspaceToResponseJson,
 };
 
 pub(super) async fn handle_list_disks(
@@ -251,6 +253,88 @@ pub(super) async fn handle_delete_cache(
     Ok(JsonResponse(DeleteCacheBaseResponseJson {
         cache_key: resp.cache_key,
         deleted: resp.deleted,
+    }))
+}
+
+fn cache_info_to_json(info: CacheBaseInfo) -> CacheBaseInfoJson {
+    CacheBaseInfoJson {
+        key: info.key.as_str().to_owned(),
+        digest_sha256: info.digest_sha256,
+        logical_bytes: info.logical_bytes,
+        allocated_bytes: info.allocated_bytes,
+        block_size: info.block_size,
+    }
+}
+
+pub(super) async fn handle_hydrate_cache(
+    State(state): State<GatewayState>,
+    Path(key): Path<String>,
+) -> Result<JsonResponse<HydrateCacheResponseJson>, HttpGatewayError> {
+    let Some(hydrator) = state.manager.artifact_hydrator() else {
+        return Err(HttpGatewayError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "artifact S3/R2 store is not configured",
+        ));
+    };
+    let cache_key = CacheKey::try_new(&key)
+        .map_err(|err| HttpGatewayError::invalid_argument(err.to_string()))?;
+    let (status, info) = hydrator
+        .hydrate_cache_base(state.manager.disks(), &cache_key)
+        .await
+        .map_err(|err| match err.downcast_ref::<DiskError>() {
+            Some(DiskError::QuotaExceeded { .. }) => HttpGatewayError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "resource_exhausted",
+                err.to_string(),
+            ),
+            _ => HttpGatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "artifact_hydration_failed",
+                format!("failed hydrating cache '{}': {err}", cache_key.as_str()),
+            ),
+        })?;
+    Ok(JsonResponse(HydrateCacheResponseJson {
+        cache_key: cache_key.as_str().to_owned(),
+        status: status.as_str().to_owned(),
+        cache: info.map(cache_info_to_json),
+    }))
+}
+
+pub(super) async fn handle_publish_cache(
+    State(state): State<GatewayState>,
+    Path(key): Path<String>,
+) -> Result<JsonResponse<PublishCacheResponseJson>, HttpGatewayError> {
+    let Some(hydrator) = state.manager.artifact_hydrator() else {
+        return Err(HttpGatewayError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "not_implemented",
+            "artifact S3/R2 store is not configured",
+        ));
+    };
+    let cache_key = CacheKey::try_new(&key)
+        .map_err(|err| HttpGatewayError::invalid_argument(err.to_string()))?;
+    let manifest = hydrator
+        .publish_cache_base(state.manager.disks(), &cache_key)
+        .await
+        .map_err(|err| match err.downcast_ref::<DiskError>() {
+            Some(DiskError::NotFound(_)) => HttpGatewayError::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                format!("cache base '{}' not found locally", cache_key.as_str()),
+            ),
+            _ => HttpGatewayError::new(
+                StatusCode::BAD_GATEWAY,
+                "artifact_publish_failed",
+                format!("failed publishing cache '{}': {err}", cache_key.as_str()),
+            ),
+        })?;
+    Ok(JsonResponse(PublishCacheResponseJson {
+        cache_key: manifest.cache_key,
+        sha256: manifest.sha256,
+        logical_bytes: manifest.logical_bytes,
+        compressed_bytes: manifest.compressed_bytes,
+        updated_at_ms: manifest.updated_at_ms,
     }))
 }
 

@@ -56,6 +56,13 @@ struct CreateDiskReq<'a> {
     label: &'a str,
 }
 
+/// Response decoded from `pumiced` `POST /v1/caches/{key}/hydrate`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct HostHydrateCacheResp {
+    pub cache_key: String,
+    pub status: String,
+}
+
 #[derive(Debug, Serialize)]
 struct PromoteCacheReq<'a> {
     source_disk_id: &'a str,
@@ -261,6 +268,73 @@ impl HostHttpClient {
         if !resp.status.is_success() && resp.status != StatusCode::NOT_FOUND {
             bail!(
                 "DELETE /v1/caches/{cache_key} on `{}` failed with HTTP {}: {}",
+                host.host_id,
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        Ok(())
+    }
+
+    /// Ask a cold host to hydrate `cache_key` lazily from its S3/R2 artifact store
+    /// (`POST /v1/caches/{key}/hydrate`).
+    ///
+    /// # Errors
+    /// Returns an error if HTTP/tunnel transport fails or the host returns a non-2xx status.
+    pub async fn hydrate_cache_base(
+        &self,
+        host: &HostRecord,
+        cache_key: &str,
+    ) -> Result<HostHydrateCacheResp> {
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                &format!("/v1/caches/{cache_key}/hydrate"),
+                None,
+                None,
+                None,
+                Duration::from_secs(600),
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
+        if !resp.status.is_success() {
+            bail!(
+                "POST /v1/caches/{cache_key}/hydrate on `{}` failed with HTTP {}: {}",
+                host.host_id,
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            );
+        }
+        serde_json::from_slice(&resp.body).with_context(|| {
+            format!(
+                "decoding POST /v1/caches/{cache_key}/hydrate response from `{}`",
+                host.host_id
+            )
+        })
+    }
+
+    /// Ask a host to compress and publish `cache_key` to its S3/R2 artifact store
+    /// (`POST /v1/caches/{key}/publish`).
+    ///
+    /// # Errors
+    /// Returns an error if HTTP/tunnel transport fails or the host returns a non-2xx status.
+    pub async fn publish_cache_base(&self, host: &HostRecord, cache_key: &str) -> Result<()> {
+        let resp = self
+            .send_to_host(
+                host,
+                Method::POST,
+                &format!("/v1/caches/{cache_key}/publish"),
+                None,
+                None,
+                None,
+                Duration::from_secs(600),
+                MAX_CONTROL_RESPONSE_BYTES,
+            )
+            .await?;
+        if !resp.status.is_success() {
+            bail!(
+                "POST /v1/caches/{cache_key}/publish on `{}` failed with HTTP {}: {}",
                 host.host_id,
                 resp.status,
                 String::from_utf8_lossy(&resp.body)

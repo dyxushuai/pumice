@@ -254,6 +254,23 @@ pub struct DeleteCacheBaseResponseJson {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HydrateCacheResponseJson {
+    pub cache_key: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<super::types::CacheBaseInfoJson>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublishCacheResponseJson {
+    pub cache_key: String,
+    pub sha256: String,
+    pub logical_bytes: u64,
+    pub compressed_bytes: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListWorkspaceBranchesResponseJson {
     pub branches: Vec<WorkspaceBranchInfoJson>,
 }

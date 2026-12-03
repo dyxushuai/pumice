@@ -10,6 +10,7 @@ use pumice_proto::wire::CancelReason;
 use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tracing::{debug, warn};
 
+use crate::artifact_hydration::{ArtifactHydrator, build_hydrator_from_config};
 use crate::baseline::{CheckpointStore, now_unix_ms};
 use crate::config::DaemonConfig;
 use crate::console_client::ConsoleClient;
@@ -140,6 +141,7 @@ pub struct SandboxManager {
     pub(crate) proxies: Arc<ProxyManager>,
     pub(crate) workspaces: Arc<WorkspaceCasManager>,
     pub(crate) disks: Arc<DiskManager>,
+    pub(crate) artifact_hydrator: Option<Arc<ArtifactHydrator>>,
     pub(crate) baseline_build_lock: AsyncMutex<()>,
     pub(crate) kvm_create_vm_verified: AtomicBool,
     pub(crate) next_run_token: AtomicU64,
@@ -164,6 +166,7 @@ impl SandboxManager {
         let checkpoints = Arc::new(CheckpointStore::open(config.checkpoints_dir())?);
         let workspaces = Arc::new(WorkspaceCasManager::open(config.workspaces_dir())?);
         let disks = Arc::new(DiskManager::open(config.disks_dir())?);
+        let artifact_hydrator = build_hydrator_from_config(&config)?;
         let spare_pool = Arc::new(SpareVmmPool::new(
             config.vmm_bin.clone(),
             config.sandboxes_dir(),
@@ -177,6 +180,7 @@ impl SandboxManager {
             proxies,
             workspaces,
             disks,
+            artifact_hydrator,
             baseline_build_lock: AsyncMutex::new(()),
             kvm_create_vm_verified: AtomicBool::new(false),
             next_run_token: AtomicU64::new(1),
@@ -217,6 +221,12 @@ impl SandboxManager {
     #[must_use]
     pub fn disks(&self) -> &Arc<DiskManager> {
         &self.disks
+    }
+
+    /// Access the optional S3/R2 [`ArtifactHydrator`].
+    #[must_use]
+    pub fn artifact_hydrator(&self) -> Option<&Arc<ArtifactHydrator>> {
+        self.artifact_hydrator.as_ref()
     }
 
     /// Probe current host KVM & asset readiness.

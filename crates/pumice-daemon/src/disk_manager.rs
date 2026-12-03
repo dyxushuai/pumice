@@ -333,6 +333,12 @@ impl DiskManager {
         &self.store
     }
 
+    /// Return a cloned handle to the underlying [`DiskStore`].
+    #[must_use]
+    pub fn store_arc(&self) -> Arc<DiskStore> {
+        Arc::clone(&self.store)
+    }
+
     /// Validate a protobuf [`PersistentDiskConfig`].
     ///
     /// Returns `Ok(None)` if `cfg.disk_id` and all other fields are empty/unset, or `Ok(Some(..))`

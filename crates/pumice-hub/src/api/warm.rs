@@ -469,7 +469,19 @@ async fn run_cache_refresh(
         state
             .http
             .promote_cache_base(host, &temp_disk_id, &cache.cache_key)
-            .await
+            .await?;
+
+        if state.host_has_artifact_store(&host.host_id)
+            && let Err(err) = state.http.publish_cache_base(host, &cache.cache_key).await
+        {
+            tracing::warn!(
+                host_id = %host.host_id,
+                cache_key = %cache.cache_key,
+                error = %err,
+                "best-effort S3/R2 publish of refreshed cache base failed"
+            );
+        }
+        Ok(())
     }
     .await;
 

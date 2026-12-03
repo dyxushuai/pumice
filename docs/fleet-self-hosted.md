@@ -184,3 +184,24 @@ pumiced \
 - `pumiced` maintains an authenticated RFC 6455 connection (`GET /v1/fleet/hosts/{id}/tunnel`), responds to WebSocket `Ping` keepalives, and reconnects with exponential backoff.
 - While disconnected, `pumice fleet host ls` reports `tunnel_connected: false` and the scheduler excludes the host.
 - `DIRECT` leases skip `tunnel://` hosts; `HYBRID` leases automatically clamp to `PROXY` (`direct = null`) and route runner traffic through `/v1/fleet/leases/{id}/proxy` over the tunnel.
+
+## 8. Cold-Node S3 / Cloudflare R2 Lazy Hydration
+
+Newly joined or scaled-out KVM hosts can hydrate missing `pumice-cas` workspace blobs and immutable `CacheKey` volumes on demand from an S3-compatible object store (AWS S3, Cloudflare R2, MinIO) without eagerly syncing the entire fleet.
+
+Configure each `pumiced` worker with shared bucket credentials:
+
+```bash
+pumiced \
+  --http-addr 127.0.0.1:8080 \
+  --http-auth-token "$PUMICE_HOST_TOKEN" \
+  --artifact-s3-endpoint https://<account-id>.r2.cloudflarestorage.com \
+  --artifact-s3-bucket pumice-artifacts \
+  --artifact-s3-region auto \
+  --artifact-s3-prefix prod-fleet \
+  --artifact-s3-access-key "$S3_ACCESS_KEY_ID" \
+  --artifact-s3-secret-key "$S3_SECRET_ACCESS_KEY"
+```
+
+- **Lazy CAS workspace hydration**: `POST /v1/cas/missing-blobs` and `GET /v1/cas/blobs/{digest}` transparently pull missing blobs from `cas/v1/<d[0..2]>/<d[2..4]>/<digest>` and verify SHA-256 digests before persisting locally; `PUT /v1/cas/blobs/{digest}` publishes verified blobs asynchronously.
+- **Atomic `CacheKey` publish & single-flight hydrate**: `POST /v1/fleet/warm` auto-publishes refreshed cache volumes via `POST /v1/caches/{key}/publish` (uploading `caches/v1/<key>.img.gz` before the SHA-256 manifest `caches/v1/<key>.json`). When `POST /v1/fleet/leases` places a lease requesting `cache_key` onto a cold host advertising `artifact_store_configured: true`, `pumice-hub` calls `POST /v1/caches/{key}/hydrate`, verifies compressed bounds and SHA-256, imports the read-only `0o444` base atomically, and attaches it to the sandbox.

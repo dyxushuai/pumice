@@ -201,6 +201,42 @@ pub struct CliArgs {
     /// Optional PEM CA certificate path for verifying TLS when dialing `--hub-tunnel-url`.
     #[arg(long, env = "PUMICE_HUB_CA_CERT")]
     pub hub_ca_cert: Option<PathBuf>,
+
+    /// Optional S3/R2 endpoint URL for lazy CAS/CacheKey hydration (`https://...` or loopback `http://`).
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_ENDPOINT")]
+    pub artifact_s3_endpoint: Option<String>,
+
+    /// S3/R2 bucket name storing `cas/v1/` and `caches/v1/` artifacts.
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_BUCKET")]
+    pub artifact_s3_bucket: Option<String>,
+
+    /// S3/R2 signing region (default `auto` for Cloudflare R2).
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_REGION", default_value = "auto")]
+    pub artifact_s3_region: String,
+
+    /// Optional key prefix under `--artifact-s3-bucket`.
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_PREFIX")]
+    pub artifact_s3_prefix: Option<String>,
+
+    /// S3/R2 SigV4 access key ID.
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_ACCESS_KEY")]
+    pub artifact_s3_access_key: Option<String>,
+
+    /// S3/R2 SigV4 secret access key (never logged).
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_SECRET_KEY")]
+    pub artifact_s3_secret_key: Option<String>,
+
+    /// Optional S3/R2 temporary STS session token (never logged).
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_SESSION_TOKEN")]
+    pub artifact_s3_session_token: Option<String>,
+
+    /// Optional PEM CA certificate path for verifying `--artifact-s3-endpoint`.
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_CA_CERT")]
+    pub artifact_s3_ca_cert: Option<PathBuf>,
+
+    /// Allow non-loopback plain HTTP endpoints for `--artifact-s3-endpoint`.
+    #[arg(long, env = "PUMICE_ARTIFACT_S3_ALLOW_HTTP", default_value_t = false)]
+    pub artifact_s3_allow_http: bool,
 }
 
 impl fmt::Debug for CliArgs {
@@ -245,6 +281,24 @@ impl fmt::Debug for CliArgs {
                 &self.hub_tunnel_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("hub_ca_cert", &self.hub_ca_cert)
+            .field("artifact_s3_endpoint", &self.artifact_s3_endpoint)
+            .field("artifact_s3_bucket", &self.artifact_s3_bucket)
+            .field("artifact_s3_region", &self.artifact_s3_region)
+            .field("artifact_s3_prefix", &self.artifact_s3_prefix)
+            .field("artifact_s3_access_key", &self.artifact_s3_access_key)
+            .field(
+                "artifact_s3_secret_key",
+                &self.artifact_s3_secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "artifact_s3_session_token",
+                &self
+                    .artifact_s3_session_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("artifact_s3_ca_cert", &self.artifact_s3_ca_cert)
+            .field("artifact_s3_allow_http", &self.artifact_s3_allow_http)
             .finish()
     }
 }
@@ -279,6 +333,15 @@ pub struct DaemonConfig {
     pub hub_host_id: Option<String>,
     pub hub_tunnel_token: Option<String>,
     pub hub_ca_cert: Option<PathBuf>,
+    pub artifact_s3_endpoint: Option<String>,
+    pub artifact_s3_bucket: Option<String>,
+    pub artifact_s3_region: String,
+    pub artifact_s3_prefix: Option<String>,
+    pub artifact_s3_access_key: Option<String>,
+    pub artifact_s3_secret_key: Option<String>,
+    pub artifact_s3_session_token: Option<String>,
+    pub artifact_s3_ca_cert: Option<PathBuf>,
+    pub artifact_s3_allow_http: bool,
 }
 
 impl fmt::Debug for DaemonConfig {
@@ -323,6 +386,24 @@ impl fmt::Debug for DaemonConfig {
                 &self.hub_tunnel_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("hub_ca_cert", &self.hub_ca_cert)
+            .field("artifact_s3_endpoint", &self.artifact_s3_endpoint)
+            .field("artifact_s3_bucket", &self.artifact_s3_bucket)
+            .field("artifact_s3_region", &self.artifact_s3_region)
+            .field("artifact_s3_prefix", &self.artifact_s3_prefix)
+            .field("artifact_s3_access_key", &self.artifact_s3_access_key)
+            .field(
+                "artifact_s3_secret_key",
+                &self.artifact_s3_secret_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "artifact_s3_session_token",
+                &self
+                    .artifact_s3_session_token
+                    .as_ref()
+                    .map(|_| "[REDACTED]"),
+            )
+            .field("artifact_s3_ca_cert", &self.artifact_s3_ca_cert)
+            .field("artifact_s3_allow_http", &self.artifact_s3_allow_http)
             .finish()
     }
 }
@@ -430,6 +511,15 @@ impl DaemonConfig {
             hub_host_id: args.hub_host_id,
             hub_tunnel_token: args.hub_tunnel_token,
             hub_ca_cert: args.hub_ca_cert,
+            artifact_s3_endpoint: args.artifact_s3_endpoint,
+            artifact_s3_bucket: args.artifact_s3_bucket,
+            artifact_s3_region: args.artifact_s3_region,
+            artifact_s3_prefix: args.artifact_s3_prefix,
+            artifact_s3_access_key: args.artifact_s3_access_key,
+            artifact_s3_secret_key: args.artifact_s3_secret_key,
+            artifact_s3_session_token: args.artifact_s3_session_token,
+            artifact_s3_ca_cert: args.artifact_s3_ca_cert,
+            artifact_s3_allow_http: args.artifact_s3_allow_http,
         }
     }
 

@@ -137,6 +137,7 @@ jobs:
             -p pumice-agent \
             -p pumice-proxy \
             -p pumice-tunnel \
+            -p pumice-s3 \
             -p pumice-cas \
             -p pumice-daemon \
             -p pumice-hub \
@@ -152,6 +153,7 @@ jobs:
             -p pumice-agent \
             -p pumice-proxy \
             -p pumice-tunnel \
+            -p pumice-s3 \
             -p pumice-cas \
             -p pumice-daemon \
             -p pumice-hub \
@@ -169,6 +171,7 @@ jobs:
             -p pumice-agent \
             -p pumice-proxy \
             -p pumice-tunnel \
+            -p pumice-s3 \
             -p pumice-cas \
             -p pumice-daemon \
             -p pumice-hub \
@@ -199,6 +202,7 @@ jobs:
             -p pumice-agent \
             -p pumice-proxy \
             -p pumice-tunnel \
+            -p pumice-s3 \
             -p pumice-cas \
             -p pumice-daemon \
             -p pumice-hub \
@@ -351,6 +355,7 @@ jobs:
             -p pumice-agent \
             -p pumice-proxy \
             -p pumice-tunnel \
+            -p pumice-s3 \
             -p pumice-cas \
             -p pumice-daemon \
             -p pumice-hub \

@@ -38,6 +38,7 @@ pub struct HubState {
     pub config: HubConfig,
     pub bootstrap_digest: Option<[u8; 32]>,
     proxy_tokens: Arc<RwLock<HashMap<String, String>>>,
+    artifact_store_hosts: Arc<RwLock<HashSet<String>>>,
 }
 
 impl std::fmt::Debug for HubState {
@@ -66,6 +67,7 @@ impl HubState {
             config,
             bootstrap_digest,
             proxy_tokens: Arc::new(RwLock::new(HashMap::new())),
+            artifact_store_hosts: Arc::new(RwLock::new(HashSet::new())),
         }
     }
 
@@ -101,6 +103,26 @@ impl HubState {
         if let Ok(mut guard) = self.proxy_tokens.write() {
             guard.remove(lease_id);
         }
+    }
+
+    /// Record whether `host_id` advertises S3/R2 lazy artifact hydration support.
+    pub fn set_host_artifact_store(&self, host_id: &str, enabled: bool) {
+        if let Ok(mut guard) = self.artifact_store_hosts.write() {
+            if enabled {
+                guard.insert(host_id.to_owned());
+            } else {
+                guard.remove(host_id);
+            }
+        }
+    }
+
+    /// Return `true` when `host_id` recently reported `artifact_store_configured: true`.
+    #[must_use]
+    pub fn host_has_artifact_store(&self, host_id: &str) -> bool {
+        self.artifact_store_hosts
+            .read()
+            .ok()
+            .is_some_and(|g| g.contains(host_id))
     }
 
     /// Access the shared reverse [`crate::tunnel::TunnelRegistry`].

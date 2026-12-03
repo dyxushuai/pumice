@@ -6,8 +6,8 @@
 //! images under `<root>/disks/<session_disk_id>.raw`, keeping the shared base untouched.
 
 use std::fmt::{self, Write as _};
-use std::fs;
-use std::io::{self, Read};
+use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -127,6 +127,101 @@ pub struct CacheBaseInfo {
 }
 
 impl<F: DiskFormatter> DiskStore<F> {
+    /// Atomically import an external regular file `src_path` as immutable `0o444` cache base `key`.
+    ///
+    /// Computes SHA-256 of `src_path`, rejects mismatches against `expected_sha256` without mutating
+    /// any existing base, checks quotas, and atomically installs `<root>/cache-bases/<key>.img`.
+    ///
+    /// # Errors
+    /// Returns [`DiskError::NotFound`], [`DiskError::AlreadyExists`],
+    /// [`DiskError::QuotaExceeded`], [`DiskError::Locked`], [`DiskError::UnsafePath`],
+    /// or [`DiskError::Io`].
+    pub fn import_cache_base(
+        &self,
+        key: &CacheKey,
+        src_path: &Path,
+        expected_sha256: Option<&str>,
+        overwrite: OverwritePolicy,
+    ) -> Result<CacheBaseInfo> {
+        let _cache_lock = self.acquire_cache_lock_exclusive(key)?;
+        let mut src_file = open_regular_readonly_nofollow(src_path)?;
+        let src_meta = src_file
+            .metadata()
+            .map_err(|e| DiskError::io(format!("stat {}", src_path.display()), e))?;
+        let src_usage = usage_from_metadata(&src_meta, None);
+
+        if let Some(max_logical) = self.config().max_disk_logical_bytes
+            && src_usage.logical_bytes > max_logical
+        {
+            return Err(DiskError::QuotaExceeded {
+                allocated_bytes: src_usage.allocated_bytes,
+                logical_bytes: src_usage.logical_bytes,
+                quota_bytes: max_logical,
+            });
+        }
+
+        let actual_sha256 = sha256_reader(&mut src_file)
+            .map_err(|e| DiskError::io(format!("hashing {}", src_path.display()), e))?;
+        if let Some(expected) = expected_sha256
+            && !expected.trim().eq_ignore_ascii_case(&actual_sha256)
+        {
+            return Err(DiskError::io(
+                format!("SHA-256 mismatch importing cache base '{}'", key.as_str()),
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("expected {expected}, got {actual_sha256}"),
+                ),
+            ));
+        }
+
+        let dst_path = self.validated_cache_base_path(key)?;
+        let prev_logical = match fs::symlink_metadata(&dst_path) {
+            Ok(meta) => {
+                if overwrite == OverwritePolicy::FailIfExists {
+                    return Err(DiskError::AlreadyExists(dst_path));
+                }
+                meta.len()
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => 0,
+            Err(err) => {
+                return Err(DiskError::io(
+                    format!("checking cache base {}", dst_path.display()),
+                    err,
+                ));
+            }
+        };
+
+        let additional = src_usage.logical_bytes.saturating_sub(prev_logical);
+        if additional > 0 {
+            self.check_total_quota(additional)?;
+        }
+
+        clone_image_with_mode(
+            src_path,
+            &dst_path,
+            overwrite,
+            self.config().max_total_allocated_bytes,
+            CACHE_BASE_MODE,
+        )?;
+        inspect_cache_base(key, &dst_path)
+    }
+
+    /// Open an existing read-only cache base `<root>/cache-bases/<key>.img` without following symlinks
+    /// and return its verified metadata alongside an open file handle rewound to offset 0.
+    ///
+    /// # Errors
+    /// Returns [`DiskError::NotFound`], [`DiskError::Locked`], [`DiskError::UnsafePath`],
+    /// or [`DiskError::Io`].
+    pub fn open_cache_base_readonly(&self, key: &CacheKey) -> Result<(CacheBaseInfo, File)> {
+        let _cache_lock = self.acquire_cache_lock_shared(key)?;
+        let base_path = self.validated_cache_base_path(key)?;
+        let mut file = open_regular_readonly_nofollow(&base_path)?;
+        let info = inspect_opened_file(key, &base_path, &mut file)?;
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| DiskError::io(format!("rewinding {}", base_path.display()), e))?;
+        Ok((info, file))
+    }
+
     /// Expected path of read-only cache base `key` (`<root>/cache-bases/<key>.img`).
     #[must_use]
     pub fn cache_base_path(&self, key: &CacheKey) -> PathBuf {
@@ -299,11 +394,15 @@ impl<F: DiskFormatter> DiskStore<F> {
 
 fn inspect_cache_base(key: &CacheKey, path: &Path) -> Result<CacheBaseInfo> {
     let mut file = open_regular_readonly_nofollow(path)?;
+    inspect_opened_file(key, path, &mut file)
+}
+
+fn inspect_opened_file(key: &CacheKey, path: &Path, file: &mut File) -> Result<CacheBaseInfo> {
     let meta = file
         .metadata()
         .map_err(|e| DiskError::io(format!("stat cache base {}", path.display()), e))?;
     let usage = usage_from_metadata(&meta, None);
-    let digest_sha256 = sha256_reader(&mut file)
+    let digest_sha256 = sha256_reader(file)
         .map_err(|e| DiskError::io(format!("hashing cache base {}", path.display()), e))?;
     Ok(CacheBaseInfo {
         key: key.clone(),
@@ -489,5 +588,60 @@ mod tests {
             h.finalize_hex(),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn import_and_open_cache_base_enforce_sha256_overwrite_and_readonly() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = DiskStore::open(tmp.path().join("store")).unwrap();
+        let key = CacheKey::try_new("cargo-hydration").unwrap();
+
+        let src1 = tmp.path().join("src1.img");
+        fs::write(&src1, [0xAA_u8; 8192]).unwrap();
+        let mut h1 = Sha256::new();
+        h1.update(&[0xAA_u8; 8192]);
+        let sha1 = h1.finalize_hex();
+
+        // Wrong expected SHA-256 fails cleanly without creating cache base.
+        store
+            .import_cache_base(
+                &key,
+                &src1,
+                Some("0000000000000000000000000000000000000000000000000000000000000000"),
+                OverwritePolicy::FailIfExists,
+            )
+            .unwrap_err();
+        assert!(!store.cache_base_path(&key).exists());
+
+        let info = store
+            .import_cache_base(&key, &src1, Some(&sha1), OverwritePolicy::FailIfExists)
+            .unwrap();
+        assert_eq!(info.digest_sha256, sha1);
+        assert_eq!(
+            fs::metadata(&info.path).unwrap().permissions().mode() & 0o777,
+            CACHE_BASE_MODE
+        );
+
+        // FailIfExists blocks duplicate import.
+        store
+            .import_cache_base(&key, &src1, Some(&sha1), OverwritePolicy::FailIfExists)
+            .unwrap_err();
+
+        // Overwrite updates base atomically; open_cache_base_readonly reads back rewound contents.
+        let src2 = tmp.path().join("src2.img");
+        let payload2 = vec![0xBB_u8; 12_288];
+        fs::write(&src2, &payload2).unwrap();
+        let updated = store
+            .import_cache_base(&key, &src2, None, OverwritePolicy::Replace)
+            .unwrap();
+        assert_eq!(updated.logical_bytes, 12_288);
+
+        let (opened_info, mut fh) = store.open_cache_base_readonly(&key).unwrap();
+        assert_eq!(opened_info.digest_sha256, updated.digest_sha256);
+        let mut read_back = Vec::new();
+        fh.read_to_end(&mut read_back).unwrap();
+        assert_eq!(read_back, payload2);
     }
 }

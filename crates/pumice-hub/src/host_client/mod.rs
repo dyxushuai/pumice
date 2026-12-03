@@ -2,7 +2,7 @@
 
 mod warm;
 
-pub use warm::{HostRunCommandReq, HostRunCommandResp};
+pub use warm::{HostHydrateCacheResp, HostRunCommandReq, HostRunCommandResp};
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -68,6 +68,8 @@ pub struct DaemonNodeStatus {
     pub warm_checkpoints: Vec<DaemonWarmCheckpoint>,
     #[serde(default)]
     pub cache_keys: Vec<String>,
+    #[serde(default)]
+    pub artifact_store_configured: bool,
 }
 
 /// Warm checkpoint summary returned inside [`DaemonNodeStatus`].
