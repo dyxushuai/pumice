@@ -1699,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-agent"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-bench"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-cas"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1749,7 +1749,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-cli"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1784,7 +1784,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-daemon"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1824,7 +1824,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-disk"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1833,7 +1833,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-hub"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -1865,7 +1865,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-proto"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "prost",
  "tonic",
@@ -1875,7 +1875,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-proxy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aho-corasick",
  "aws-lc-rs",
@@ -1905,7 +1905,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-s3"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1925,7 +1925,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-tunnel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -1938,7 +1938,7 @@ dependencies = [
 
 [[package]]
 name = "pumice-vmm"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "cargo_toml",
  "displaydoc",

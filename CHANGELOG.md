@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+"NAT Traversal & Cold-Node Lazy Hydration" release — adds host-initiated WebSocket reverse tunnels for NAT/firewalled KVM hosts, S3/R2 lazy CAS & CacheKey hydration, and strict SemVer 2.0.0 release validation.
+
 ### Added
 
 - **Host-Initiated WebSocket NAT Reverse Tunnel (`crates/pumice-tunnel`, `pumice-hub`, `pumiced`)**:
@@ -16,6 +20,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Shared `pumice-s3` SigV4 object client using `aws-lc-rs`, `rustls`, and `hyper` with zero new external crates in `Cargo.lock`.
   - Atomic `DiskStore::import_cache_base` & `open_cache_base_readonly` with SHA-256 verification and `0o444` mode enforcement.
   - Lazy CAS blob pull + background write-through publish and single-flight bounded gzip `CacheKey` hydrate/publish (`POST /v1/caches/{key}/{hydrate,publish}`) wired into `pumice-hub` warm auto-publish and cold-node lease placement.
+- **SemVer 2.0.0 Release Enforcement (`tools/pumice-release/check-semver.sh`, `.github/workflows/{pumice,release}.yml`)**:
+  - Validates strict SemVer 2.0.0 formatting, lockstep versions across Cargo/Python/TypeScript manifests, dated `CHANGELOG.md` headings on tags, and automatic `--prerelease` flagging for pre-release tags.
 
 ## [0.6.0] - 2026-12-03
 
